@@ -1,11 +1,24 @@
-# Name,     Type, SubType,  Offset,   Size,    Flags
-nvs,         data, nvs,      0x9000,   0x6000,
-phy_init,    data, phy,      0xf000,   0x1000,
-factory,     app,  factory,  0x10000,  0x400000,
-# P6: OTA A/B 升级分区 (16MB Flash; 协议 OTA_MAX_FW_SIZE=2MB, 4MB 分区留足增长余量)
-# 运行 factory → esp_ota_get_next_update_partition 返回 ota_0; 运行 ota_0/ota_1 → 返回另一个
-ota_0,       app,  ota_0,    0x410000, 0x400000,
-ota_1,       app,  ota_1,    0x810000, 0x400000,
-# P3.1: coredump 落盘分区, 16KB 足以保存 panic 时的寄存器+栈帧+部分堆
-# 子类型 0x03 (ESP_PARTITION_SUBTYPE_DATA_COREDUMP), esp_core_dump 组件自动定位
-coredump,    data, coredump, 0xC10000, 0x4000,
+# 吧唧 ESP32-S3 分区表（16MB Flash / 0x1000000）
+#
+# 2026-11-04 P2 重做：BLE/APP 双端 OTA 已下线（0x1300 服务、esp_ota_* 与 app_update
+# 组件均已移除），因此取消 A/B 双槽，只保留一个 factory 应用分区并放大到 12MB。
+# 历史遗留的 otadata 分区在本表中不存在（本项目从未写入过 otadata，OTA 期间也没有
+# 真正启用过 otadata 引导选择），故本次无需“删除 otadata”，只需移除 ota_0/ota_1。
+#
+# 布局约束：
+#   · 所有 offset / size 均按 0x1000（4KB）对齐；
+#   · 最高地址 0xC14000 < 0x1000000，不越界；
+#   · nvs 与 phy_init 的 offset/size 保持与旧表完全一致（0x9000/0x6000、0xF000/0x1000），
+#     这样只重刷 bootloader/分区表/app 时不会擦到 NVS 区，存量设备的 Wi-Fi 配置可保留；
+#     执行 `idf.py erase-flash` 或整片擦除时 NVS 仍会丢失，需重新配网。
+#   · CONFIG_ESPTOOLPY_FLASHSIZE="16MB" 与 CONFIG_PARTITION_TABLE_CUSTOM=y 已生效，
+#     CONFIG_PARTITION_TABLE_SINGLE_APP(_LARGE) 均未开启，无冲突。
+#
+# coredump 分区保留（16KB，位于 0xC10000），当前 CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y
+# 未启用落盘（P2-36 待立项），分区先预留不改。
+#
+# Name,     Type, SubType,  Offset,    Size,      Flags
+nvs,        data, nvs,      0x9000,    0x6000,
+phy_init,   data, phy,      0xf000,    0x1000,
+factory,    app,  factory,  0x10000,   0xC00000,
+coredump,   data, coredump, 0xC10000,  0x4000,

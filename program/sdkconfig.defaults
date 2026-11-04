@@ -16,12 +16,13 @@ CONFIG_BT_GATT_MAX_SR_ATTRIBUTES=120
 CONFIG_BT_BLE_50_FEATURES_SUPPORTED=n
 CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
 
-# 使用项目自定义分区表 (partitions.csv: factory 4MB + ota_0/ota_1 4MB + coredump 16KB)
+# 使用项目自定义分区表 (partitions.csv: nvs + phy_init + factory 12MB + coredump 16KB)
+# 2026-11-04: OTA 双端下线, 已移除 ota_0/ota_1, 单 factory 应用分区
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
 
-# Flash 大小 16MB (分区表总计约 12.1MB)
+# Flash 大小 16MB (分区表最高地址 0xC14000, 约 12.3MB)
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
 
