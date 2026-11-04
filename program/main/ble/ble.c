@@ -924,7 +924,8 @@ static uint16_t media_ctrl_handle = 0;
 static esp_gatt_if_t s_media_gatts_if = 0;
 static bool     s_media_svc_ready = false;
 static bool     s_media_playing   = false;  /* 是否处于"APP 触发的视频播放"中(持有忙碌锁) */
-static void ble_video_end_cb(void);   /* 视频结束回调: 清媒体标志+忙碌锁(见注册处) */
+static void ble_video_end_cb(void);
+static bool media_release_busy(void);   /* 定义见 s_ble_job_mux 之后的媒体服务段 */
 static uint8_t  media_ctrl_buf[23] = {0};
 static esp_attr_value_t char_val_media_ctrl = {
     .attr_max_len = sizeof(media_ctrl_buf),
@@ -1340,6 +1341,26 @@ typedef struct {
 } ble_file_job_t;
 
 static portMUX_TYPE s_ble_job_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* "APP 触发的视频播放"忙碌锁的唯一释放点: 临界区内 check-and-clear,
+ * 只有真正持有锁的那一次调用才 power_busy_unlock。
+ * 修复 P2-28: 原来 STOP 分支先解锁并清标志, 视频任务随后退出又无条件解锁,
+ * 计数被多减一次, 会"吃掉"图传/GIF/音频持有的锁导致传输中被深度休眠;
+ * NFC 触发的播放未持锁, 结束回调同样会误减。 */
+static bool media_release_busy(void)
+{
+    bool held = false;
+    portENTER_CRITICAL(&s_ble_job_mux);
+    if (s_media_playing) {
+        s_media_playing = false;
+        held = true;
+    }
+    portEXIT_CRITICAL(&s_ble_job_mux);
+    if (held) {
+        power_busy_unlock();
+    }
+    return held;
+}
 static bool s_nfc_file_job_active = false;
 static bool s_media_audio_active  = false;
 
@@ -2115,9 +2136,12 @@ static uint8_t adv_raw_data[] = {
  * 防止任意 BLE 设备明文嗅探 WiFi 密码或越权篡改系统时间。 */
 static void ble_video_end_cb(void)
 {
-    s_media_playing = false;
-    power_busy_unlock();
-    ESP_LOGI(CONN_TAG, "视频播放结束, 忙碌状态已释放");
+    /* 仅 APP 触发的播放持有忙碌锁; NFC 触发/已 STOP 的播放不再重复释放 */
+    if (media_release_busy()) {
+        ESP_LOGI(CONN_TAG, "视频播放结束, 忙碌状态已释放");
+    } else {
+        ESP_LOGI(CONN_TAG, "视频播放结束(未持忙碌锁, 跳过释放)");
+    }
 }
 
 static void ble_security_init(void)
@@ -2998,10 +3022,8 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     media_audio_job_submit(mpath);
                 } else if (cmd == MEDIA_CMD_STOP) { /* 停止播放 */
                     ESP_LOGI(CONN_TAG, "媒体控制: 停止播放");
-                    if (s_media_playing) {
-                        power_busy_unlock();
-                        s_media_playing = false;
-                    }
+                    /* 释放动作与结束回调共用 media_release_busy(), 保证只减一次 */
+                    media_release_busy();
                     /* video_play_stop 会忙等播放任务退出(最多 1s), 转后台执行,
                      * 避免 GATTS 回调阻塞导致写响应超时/断链 */
                     ble_bg_job_t stop_job = { .kind = BLE_BG_VIDEO_STOP };
@@ -3226,10 +3248,7 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
             /* 释放图传中途断连遗留的缓冲与忙碌锁, 避免堆泄漏与无法休眠。
              * resumable 会话保留临时文件进度, 重连后发头包即可 RESUME 续传 */
             img_tx_on_disconnect();
-            if (s_media_playing) {
-                power_busy_unlock();
-                s_media_playing = false;
-            }
+            media_release_busy();
             esp_ble_gap_start_advertising(&adv_params);
             break;
         case ESP_GATTS_MTU_EVT:
