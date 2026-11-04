@@ -338,14 +338,15 @@ esp_err_t nfc_init(void)
     /* 手焊板诊断: RST 读回应=1(R39 10k 上拉+GPIO8 驱动); 若=0 说明 U6-38 被钳低或虚焊 */
     ESP_LOGI(TAG, "PN532 硬件线电平: RST/GPIO8=%d (应=1), IRQ/GPIO40=%d",
              gpio_get_level(PIN_NFC_RST), gpio_get_level(PIN_NFC_IRQ));
-    ESP_LOGI(TAG, "PN532 初始化完成 (I2C 0x%02X, RST=%d, IRQ=%d)",
+    ESP_LOGI(TAG, "PN532 硬件初始化完成 (I2C 0x%02X, RST=%d, IRQ=%d)",
              PN532_I2C_ADDR, PIN_NFC_RST, PIN_NFC_IRQ);
-    s_nfc_ready = true;
 
-    /* 读取固件版本验证在线 (非致命) */
+    /* 读取固件版本验证在线 (P2-19: 只有版本读取成功才置 ready, 否则 UI 会
+     * 误显示"NFC 已就绪"而刷卡无反应; 失败返回 ESP_ERR_NOT_FOUND 供上层提示) */
     uint8_t fw[4] = {0};
     if (nfc_get_firmware_version(fw) == ESP_OK) {
         ESP_LOGI(TAG, "PN532 固件: IC=0x%02X Ver=%d.%d", fw[0], fw[1], fw[2]);
+        s_nfc_ready = true;
 
         /* SAMConfiguration: 设置 SAM 为 Normal 模式 (克隆芯片 mode=0x00 报错,
          * mode=0x01 返回成功 D5 15, 与 Adafruit 库一致). */
@@ -399,6 +400,7 @@ esp_err_t nfc_init(void)
         ESP_LOGW(TAG, "PN532 地址探测: err=%s(%d) 读到status=0x%02X RST=%d IRQ=%d",
                  esp_err_to_name(e), (int)e, st,
                  gpio_get_level(PIN_NFC_RST), gpio_get_level(PIN_NFC_IRQ));
+        return ESP_ERR_NOT_FOUND;   /* P2-19: 芯片不在线, UI 显示"NFC 未连接" */
     }
 
     return ESP_OK;
