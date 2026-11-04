@@ -764,18 +764,25 @@ static void load_from_default(void)
     action_unlock();
 }
 
-static void add_action(nfc_action_t **list, int *cnt, int *cap, nfc_action_t *a)
+/* P2-17: 扩容失败时必须整体回滚 —— 原实现先把 *cap 放大再 realloc, 失败后
+ * *cap 已增大但 *list 仍为旧值(首次为 NULL), 下一次调用因 cnt < cap 跳过扩容,
+ * 直接 (*list)[0] = *a 造成空指针写。改为先算新容量, realloc 成功后才提交
+ * cap 与 list; 返回 false 交给调用方中止解析并释放本条规则字符串。 */
+static void release_rule_strings(nfc_action_t *a);   /* 定义在本文件后部 */
+static bool add_action(nfc_action_t **list, int *cnt, int *cap, nfc_action_t *a)
 {
     if (*cnt >= *cap) {
-        *cap = *cap ? *cap * 2 : 8;
-        nfc_action_t *tmp = realloc(*list, *cap * sizeof(nfc_action_t));
+        int new_cap = *cap ? *cap * 2 : 8;
+        nfc_action_t *tmp = realloc(*list, (size_t)new_cap * sizeof(nfc_action_t));
         if (!tmp) {
             ESP_LOGE(TAG, "映射表内存不足, 停止解析");
-            return;
+            return false;
         }
         *list = tmp;
+        *cap  = new_cap;
     }
     (*list)[(*cnt)++] = *a;
+    return true;
 }
 
 /* 解析一行的 6 个基本 + 4 个扩展字段到 nfc_action_t (调用方已填 a.type/uid_hex/count_target 等头部信息)。
@@ -839,6 +846,7 @@ static esp_err_t parse_map_file(void)
 
     nfc_action_t *list = NULL;
     int cap = 0, cnt = 0;
+    bool oom = false;   /* P2-17: 扩容失败即中止解析 */
     char line[512]; /* 允许 CHAIN 长步骤字符串 */
 
     while (fgets(line, sizeof(line), f)) {
@@ -1056,11 +1064,24 @@ static esp_err_t parse_map_file(void)
             }
         }
 
-        add_action(&list, &cnt, &cap, &a);
+        if (!add_action(&list, &cnt, &cap, &a)) {
+            /* P2-17: 本条规则的字符串已 str_dup 但未入库, 必须就地释放 */
+            release_rule_strings(&a);
+            oom = true;
+            break;
+        }
     }
     int read_err = ferror(f);
     fclose(f);
     fatfs_unlock();
+
+    if (oom) {
+        /* P2-17: 已解析部分整批作废, 保持内存中现有规则不变, 避免"半份映射表" */
+        for (int i = 0; i < cnt; i++) release_rule_strings(&list[i]);
+        free(list);
+        ESP_LOGE(TAG, "解析 %s 时内存不足, 本次保持原有规则不变", NFC_MAP_PATH);
+        return ESP_ERR_NO_MEM;
+    }
     if (read_err) {
         ESP_LOGW(TAG, "读取映射文件 %s 过程中发生 I/O 错误(errno=%d), 已解析 %d 条",
                  NFC_MAP_PATH, errno, cnt);
