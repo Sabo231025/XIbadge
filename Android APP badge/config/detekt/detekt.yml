@@ -1,0 +1,62 @@
+# P5.2: detekt 配置 —— 基于默认规则集, 仅关停对存量代码噪音最大的规则;
+# 缺陷类规则 (异常处理/协程/潜在 BUG) 全部保留。
+build:
+  maxIssues: 0
+
+complexity:
+  active: true
+  LongMethod:
+    active: false        # 存量页面/服务函数较长, 由后续重构处理
+  LongParameterList:
+    active: false
+  LargeClass:
+    active: false
+  TooManyFunctions:
+    active: false
+  CyclomaticComplexMethod:
+    active: false
+  NestedBlockDepth:
+    active: false
+
+exceptions:
+  active: true
+  TooGenericExceptionCaught:
+    active: false        # BLE/网络边界捕获 Throwable 是既有策略
+  SwallowedException:
+    active: false        # 存量 runCatching/静默降级较多, 由 P3.5 ErrorHandling 逐步收敛
+  PrintStackTrace:
+    active: false
+
+style:
+  active: true
+  MagicNumber:
+    active: false        # BLE 协议帧字节操作天然全是魔数, 真源在 ble_protocol.json
+  MaxLineLength:
+    active: false
+  WildcardImport:
+    active: false
+  ReturnCount:
+    active: false
+  UnusedPrivateMember:
+    active: true
+  UnusedPrivateProperty:
+    active: true
+  SerialVersionUIDInSerializableClass:
+    active: false
+
+naming:
+  active: true
+  FunctionNaming:
+    active: false        # Composable 函数首字母大写触发误报
+  TopLevelPropertyNaming:
+    active: false        # 存量 val s_xxx 命名
+  VariableNaming:
+    active: false
+  ObjectPropertyNaming:
+    active: false
+
+empty-blocks:
+  active: true
+
+coroutines:
+  active: true

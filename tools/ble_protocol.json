@@ -1,0 +1,176 @@
+{
+  "_comment": "电子吧唧 BLE 协议单一真源 (Single Source of Truth)。双端常量由此文件生成: tools/gen_ble_protocol.py -> 固件 ble_protocol.h + APP BleProtocolGen.kt。修改协议时只改这里, 然后运行生成脚本, 禁止手改生成文件。",
+  "protocol_version": "1.3",
+  "device_name": "XI-BADGE",
+  "services": {
+    "image": {
+      "uuid": "0x0B00",
+      "inst_id": "0x0B",
+      "chars": {
+        "write": "0x0B01",
+        "edit": "0x0B02"
+      }
+    },
+    "voice": {
+      "uuid": "0x0C00",
+      "inst_id": "0x0C",
+      "chars": {
+        "tx": "0x0C01",
+        "rx": "0x0C02"
+      }
+    },
+    "media": {
+      "uuid": "0x0D00",
+      "inst_id": "0x0D",
+      "chars": {
+        "ctrl": "0x0D01"
+      }
+    },
+    "wifi_cfg": {
+      "uuid": "0x0E00",
+      "inst_id": "0x0E",
+      "chars": {
+        "write": "0x0E01"
+      }
+    },
+    "time_sync": {
+      "uuid": "0x0F00",
+      "inst_id": "0x0F",
+      "chars": {
+        "write": "0x0F01"
+      }
+    },
+    "dev_info": {
+      "uuid": "0x1000",
+      "inst_id": "0x10",
+      "chars": {
+        "read": "0x1001"
+      }
+    },
+    "notify": {
+      "uuid": "0x1100",
+      "inst_id": "0x11",
+      "chars": {
+        "text": "0x1101",
+        "cat": "0x1102",
+        "ack": "0x1103"
+      }
+    },
+    "nfc_edit": {
+      "uuid": "0x1200",
+      "inst_id": "0x12",
+      "chars": {
+        "file_read": "0x1201",
+        "file_write": "0x1202",
+        "capture_uid": "0x1203"
+      }
+    },
+    "config": {
+      "uuid": "0x1400",
+      "inst_id": "0x14",
+      "chars": {
+        "write": "0x1401"
+      }
+    },
+    "ccc": {
+      "uuid": "0x2902"
+    }
+  },
+  "image": {
+    "_comment": "图传: 头包[type 1B][filename 22B][len 3B BE]=26B(legacy) / v1.3+[type 1B][flags 1B][filename 22B][len 3B BE]=27B; 数据包[seq 1B][isEnd 1B][payload]; CRC尾包[0xFC][0xFC][crc32 4B LE]; 结果notify [0xFC][status 1B][offset 4B LE 可选]",
+    "type_header": "0xFD",
+    "header_legacy_size": 26,
+    "header_v13_size": 27,
+    "header_flags_resume": 1,
+    "_flags_comment": "flags bit0=RESUME_CAPABLE: APP 支持断点续传; 续传由固件临时文件大小决定, APP 收到 RESUME(offset) 后从 offset 起重新按 seq=0 连续发送",
+    "type_switch": "0xFF",
+    "type_delete": "0xF1",
+    "type_list": "0xF2",
+    "_list_comment": "0xF2 请求走图片编辑包 [filename 23B 占位][0xF2]; 响应 notify: [0xF2][seq 1B][isLast 1B][count 1B][entry...], entry=[filename 23B(edit_filename_max)][size 4B LE]; 固件每包最多 8 条、总量上限 200 条",
+    "type_crc": "0xFC",
+    "filename_max": 22,
+    "edit_filename_max": 23,
+    "header_size": 26,
+    "edit_packet_size": 24,
+    "max_size": 5242880,
+    "crc_timeout_ms": 3000,
+    "result_ok": 0,
+    "result_crc_mismatch": 1,
+    "result_write_failed": 2,
+    "result_incomplete": 3,
+    "result_overflow": 4,
+    "result_seq_error": 5,
+    "result_no_crc": 6,
+    "result_resume": 7,
+    "result_ext_unsupported": 8,
+    "_ext_comment": "通用文件上传按扩展名分派: .jpg/.jpeg=切壁纸 .gif=切动态壁纸 .mp3/.wav/.avi/.mjpeg=仅存储(供NFC规则/媒体播放) .txt=存储(nfc_map.txt 自动热重载); 其他扩展名 result=8 拒绝"
+  },
+  "voice": {
+    "_comment": "语音帧双向一致: [magic 'VA' 2B][total_len 4B LE][codec 1B][sr 2B LE][ch 1B] + PCM",
+    "magic": "0x4156",
+    "hdr_size": 10,
+    "uplink_sample_rate": 16000,
+    "uplink_channels": 1,
+    "downlink_sample_rate": 44100,
+    "downlink_channels": 2,
+    "max_payload": 509,
+    "_max_payload_comment": "MTU 512 - 3B notify 头",
+    "rx_buffer_max": 1048576
+  },
+  "media": {
+    "cmd_play": "0xF2",
+    "cmd_play_audio": "0xF3",
+    "cmd_stop": "0xFE",
+    "ctrl_size": 23,
+    "_comment": "控制包 [cmd 1B][name 22B]: 0xF2 播放视频 / 0xF3 播放音频(WAV PCM, 固件 worker 任务异步执行) / 0xFE 停止"
+  },
+  "nfc_edit_errs": {
+    "err_ok": 0,
+    "err_path": 1,
+    "err_too_big": 2,
+    "err_sd": 3,
+    "err_reload": 4,
+    "err_frame": 5,
+    "err_busy": 6,
+    "_comment": "0x1200 读写状态码: 经 file_read notify 通道回传 [0xFD][err], APP 按此表显示用户可读文案"
+  },
+  "wifi_cfg": {
+    "ssid_max": 32,
+    "password_max": 64,
+    "packet_max": 99
+  },
+  "time_sync": {
+    "min_ts": 1577836800,
+    "max_ts": 4102444800,
+    "_comment": "2020-01-01 ~ 2100-01-01 合法窗口"
+  },
+  "config": {
+    "_comment": "配置写 0x1401: [cmd 1B][len 1B][payload len B][crc32 4B LE], CRC 覆盖 cmd+len+payload; payload 上限 = max_size - header_size - 4 = 58B; 亮度[1B 0..100] 旋转[1B 0..3] 主题[RGB 3B] 刷新[1B 0/1] 蜂鸣[ms 1B] 关机/重启[len=0] 读版本[len=0, notify 回传版本串]; 音量[1B 0..100] 背光[dim_s 2B LE][off_s 2B LE][dim_pct 1B] 时间制式[1B 0=12h 1=24h] 深睡超时[min 2B LE 1..720]",
+    "cmd_brightness": 1,
+    "cmd_rotation": 2,
+    "cmd_theme": 3,
+    "cmd_refresh": 4,
+    "cmd_power_off": 5,
+    "cmd_reboot": 6,
+    "cmd_beep": 7,
+    "cmd_read_fw_version": 8,
+    "header_size": 2,
+    "payload_max": 58,
+    "max_size": 64,
+    "cmd_volume": 9,
+    "cmd_backlight": 10,
+    "cmd_time_format": 11,
+    "cmd_sleep_timeout": 12
+  },
+  "_ota_removed_comment": "OTA 固件升级 (0x1300/0x1301/0x1302) 已于 2026-11-04 整体下线: 固件与 APP 均移除入口, 固件只能通过 USB 烧录升级。分区表 ota_0/ota_1 暂时保留未改动。",
+  "notify_categories": {
+    "wechat": 1,
+    "qq": 2,
+    "call": 3,
+    "sms": 4,
+    "system": 5,
+    "calendar": 6,
+    "dingtalk": 7,
+    "other": 99
+  }
+}

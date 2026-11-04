@@ -1,0 +1,11 @@
+# Name,     Type, SubType,  Offset,   Size,    Flags
+nvs,         data, nvs,      0x9000,   0x6000,
+phy_init,    data, phy,      0xf000,   0x1000,
+factory,     app,  factory,  0x10000,  0x400000,
+# P6: OTA A/B 升级分区 (16MB Flash; 协议 OTA_MAX_FW_SIZE=2MB, 4MB 分区留足增长余量)
+# 运行 factory → esp_ota_get_next_update_partition 返回 ota_0; 运行 ota_0/ota_1 → 返回另一个
+ota_0,       app,  ota_0,    0x410000, 0x400000,
+ota_1,       app,  ota_1,    0x810000, 0x400000,
+# P3.1: coredump 落盘分区, 16KB 足以保存 panic 时的寄存器+栈帧+部分堆
+# 子类型 0x03 (ESP_PARTITION_SUBTYPE_DATA_COREDUMP), esp_core_dump 组件自动定位
+coredump,    data, coredump, 0xC10000, 0x4000,

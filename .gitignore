@@ -1,0 +1,98 @@
+# =====================================================================
+# 吧唧项目根仓库 .gitignore
+# 原则：只跟踪“能重建产品所需的最小集合”（源码、协议真源、构建配置、
+#       审查/设计文档、素材），排除构建产物、本地环境、一次性调试残留、
+#       大体积二进制与可能含设备凭据的转储文件。
+# =====================================================================
+
+# ---------------- 1. 构建产物 / 依赖下载物 ----------------
+# ESP-IDF 构建目录（含 map/elf/bin、CMake 缓存），任何一层 build 都不入库
+**/build/
+/program/.cache/
+# 组件管理器按 dependencies.lock 自动下载，不入库
+/program/managed_components/
+# Android 构建产物与 Gradle/Kotlin 缓存
+**/.gradle/
+**/.kotlin/
+**/.idea/
+**/local.properties
+/captures
+.externalNativeBuild
+.cxx
+
+# ---------------- 2. 本地环境 / IDE 状态 ----------------
+*.iml
+.vscode/
+.screenshots/
+.workbuddy/
+/program/.clangd
+# .trae 只保留审查记录与设计文档，其余为 IDE/会话状态
+.trae/*
+!.trae/reviews/
+!.trae/documents/
+
+# ---------------- 3. 改动前的源码备份 ----------------
+# 各阶段修复前留的 *.bak-<阶段>-<日期> 快照只用于本机回滚，不入库
+*.bak-*
+/program/sdkconfig.old
+
+# ---------------- 4. 设备转储 / 可执行体 / 固件镜像 ----------------
+# dump*.bin 为整片/NVS 分区转储（24KB 与 NVS 0x6000 一致），可能含 Wi-Fi 明文凭据
+/dump*.bin
+*.bin
+*.elf
+*.hex
+*.map
+*.trace
+
+# ---------------- 5. 大体积二进制 / CAD / 参考资料 ----------------
+/3D_PCB.step
+*.step
+*.stl
+*.avi
+*.pdf
+*.hyp
+*.net
+*.svg
+# Python 字节码缓存
+__pycache__/
+*.pyc
+# 第三方参考资料与模型（体积大、可从上游获得，不属于本项目源码）
+/3D/
+/CubismSdkForNative-5-r.5/
+/LCD屏幕调试资料/
+
+# ---------------- 6. 串口/调试日志与一次性探针脚本 ----------------
+*.log
+/boot_*.txt
+/build_*.txt
+/cap_*.txt
+/logcat_*.txt
+/flash_*.txt
+/recfg_*.txt
+/reconfig_*.txt
+/diag_cur.txt
+/sclk_check_log.txt
+/pintest_log.txt
+/_hw_*.txt
+/_usb_devices.txt
+# 一次性探针/烧写脚本：硬编码本机 COM 口与绝对路径，不可移植
+/_*.py
+/flash_*.py
+/serial_*.py
+/compute_hash.py
+/patch_lock.py
+/flash_writer.c
+/test_*.c
+/test_*.S
+/_probe.cmake
+/_probe/
+/program/_*.py
+/program/_*.ps1
+/board_cpu0.cfg
+/esp32s3_cpu0.cfg
+/ocd.cfg
+
+# ---------------- 7. 杂项 ----------------
+.DS_Store
+Thumbs.db

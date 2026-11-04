@@ -1,0 +1,472 @@
+#include "voice_capture.h"
+
+#include "audio.h"      /* audio_init_mic / audio_record / audio_play_pcm */
+#include "gpio.h"       /* PIN_KEY */
+#include "fatfs.h"      /* fatfs_write_file */
+#include "ble.h"        /* voice_send_audio / voice_set_rx_callback / voice_hdr_t */
+#include "esp_log.h"
+#include "freertos/queue.h"
+#include "esp_heap_caps.h"
+#include "driver/gpio.h"
+#include "esp_timer.h"
+#include "esp_task_wdt.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+static const char *TAG = "VOICE";
+
+/* 下行音频(手机 TTS)重组状态与播放队列 —— 前置声明, 供 voice_capture_init 引用 */
+typedef struct {
+    bool     active;
+    uint32_t total;
+    uint32_t got;
+    uint8_t *buf;
+} vc_rx_asm_t;
+
+typedef struct {
+    uint8_t *buf;
+    size_t   frames;   /* 44.1k 立体声 16-bit = 4 字节/帧 */
+} vc_play_item_t;
+
+static QueueHandle_t s_vc_play_q = NULL;
+/* P1-11: 因播放队列满而丢弃的下行分段累计计数。队列溢出时不再"只丢不计数",
+ * 首次及每 10 段打一条 WARN, 便于用串口判断丢段规模又不会刷屏。 */
+static uint32_t s_play_drop_cnt = 0;
+static vc_rx_asm_t   s_rx_asm = {false, 0, 0, NULL};
+static voice_state_cb_t s_state_cb = NULL;   /* 语音状态回调(UI 经 voice_capture_set_state_cb 订阅) */
+
+/* P3.2: 下行重组超时 10s: TTS 中途断连或丢帧导致重组缓冲永久滞留, 最大 1MB.
+ * 在首包到达时启动一次性定时器, 超时回调重置 s_rx_asm 并 free 缓冲. */
+#define VC_RX_ASM_TIMEOUT_US   (10LL * 1000 * 1000)
+static esp_timer_handle_t s_rx_asm_timer = NULL;
+/* 重组状态互斥锁: 访问者有两个 —— BT 写回调(voice_downlink_rx) 与 esp_timer
+ * 超时回调, 分属不同任务, 必须用锁串行化。
+ * 曾经改成"超时只置标志、free 挪到写回调入口", 结果更糟: APP 停止发送后再无写回调,
+ * 1MB 的重组缓冲永久滞留, 多轮对话累积把 PSRAM 吃光 → PTT 录音 441KB 分配失败
+ * (实测 4 次 "录音失败: ESP_ERR_NO_MEM")。故回到"超时直接 free" + 加锁保护。 */
+static SemaphoreHandle_t s_rx_asm_mux = NULL;
+static void rx_asm_lock(void)
+{
+    if (s_rx_asm_mux) xSemaphoreTake(s_rx_asm_mux, portMAX_DELAY);
+}
+static void rx_asm_unlock(void)
+{
+    if (s_rx_asm_mux) xSemaphoreGive(s_rx_asm_mux);
+}
+static void rx_asm_timeout_cb(void *arg)
+{
+    (void)arg;
+    rx_asm_lock();
+    if (s_rx_asm.active) {
+        ESP_LOGW(TAG, "下行重组超时 10s, 丢弃已收 %u/%u 字节",
+                 (unsigned)s_rx_asm.got, (unsigned)s_rx_asm.total);
+        if (s_rx_asm.buf) free(s_rx_asm.buf);
+        memset(&s_rx_asm, 0, sizeof(s_rx_asm));
+    }
+    rx_asm_unlock();
+}
+static void rx_asm_timer_start(void)
+{
+    if (!s_rx_asm_timer) {
+        const esp_timer_create_args_t targs = { .callback = &rx_asm_timeout_cb, .name = "vc_rx_to" };
+        esp_timer_create(&targs, &s_rx_asm_timer);
+    }
+    if (s_rx_asm_timer) {
+        esp_timer_stop(s_rx_asm_timer);
+        esp_timer_start_once(s_rx_asm_timer, VC_RX_ASM_TIMEOUT_US);
+    }
+}
+static void rx_asm_timer_stop(void)
+{
+    if (s_rx_asm_timer) esp_timer_stop(s_rx_asm_timer);
+}
+
+/* 前向声明 */
+static void voice_downlink_rx(const uint8_t *data, size_t len);
+static void voice_playback_task(void *arg);
+
+/* 采集分块：240(dma_frame_num) 的整数倍帧 * 4 字节/帧，避免 audio_record 对齐失败 */
+#define VC_CHUNK_FRAMES   2400
+#define VC_CHUNK_BYTES    (VC_CHUNK_FRAMES * 4)
+
+/* 短按上限：超过此值视为长按，交给 power.c 处理深睡 */
+#define VC_KEY_SHORT_MAX_MS   1500
+/* 短按后录制的固定时长（MVP：先录固定窗，验证采集链路；BLE 发送在 Phase 2） */
+#define VC_REC_DURATION_MS    5000
+
+static void *vc_malloc(size_t size)
+{
+    void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+    if (!p) p = malloc(size);
+    return p;
+}
+
+/* -------------------- WAV 写入 -------------------- */
+typedef struct {
+    uint8_t  riff[4];          /* "RIFF" */
+    uint32_t riff_size;        /* 36 + data_size */
+    uint8_t  wave[4];          /* "WAVE" */
+    uint8_t  fmt[4];           /* "fmt " */
+    uint32_t fmt_size;         /* 16 */
+    uint16_t audio_format;     /* 1 = PCM */
+    uint16_t num_channels;     /* 1 */
+    uint32_t sample_rate;      /* 16000 */
+    uint32_t byte_rate;        /* sr * ch * bytes_per_sample */
+    uint16_t block_align;      /* ch * bytes_per_sample */
+    uint16_t bits_per_sample;  /* 16 */
+    uint8_t  data[4];          /* "data" */
+    uint32_t data_size;        /* samples * 2 */
+} __attribute__((packed)) wav_header_t;
+
+esp_err_t voice_capture_init(void)
+{
+    /* 启用 ES8311 ADC + I2S RX（须在 audio_init() 之后） */
+    esp_err_t ret = audio_init_mic();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "audio_init_mic 失败: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    /* 重组状态互斥锁(超时回调与 BT 写回调串行化) */
+    if (s_rx_asm_mux == NULL) {
+        s_rx_asm_mux = xSemaphoreCreateMutex();
+    }
+
+    /* 下行播放队列 + 任务 (避免 BT 写回调内阻塞 I2S) */
+    if (s_vc_play_q == NULL) {
+        /* 深度 8: APP 把 TTS 切成 20ms 小段逐段下发, 队列用于吸收 BLE 突发投递
+         * (~160ms 缓冲)。P1-11 前每段播放还有 30ms 固定延时 + 功放开关, 消费慢于
+         * 生产(实测丢 73 段); 现在段间无延时, 消费≈实时 20ms/段, 队列不再持续溢出。 */
+        s_vc_play_q = xQueueCreate(8, sizeof(vc_play_item_t));
+        if (s_vc_play_q) {
+            BaseType_t tr = xTaskCreate(voice_playback_task, "voice_pb", 4096, NULL, 6, NULL);
+            if (tr != pdPASS) ESP_LOGE(TAG, "下行播放任务创建失败");
+        } else {
+            ESP_LOGE(TAG, "下行播放队列创建失败");
+        }
+    }
+    /* 注册手机->设备的下行音频回调 */
+    voice_set_rx_callback(voice_downlink_rx);
+
+    ESP_LOGI(TAG, "语音采集初始化完成 (上行 %dHz 单声道 / 下行 44.1k 立体声)", VOICE_TARGET_RATE_HZ);
+    return ESP_OK;
+}
+
+/* 线性插值重采样：44.1k 单声道 -> 16k 单声道 */
+static void resample_44k1_to_16k(const int16_t *src, size_t src_n,
+                                 int16_t *dst, size_t dst_n)
+{
+    double ratio = (double)VOICE_TARGET_RATE_HZ / (double)VOICE_CAPTURE_RATE_HZ; /* ~0.3628 */
+    for (size_t i = 0; i < dst_n; i++) {
+        double pos = i / ratio;            /* = i * 44100 / 16000 */
+        size_t i0 = (size_t)pos;
+        size_t i1 = i0 + 1;
+        if (i1 >= src_n) i1 = src_n - 1;
+        double frac = pos - (double)i0;
+        int32_t s0 = src[i0];
+        int32_t s1 = src[i1];
+        int32_t v = (int32_t)(s0 * (1.0 - frac) + s1 * frac);
+        if (v >  32767) v =  32767;
+        if (v < -32768) v = -32768;
+        dst[i] = (int16_t)v;
+    }
+}
+
+esp_err_t voice_capture_record(uint32_t duration_ms, int16_t **out_pcm, size_t *out_samples)
+{
+    if (out_pcm == NULL || out_samples == NULL) return ESP_ERR_INVALID_ARG;
+    if (duration_ms == 0 || duration_ms > 30000) return ESP_ERR_INVALID_ARG;
+
+    size_t frames_44k = (size_t)((uint64_t)duration_ms * VOICE_CAPTURE_RATE_HZ / 1000);
+    size_t src_n = frames_44k;   /* 单声道样本数（取左声道） */
+
+    int16_t *src = (int16_t *)vc_malloc(src_n * sizeof(int16_t));
+    if (!src) { ESP_LOGE(TAG, "src 缓冲分配失败"); return ESP_ERR_NO_MEM; }
+
+    uint8_t *chunk = (uint8_t *)malloc(VC_CHUNK_BYTES);
+    if (!chunk) { free(src); ESP_LOGE(TAG, "chunk 缓冲分配失败"); return ESP_ERR_NO_MEM; }
+
+    size_t got = 0;              /* 已采单声道样本数 */
+    size_t remain_frames = frames_44k;
+    while (remain_frames > 0) {
+        size_t frames_this = (remain_frames > VC_CHUNK_FRAMES) ? VC_CHUNK_FRAMES : remain_frames;
+        size_t nbytes = frames_this * 4;   /* 44.1k 立体声 16-bit = 4 字节/帧 */
+        esp_err_t r = audio_record(chunk, nbytes, 1000);
+        if (r != ESP_OK) {
+            ESP_LOGE(TAG, "audio_record 失败: %s", esp_err_to_name(r));
+            break;
+        }
+        for (size_t f = 0; f < frames_this && got < src_n; f++) {
+            /* 立体声帧: [L_low, L_high, R_low, R_high]；取左声道 */
+            int16_t l = (int16_t)((uint16_t)chunk[f * 4] | ((uint16_t)chunk[f * 4 + 1] << 8));
+            src[got++] = l;
+        }
+        remain_frames -= frames_this;
+    }
+    free(chunk);
+
+    if (got < src_n) {
+        ESP_LOGW(TAG, "实际采集 %u/%u 帧（不足或超时）", (unsigned)got, (unsigned)src_n);
+    }
+
+    /* 实际样本数可能少于预期（超时），按 got 推导输出长度，避免越界读取未填充样本 */
+    size_t eff_dst_n = (size_t)((double)got * VOICE_TARGET_RATE_HZ / VOICE_CAPTURE_RATE_HZ);
+
+    int16_t *dst = (int16_t *)vc_malloc(eff_dst_n * sizeof(int16_t));
+    if (!dst) { free(src); ESP_LOGE(TAG, "dst 缓冲分配失败"); return ESP_ERR_NO_MEM; }
+    resample_44k1_to_16k(src, got, dst, eff_dst_n);
+    free(src);
+
+    *out_pcm = dst;
+    *out_samples = eff_dst_n;
+    return ESP_OK;
+}
+
+esp_err_t voice_capture_write_wav(const char *path, const int16_t *pcm, size_t samples)
+{
+    if (!path || !pcm || samples == 0) return ESP_ERR_INVALID_ARG;
+
+    wav_header_t h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.riff, "RIFF", 4);
+    h.riff_size       = (uint32_t)(36 + samples * sizeof(int16_t));
+    memcpy(h.wave, "WAVE", 4);
+    memcpy(h.fmt,  "fmt ", 4);
+    h.fmt_size        = 16;
+    h.audio_format    = 1;                 /* PCM */
+    h.num_channels    = 1;
+    h.sample_rate     = VOICE_TARGET_RATE_HZ;
+    h.byte_rate       = VOICE_TARGET_RATE_HZ * 1 * sizeof(int16_t);
+    h.block_align     = 1 * sizeof(int16_t);
+    h.bits_per_sample = 16;
+    memcpy(h.data, "data", 4);
+    h.data_size       = (uint32_t)(samples * sizeof(int16_t));
+
+    size_t total = sizeof(wav_header_t) + h.data_size;
+    uint8_t *blob = (uint8_t *)malloc(total);
+    if (!blob) return ESP_ERR_NO_MEM;
+    memcpy(blob, &h, sizeof(wav_header_t));
+    memcpy(blob + sizeof(wav_header_t), pcm, h.data_size);
+
+    esp_err_t r = fatfs_write_file(path, blob, total);
+    free(blob);
+    if (r == ESP_OK) ESP_LOGI(TAG, "WAV 已写入 %s (%u 样本, %u 字节)", path, (unsigned)samples, (unsigned)total);
+    else             ESP_LOGE(TAG, "WAV 写入 %s 失败: %s", path, esp_err_to_name(r));
+    return r;
+}
+
+esp_err_t voice_capture_record_to_wav(const char *path, uint32_t duration_ms)
+{
+    int16_t *pcm = NULL;
+    size_t n = 0;
+    esp_err_t r = voice_capture_record(duration_ms, &pcm, &n);
+    if (r != ESP_OK) return r;
+    r = voice_capture_write_wav(path, pcm, n);
+    free(pcm);
+    return r;
+}
+
+/* -------------------- 下行音频(手机 TTS)重组 + 播放 --------------------
+ * 手机回传 44.1k 立体声 PCM, 经 BLE 写入 voice_rx 特征, 采用与上行一致的
+ * VA 帧头 + 续传分片。GATT 写回调上下文不能直接做 I2S 播放(会阻塞 BT 栈),
+ * 因此重组完成后把缓冲交给独立播放任务处理。 */
+static void voice_playback_task(void *arg)
+{
+    (void)arg;
+    vc_play_item_t item;
+    /* 本任务刻意不注册任务看门狗: 它以 portMAX_DELAY 阻塞等队列, 且
+     * audio_play_pcm 播放一段 TTS 可能长于 TWDT 超时(5s), 注册后会把正常的
+     * 空闲等待与长音频播放误判为死机而复位。其行为由用户可感知的播放结果保证。 */
+    while (1) {
+        if (xQueueReceive(s_vc_play_q, &item, portMAX_DELAY) == pdTRUE) {
+            ESP_LOGI(TAG, "播放下行 TTS 音频 %u 帧", (unsigned)item.frames);
+            if (s_state_cb) s_state_cb(VC_STATE_SPEAKING, NULL);
+            /* P1-11: 不在此处做音量缩放。系统音量(beep_vol 对数曲线 + 0.8 满幅上限)
+             * 统一由唯一输出层 audio_play_pcm() 施加; 这里再乘一次 vol/100 会形成
+             * 二次缩放(默认 50 档时合计约 0.0126 ≈ -38dB, TTS 几乎不可闻)。
+             * 本层保持直通, 避免两条音量曲线(线性 vs 对数)叠加。 */
+            audio_play_pcm((const int16_t *)item.buf, item.frames);
+            if (s_state_cb) s_state_cb(VC_STATE_IDLE, NULL);
+            free(item.buf);
+        }
+    }
+}
+
+/* BLE 写回调: 重组 VA 帧, 满帧后投递播放队列。
+ * 全程持有 s_rx_asm_mux, 与 10s 超时回调互斥(详见锁定义处注释)。 */
+static void voice_downlink_rx(const uint8_t *data, size_t len)
+{
+    if (data == NULL || len == 0) return;
+    rx_asm_lock();
+
+    if (!s_rx_asm.active) {
+        if (len < VOICE_HDR_SIZE) {
+            ESP_LOGE(TAG, "下行首包过短(%u)", (unsigned)len);
+            rx_asm_unlock();
+            return;
+        }
+        if (data[0] != 'V' || data[1] != 'A') {
+            ESP_LOGE(TAG, "下行非 VA 帧头");
+            rx_asm_unlock();
+            return;
+        }
+        const voice_hdr_t *h = (const voice_hdr_t *)data;
+        if (h->total_len == 0 || h->total_len > VOICE_RX_BUF_CAP) {
+            ESP_LOGE(TAG, "下行长度异常 %u", (unsigned)h->total_len);
+            rx_asm_unlock();
+            return;
+        }
+        if (s_rx_asm.buf) free(s_rx_asm.buf);
+        s_rx_asm.buf = (uint8_t *)vc_malloc(h->total_len);
+        if (!s_rx_asm.buf) {
+            ESP_LOGE(TAG, "下行缓冲分配失败");
+            memset(&s_rx_asm, 0, sizeof(s_rx_asm));
+            rx_asm_unlock();
+            return;
+        }
+        s_rx_asm.total  = h->total_len;
+        s_rx_asm.got    = 0;
+        s_rx_asm.active = true;
+        rx_asm_timer_start();   /* P3.2: 首包启动重组超时 */
+        size_t pcm_in_first = len - VOICE_HDR_SIZE;
+        if (pcm_in_first > s_rx_asm.total) pcm_in_first = s_rx_asm.total;
+        memcpy(s_rx_asm.buf, data + VOICE_HDR_SIZE, pcm_in_first);
+        s_rx_asm.got = (uint32_t)pcm_in_first;
+        ESP_LOGI(TAG, "下行开始: 总 %u 字节, 首包 PCM %u", (unsigned)s_rx_asm.total, (unsigned)pcm_in_first);
+    } else {
+        size_t remain = s_rx_asm.total - s_rx_asm.got;
+        size_t copy = (len > remain) ? remain : len;
+        memcpy(s_rx_asm.buf + s_rx_asm.got, data, copy);
+        s_rx_asm.got += (uint32_t)copy;
+    }
+
+    if (s_rx_asm.active && s_rx_asm.got >= s_rx_asm.total) {
+        rx_asm_timer_stop();    /* P3.2: 完成满帧, 取消超时 */
+        if (s_rx_asm.total % 4 != 0) {
+            ESP_LOGE(TAG, "下行长度 %u 非 4 倍数, 丢弃", (unsigned)s_rx_asm.total);
+            free(s_rx_asm.buf);
+        } else {
+            vc_play_item_t item = { .buf = s_rx_asm.buf, .frames = s_rx_asm.total / 4 };
+            if (s_vc_play_q == NULL || xQueueSend(s_vc_play_q, &item, 0) != pdTRUE) {
+                /* P1-11: 丢段计数 + 限频告警(首次与每 10 段), 便于现场定位丢段规模 */
+                uint32_t drops = ++s_play_drop_cnt;
+                if (drops == 1 || (drops % 10) == 0) {
+                    ESP_LOGW(TAG, "播放队列满: 丢弃下行分段(累计 %u 段, 本段 %u 帧)",
+                             (unsigned)drops, (unsigned)item.frames);
+                }
+                free(s_rx_asm.buf);
+            } else {
+                ESP_LOGI(TAG, "下行重组完成 %u 字节, 已投递播放", (unsigned)s_rx_asm.total);
+            }
+        }
+        s_rx_asm.buf = NULL;
+        s_rx_asm.active = false;
+        s_rx_asm.total = 0;
+        s_rx_asm.got = 0;
+    }
+    rx_asm_unlock();
+}
+
+/* -------------------- Push-to-talk 任务 -------------------- */
+void voice_capture_set_state_cb(voice_state_cb_t cb)
+{
+    s_state_cb = cb;
+}
+
+/* 单次 PTT 流程: 录音固定时长 -> BLE 上行至手机(失败回退 WAV) */
+static void ptt_run_once(void)
+{
+    int16_t *pcm = NULL;
+    size_t n = 0;
+    if (s_state_cb) s_state_cb(VC_STATE_LISTENING, NULL);
+    esp_err_t r = voice_capture_record(VC_REC_DURATION_MS, &pcm, &n);
+    if (s_state_cb) s_state_cb(VC_STATE_THINKING, NULL);
+    if (r == ESP_OK && pcm && n > 0) {
+        r = voice_send_audio((const uint8_t *)pcm, n * sizeof(int16_t));
+        if (r != ESP_OK) {
+            ESP_LOGE(TAG, "BLE 上行失败: %s (回退存 WAV)", esp_err_to_name(r));
+            voice_capture_write_wav("/sdcard/voice_test.wav", pcm, n);
+        } else {
+            ESP_LOGI(TAG, "语音已 BLE 上行至手机 (%u 字节)", (unsigned)(n * sizeof(int16_t)));
+        }
+        free(pcm);
+    } else {
+        /* 带上内存水位: 5s@44.1k 的采集缓冲要 441KB, 分配失败时能直接看出
+         * 是 PSRAM 被吃光(泄漏)还是碎片化(总空闲够但没有连续块)。 */
+        ESP_LOGE(TAG, "录音失败: %s (PSRAM空闲=%u 最大连续块=%u 内部空闲=%u)",
+                 esp_err_to_name(r),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    }
+}
+
+/* 供 UI 按钮异步触发一次 PTT(不阻塞调用线程) */
+static void ptt_trigger_task(void *arg)
+{
+    (void)arg;
+    ptt_run_once();
+    vTaskDelete(NULL);
+}
+
+esp_err_t voice_capture_trigger_ptt(void)
+{
+    BaseType_t r = xTaskCreate(ptt_trigger_task, "ptt_trig", 4096, NULL, 5, NULL);
+    if (r != pdPASS) {
+        ESP_LOGE(TAG, "PTT 触发任务创建失败");
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static void ptt_task(void *arg)
+{
+    (void)arg;
+    gpio_set_direction(PIN_KEY, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(PIN_KEY, GPIO_PULLUP_ONLY);
+
+#ifdef CONFIG_ESP_TASK_WDT_EN
+    /* 常驻按键检测任务注册看门狗: 本任务卡死则短按录音彻底失效且无提示 */
+    esp_task_wdt_add(NULL);
+#endif
+
+    int64_t press_start = -1;
+    while (1) {
+#ifdef CONFIG_ESP_TASK_WDT_EN
+        esp_task_wdt_reset();
+#endif
+        int lvl = gpio_get_level(PIN_KEY);   /* 0 = 按下 */
+        if (lvl == 0) {
+            if (press_start < 0) press_start = esp_timer_get_time();
+        } else {
+            if (press_start >= 0) {
+                int64_t dur = (esp_timer_get_time() - press_start) / 1000;
+                press_start = -1;
+                if (dur >= 80 && dur < VC_KEY_SHORT_MAX_MS) {
+                    /* 录音(5s 固定窗) + 重采样 + BLE 上行耗时远超一个看门狗周期,
+                     * 交给一次性任务执行; 本任务只做按键检测, 保持 20ms 循环可喂狗。 */
+                    voice_capture_trigger_ptt();
+                }
+                /* dur >= 3s 交给 power.c 处理深度睡眠，本任务不介入 */
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+esp_err_t voice_capture_start_ptt_task(void)
+{
+    BaseType_t r = xTaskCreate(ptt_task, "ptt", 2048, NULL, 5, NULL);
+    if (r != pdPASS) {
+        ESP_LOGE(TAG, "PTT 任务创建失败 (free heap=%lu, block=%lu, internal=%lu)",
+                 (unsigned long)esp_get_free_heap_size(),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "Push-to-talk 任务已启动（短按 KEY 录音）");
+    return ESP_OK;
+}

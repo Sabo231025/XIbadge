@@ -1,0 +1,20 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!--
+      夜间主题: 与 values/themes.xml 完全一致 (Theme.SplashScreen + Material3 DayNight)
+      - DayNight 父主题本身已按 -night 自动切换, 无需在此重复定义颜色
+      - windowLightStatusBar 跟随系统 (深色模式系统会自动反转图标色)
+      - 保留此文件仅为覆盖旧 DarkActionBar 定义, 消除与日间主题的不一致
+    -->
+    <style name="Theme.Badge" parent="Theme.SplashScreen">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="windowSplashScreenBackground">@color/splash_bg</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash_icon</item>
+        <item name="postSplashScreenTheme">@style/Theme.Badge.Normal</item>
+    </style>
+
+    <style name="Theme.Badge.Normal" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

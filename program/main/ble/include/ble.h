@@ -1,0 +1,58 @@
+#pragma once
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "esp_err.h"
+#include "ble_protocol.h"   /* 协议常量(VOICE_HDR_SIZE/VOICE_RX_BUF_CAP 等)单一真源 */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void ble_init(void);
+
+/* ---------------- 语音帧协议 (设备<->手机, BLE 中继) ----------------
+ * 上行: 16k 单声道 PCM; 下行: 44.1k 立体声 PCM。双向帧格式一致:
+ *   [0:2]  magic     = 'V','A'
+ *   [2:6]  total_len (uint32 LE)  PCM 字节数(不含本 10 字节头)
+ *   [6]    codec     = 0 (PCM16)
+ *   [7:9]  sr        (uint16 LE)  采样率
+ *   [9]    ch        声道数
+ *   [10:]  PCM 数据(首包含头+首段, 后续包纯续传, 直到累计 = total_len) */
+typedef struct {
+    uint8_t  magic[2];
+    uint32_t total_len;
+    uint8_t  codec;
+    uint16_t sr;
+    uint8_t  ch;
+} __attribute__((packed)) voice_hdr_t;
+
+/* VOICE_HDR_SIZE / VOICE_RX_BUF_CAP 已由 ble_protocol.h 提供(与 APP 端同源) */
+
+/**
+ * @brief 把采集到的 16k 单声道 PCM 经 BLE 上行到手机(notify, 含 VA 帧头)。
+ * @param[in] pcm    PCM 缓冲(int16 LE)
+ * @param[in] len    PCM 字节数
+ * @return ESP_OK 成功; 未连接/服务未就绪/过大返回相应错误
+ */
+esp_err_t voice_send_audio(const uint8_t *pcm, size_t len);
+
+/**
+ * @brief 注册手机->设备的下行音频回调(下行 TTS PCM 经此进入重采样/播放)。
+ * @param[in] cb   回调: data/len 为单包 BLE 写入数据(VA 帧头或纯 PCM 续传)
+ */
+void voice_set_rx_callback(void (*cb)(const uint8_t *data, size_t len));
+
+/* 语音 GATT 服务是否已连接(手机已订阅下行) */
+bool ble_is_connected(void);
+
+/* 读取当前已连对端 MAC(6 字节); 返回 true 表示已连接并填入 out_mac */
+bool ble_get_peer_addr(uint8_t out_mac[6]);
+
+/* 主动断开当前 BLE 连接(断开后自动重启广播, 等待手机重连) */
+esp_err_t ble_disconnect(void);
+
+#ifdef __cplusplus
+}
+#endif

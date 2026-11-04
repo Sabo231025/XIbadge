@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SplashScreen 图标: 品牌蓝盾 + 内嵌白色描边
+  - 用于 windowSplashScreenAnimatedIcon, 显示在 splash_bg (#F9FAFB 浅 / #0B1220 深) 之上
+  - 蓝盾在浅/深背景下均具足够对比度
+  - 内盾白色描边呼应 ic_launcher_foreground 的内盾, 保持品牌一致性
+  - 路径与 ic_launcher_foreground 相同 (中心 72dp 安全区), 颜色反转以适配浅色 splash 背景
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 外盾 (品牌蓝填充) -->
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M32,30 L76,30 L76,52 Q76,72 54,84 Q32,72 32,52 Z" />
+    <!-- 内盾轮廓 (白色描边) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineJoin="round"
+        android:pathData="M40,40 L68,40 L68,54 Q68,66 54,76 Q40,66 40,54 Z" />
+</vector>

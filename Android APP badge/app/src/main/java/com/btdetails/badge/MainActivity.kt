@@ -1,0 +1,332 @@
+package com.btdetails.badge
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.bluetooth.BluetoothAdapter
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.provider.Settings
+import android.util.Log
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.btdetails.badge.cloud.CloudAiEvent
+import com.btdetails.badge.cloud.CloudDefaults
+import com.btdetails.badge.cloud.DashScopeCloudPipeline
+import com.btdetails.badge.permissions.PermissionManager
+import com.btdetails.badge.ui.components.BleStatusBar
+import com.btdetails.badge.ui.components.BottomNav
+import com.btdetails.badge.ui.theme.BadgeTheme
+import com.btdetails.badge.ui.theme.ThemeMode
+import com.btdetails.badge.ui.theme.extendedColors
+import java.util.Locale
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+// ====================== Shared ViewModel ======================
+
+private val KEY_API_KEY = stringPreferencesKey("dashscope_api_key")
+private val KEY_SYSTEM_PROMPT = stringPreferencesKey("dashscope_system_prompt")
+private val KEY_TTS_VOICE = stringPreferencesKey("dashscope_tts_voice")
+private val KEY_ENABLE_CLOUD = stringPreferencesKey("enable_cloud_ai") // "1"/"0"
+private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")        // "0"=FollowSystem / "1"=Light / "2"=Dark
+
+class BadgeViewModel : ViewModel() {
+    private val _apiKey = MutableStateFlow(BuildConfig.DASHSCOPE_API_KEY)
+    val apiKey: StateFlow<String> = _apiKey.asStateFlow()
+
+    private val _systemPrompt = MutableStateFlow(CloudDefaults.SYSTEM_PROMPT)
+    val systemPrompt: StateFlow<String> = _systemPrompt.asStateFlow()
+
+    private val _ttsVoice = MutableStateFlow(CloudDefaults.TTS_VOICE)
+    val ttsVoice: StateFlow<String> = _ttsVoice.asStateFlow()
+
+    private val _enableCloud = MutableStateFlow(true) // 默认启用云端AI
+    val enableCloud: StateFlow<Boolean> = _enableCloud.asStateFlow()
+
+    /** APP 主题模式(跟随系统/浅色/深色), DataStore 持久化 */
+    private val _themeMode = MutableStateFlow(ThemeMode.FollowSystem)
+    val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
+
+    /** BleService Binder 绑定 */
+    val bleService = MutableStateFlow<BleService?>(null)
+
+    /** 当前底部 Tab：0 图片 / 1 语音 / 2 设置 */
+    private val _tabIndex = MutableStateFlow(0)
+    val tabIndex: StateFlow<Int> = _tabIndex.asStateFlow()
+    fun switchTab(i: Int) { _tabIndex.value = i.coerceIn(0, 2) }
+
+    val selectedImage = MutableStateFlow<Uri?>(null)
+    val selectedImageName = MutableStateFlow("badge.jpg")
+    val imageIndex = MutableStateFlow(0)
+
+    val cloudPipeline: DashScopeCloudPipeline = DashScopeCloudPipeline()
+
+    private val _toast = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val toast: SharedFlow<String> = _toast.asSharedFlow()
+
+    fun toast(msg: String) = viewModelScope.launch { _toast.emit(msg) }
+
+    fun loadPrefs(ctx: Context) {
+        viewModelScope.launch {
+            val p = ctx.settingsDataStore.data.first()
+            _apiKey.value = readApiKey(ctx, p) ?: BuildConfig.DASHSCOPE_API_KEY
+            p[KEY_SYSTEM_PROMPT]?.let { if (it.isNotBlank()) _systemPrompt.value = it }
+            p[KEY_TTS_VOICE]?.let { if (it.isNotBlank()) _ttsVoice.value = it }
+            _enableCloud.value = p[KEY_ENABLE_CLOUD] != "0"
+            // 主题模式: 0/缺失 → 跟随系统, 1 → 浅色, 2 → 深色
+            _themeMode.value = when (p[KEY_THEME_MODE]) {
+                "1" -> ThemeMode.Light
+                "2" -> ThemeMode.Dark
+                else -> ThemeMode.FollowSystem
+            }
+        }
+    }
+
+    /**
+     * 读取 API Key: 兼容两种形态 ——
+     *  ① "enc1:" 前缀 = CryptoManager Keystore 密文, 解密使用;
+     *  ② 无前缀 = 旧版明文, 就地迁移为密文存储后返回原值。
+     * 解密失败(密钥丢失/换机恢复)返回 null, 由调用方回退编译期默认值。
+     */
+    private suspend fun readApiKey(ctx: Context, p: Preferences): String? {
+        val stored = p[KEY_API_KEY]?.takeIf { it.isNotBlank() } ?: return null
+        return if (stored.startsWith(CryptoManager.PREFIX)) {
+            CryptoManager.decrypt(stored)
+        } else {
+            CryptoManager.encrypt(stored)?.let { enc ->
+                ctx.settingsDataStore.edit { it[KEY_API_KEY] = enc }
+            }
+            stored
+        }
+    }
+
+    fun saveApiKey(ctx: Context, value: String) {
+        _apiKey.value = value
+        viewModelScope.launch {
+            // 加密失败不落盘(避免明文存储), 内存中的值仍可用, 用户重试即可
+            val enc = CryptoManager.encrypt(value) ?: return@launch
+            ctx.settingsDataStore.edit { it[KEY_API_KEY] = enc }
+        }
+    }
+    fun saveSystemPrompt(ctx: Context, value: String) {
+        _systemPrompt.value = value
+        viewModelScope.launch { ctx.settingsDataStore.edit { it[KEY_SYSTEM_PROMPT] = value } }
+    }
+    fun saveTtsVoice(ctx: Context, value: String) {
+        _ttsVoice.value = value
+        viewModelScope.launch { ctx.settingsDataStore.edit { it[KEY_TTS_VOICE] = value } }
+    }
+    fun saveEnableCloud(ctx: Context, enable: Boolean) {
+        _enableCloud.value = enable
+        viewModelScope.launch { ctx.settingsDataStore.edit { it[KEY_ENABLE_CLOUD] = if (enable) "1" else "0" } }
+    }
+
+    /** 保存 APP 主题模式, 立即生效 + 重启后保留 */
+    fun saveThemeMode(ctx: Context, mode: ThemeMode) {
+        _themeMode.value = mode
+        val v = when (mode) {
+            ThemeMode.FollowSystem -> "0"
+            ThemeMode.Light -> "1"
+            ThemeMode.Dark -> "2"
+        }
+        viewModelScope.launch { ctx.settingsDataStore.edit { it[KEY_THEME_MODE] = v } }
+    }
+}
+
+// ====================== MainActivity ======================
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var permissions: PermissionManager
+    private var vm: BadgeViewModel? = null
+    /** 本 Activity 实例是否已绑定 BleService（bindService 只能对应一次 unbind） */
+    private var isBound = false
+
+    /**
+     * 启动并绑定 BLE 前台服务（幂等）。
+     *
+     * Android 14 时序炸弹修复：不能在 onCreate 无条件 startForegroundService ——
+     * 此时 BLUETOOTH_CONNECT 运行时权限大概率尚未授予，BleService.onCreate 里的
+     * startForeground(FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE) 会抛 SecurityException
+     * （被 catch 后服务并未真正进入前台），5 秒后系统以 ForegroundServiceDidNotStartInTime 崩溃。
+     * 因此统一走本方法：
+     *  - 权限已就绪 → 立即 startForegroundService + bindService；
+     *  - 未就绪     → 直接返回，由 onCreate/onResume 中对 bleReady 的监听在授权回调后再启动。
+     * 启动用 [Companion.hasStartedService] 做进程级幂等，绑定用 [isBound] 做实例级幂等。
+     */
+    private fun maybeStartBleService() {
+        if (!hasStartedService) {
+            if (!PermissionManager.hasBlePermissions(this)) return // 权限未就绪，等授权回调后再试
+            hasStartedService = true
+            val bleSvcIntent = Intent(this, BleService::class.java)
+            startForegroundService(bleSvcIntent)
+        }
+        if (!isBound) {
+            isBound = bindService(Intent(this, BleService::class.java),
+                bleServiceConn, BIND_AUTO_CREATE or BIND_IMPORTANT)
+        }
+    }
+
+    private val bleServiceConn = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val ble = (service as BleService.LocalBinder).getService()
+            vm?.bleService?.value = ble
+        }
+        override fun onServiceDisconnected(name: ComponentName?) {
+            vm?.bleService?.value = null
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        // SplashScreen API: 必须在 super.onCreate 之前调用, 注入 windowSplashScreenBackground/Icon
+        installSplashScreen()
+        super.onCreate(savedInstanceState)
+        permissions = PermissionManager(this@MainActivity)
+        createChannels()
+        // 前台服务：BLE 保持连接。
+        // Android 14 时序修复：权限就绪后才能启动 —— 已授权则立即启动；
+        // 未授权则挂起，等 PermissionManager 授权回调把 bleReady 置 true 后再启动。
+        maybeStartBleService()
+        lifecycleScope.launch {
+            permissions.bleReady.collect { ready -> if (ready) maybeStartBleService() }
+        }
+        // P3.3: 启动时检查未处理崩溃记录, 若有则通过 toast 提示(不阻塞入口)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val crashes = CrashLogger.getPendingCrashes()
+            if (crashes.isNotEmpty()) {
+                val recentSummary = crashes.first().let { f ->
+                    runCatching { f.readLines().joinToString("\n") }.getOrDefault(f.name)
+                }
+                Log.w("MainActivity", "Pending crashes: ${crashes.size}. 最近文件: ${crashes.first().name}\n$recentSummary")
+                // vm 稍后在 setContent 内赋值; 此处稍后推一次 toast, 用 runOnUiThread 避免协程跨上下文丢失
+                runOnUiThread {
+                    val v = vm
+                    if (v != null) {
+                        v.toast("检测到 ${crashes.size} 条未处理崩溃记录，请将 filesDir/crash 下的日志反馈给开发者")
+                    }
+                }
+            }
+        }
+
+        setContent {
+            val vm: BadgeViewModel = viewModel()
+            this@MainActivity.vm = vm
+            LaunchedEffect(Unit) {
+                permissions.recomputeFlags()
+                vm.loadPrefs(this@MainActivity)
+            }
+            val snack = remember { SnackbarHostState() }
+            val scope = rememberCoroutineScope()
+            LaunchedEffect(Unit) {
+                vm.toast.collect { msg ->
+                    scope.launch { snack.showSnackbar(msg) }
+                }
+            }
+            val ble by vm.bleService.collectAsState()
+            val bleState by (ble?.state ?: remember { MutableStateFlow<BleState>(BleState.Idle) }).collectAsState()
+            val xfer by (ble?.transferState ?: remember { MutableStateFlow<TransferState>(TransferState.Idle) }).collectAsState()
+            val tabIdx by vm.tabIndex.collectAsState()
+            val themeMode by vm.themeMode.collectAsState()
+
+            BadgeTheme(themeMode = themeMode) {
+                Scaffold(
+                    topBar = { BleStatusBar(state = bleState, xfer = xfer) },
+                    bottomBar = { BottomNav(vm = vm) },
+                    snackbarHost = { SnackbarHost(snack) { data ->
+                        Snackbar(snackbarData = data)
+                    }}
+                ) { pad ->
+                    Crossfade(
+                        targetState = tabIdx,
+                        animationSpec = tween(durationMillis = 300),
+                        modifier = Modifier.fillMaxSize().padding(pad),
+                        label = "PageSwitch",
+                    ) { idx ->
+                        Box(Modifier.fillMaxSize()) {
+                            when (idx) {
+                                0 -> ImagePage(vm = vm, permissions = permissions, modifier = Modifier.fillMaxSize())
+                                1 -> VoicePageScreen(vm = vm, modifier = Modifier.fillMaxSize())
+                                2 -> SettingsPageScreen(vm = vm,
+                                    permissions = permissions, modifier = Modifier.fillMaxSize())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 从系统权限对话框 / 应用设置页返回时重算权限状态并尝试启动服务：
+        // ImagePage 用的是自己的 rememberLauncherForActivityResult，授权后不会触发
+        // PermissionManager 的 recomputeFlags，这里兜底刷新，保证 bleReady 等标志真实、
+        // 服务启动时机不被错过。
+        permissions.recomputeFlags()
+        maybeStartBleService()
+    }
+
+    override fun onDestroy() {
+        if (isBound) runCatching { unbindService(bleServiceConn) }
+        super.onDestroy()
+    }
+
+    private fun createChannels() {
+        val ch = NotificationChannel(
+            "badge_ble_channel", "吧唧 BLE 服务",
+            NotificationManager.IMPORTANCE_LOW).apply {
+            description = "保持与电子吧唧的蓝牙连接"
+        }
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
+    }
+
+    companion object {
+        /**
+         * 进程级幂等标志：本进程内只允许发出一次 startForegroundService，
+         * 避免权限回调 / 屏幕旋转重建 Activity 时对已在前台运行的服务重复启动。
+         * 进程被杀后该标志随之复位，冷启动会重新走一次正常启动流程。
+         */
+        private var hasStartedService = false
+    }
+}

@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- ========== BLE 权限（分版本适配） ========== -->
+    <!-- Android 12+：蓝牙扫描/连接运行时权限 -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="s" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"
+        tools:targetApi="s" />
+    <!-- Android 9-11：扫描 BLE 必须申请位置权限（Android 12+ 用 neverForLocation 代替） -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"
+        android:maxSdkVersion="28" />
+    <!-- 注：ACCESS_BACKGROUND_LOCATION 已移除。本应用靠前台服务保活，代码里从未
+         申请也未使用过该权限；保留它会在应用市场触发后台定位的强制申报。
+         若将来真需要后台扫描，应改为"前台服务 + BLUETOOTH_SCAN"而非后台定位。 -->
+    <!-- 兼容老版本蓝牙硬件功能声明 -->
+    <uses-permission android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
+
+    <!-- ========== 前台服务 ========== -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"
+        tools:targetApi="34" />
+    <!-- 消息通知监听（Phase 2 启用） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"
+        tools:ignore="SystemPermissionTypo"
+        tools:targetApi="34" />
+
+    <!-- ========== 媒体/存储 ========== -->
+    <!-- Android 13+ 读取图片 -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"
+        tools:targetApi="33" />
+    <!-- Android 9-12 存储权限（PhotoPicker/OpenDocument也需READ保证部分ROM兼容） -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <!-- ========== 录音 PTT ========== -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- ========== 网络（通义 DashScope 云端 AI） ========== -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- ========== 消息通知监听（Phase 2 启用，先预留） ========== -->
+    <uses-permission android:name="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+        tools:ignore="ProtectedPermissions" />
+
+    <!-- ========== 震动（可选，触觉反馈） ========== -->
+    <!-- ========== 通知发布（Android 13+ 运行时权限） ========== -->
+    <!-- 缺失时后果: 前台服务常驻通知被系统隐藏, 用户看不到"服务运行中";
+         且 APP 无法发出任何提示, 表现为 BLE 在后台静默断连而无任何反馈。 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- allowBackup=false: 本应用用 DataStore 存放 DashScope API Key 与已配对设备 MAC。
+         开启备份时, 任何能执行 adb backup(或经由云备份/换机迁移)的人都能直接取走
+         密钥文件, 无需 root。这里直接关闭备份; backup_rules.xml 与
+         data_extraction_rules.xml 中的 exclude 作为纵深防御, 保证日后即便重新
+         开启备份也不会带走密钥。 -->
+    <application
+        android:name=".BadgeApplication"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="false"
+        android:theme="@style/Theme.Badge">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Badge">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- BLE 前台服务（连接设备 + 图传 + 语音） -->
+        <service
+            android:name=".BleService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice|specialUse"
+            tools:ignore="SystemPermissionTypo,InvalidForegroundServiceType">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="电子吧唧BLE持续连接与消息通知中转" />
+        </service>
+
+        <!-- 消息通知监听服务（Phase 2 预留，需用户在设置里开启） -->
+        <service
+            android:name=".notify.BadgeNotificationListenerService"
+            android:exported="true"
+            android:label="吧唧通知同步"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+    </application>
+
+</manifest>

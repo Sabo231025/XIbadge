@@ -1,0 +1,126 @@
+package com.btdetails.badge
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * BLE 协议帧构建单元测试。
+ * 协议真源: tools/ble_protocol.json (固件 ble_protocol.h 同步, v1.3)。
+ * CRC32 参考值: 标准 CRC-32/ISO-HDLC, "123456789" → 0xCBF43926。
+ */
+class BleProtocolTest {
+
+    @Test
+    fun crc32_knownVector() {
+        assertEquals(0xCBF43926.toInt(), BleProtocol.Crc32.calc("123456789".toByteArray()))
+        assertEquals(0, BleProtocol.Crc32.calc(ByteArray(0)))
+    }
+
+    @Test
+    fun crc32_writeLe_littleEndian() {
+        val buf = ByteArray(4)
+        BleProtocol.Crc32.writeLe(0x12345678, buf, 0)
+        assertArrayEquals(byteArrayOf(0x78, 0x56, 0x34, 0x12), buf)
+    }
+
+    @Test
+    fun imageHeader_layout_matchesFirmware() {
+        // 固件按 value[23]<<16|value[24]<<8|value[25] 大端读长度, 文件名 22B
+        val h = BleProtocol.buildHeader("a.jpg", 12345)
+        assertEquals(26, h.size)
+        assertEquals(BleProtocol.TYPE_IMAGE_HEADER.toByte(), h[0])
+        assertEquals(0x00, h[23].toInt() and 0xFF)   // 12345 = 0x3039
+        assertEquals(0x30, h[24].toInt() and 0xFF)
+        assertEquals(0x39, h[25].toInt() and 0xFF)
+        assertEquals("a.jpg", h.copyOfRange(1, 6).toString(Charsets.US_ASCII))   /* 余下 17B 为 0 填充 */
+    }
+
+    @Test
+    fun imageTransferPackets_headerDataCrcTrailer() {
+        // v1.3 组合式: buildHeaderV13 + buildDataPacket×N + buildImageCrcTrailer
+        val data = ByteArray(1500) { (it % 251).toByte() }
+        val header = BleProtocol.buildHeaderV13("x.jpg", data.size)
+        assertEquals(27, header.size)  // [type][flags][name 22][len 3]
+        val payload = 500
+        val packets = mutableListOf<ByteArray>(header)
+        var off = 0; var seq = 0
+        while (off < data.size) {
+            val n = minOf(payload, data.size - off)
+            packets.add(BleProtocol.buildDataPacket(seq, off + n >= data.size, data, off, n))
+            off += n; seq++
+        }
+        packets.add(BleProtocol.buildImageCrcTrailer(data))
+        // 头包 + 3 数据包(1500/500) + CRC 尾包 = 5
+        assertEquals(5, packets.size)
+        assertEquals(BleProtocol.TYPE_IMAGE_HEADER.toByte(), packets[0][0])
+        assertEquals(0, packets[1][0].toInt()); assertEquals(0, packets[1][1].toInt())
+        assertEquals(1, packets[2][0].toInt()); assertEquals(0, packets[2][1].toInt())
+        assertEquals(2, packets[3][0].toInt()); assertEquals(1, packets[3][1].toInt())   /* 1500/500 = 3 包, 第 3 包即 end */
+        val trailer = packets[4]
+        assertEquals(6, trailer.size)
+        assertEquals(BleProtocol.TYPE_IMAGE_CRC.toByte(), trailer[0])
+        assertEquals(BleProtocol.TYPE_IMAGE_CRC.toByte(), trailer[1])
+        val want = BleProtocol.Crc32.calc(data)
+        assertEquals(want.toByte(), trailer[2])
+        assertEquals((want shr 8).toByte(), trailer[3])
+        assertEquals((want shr 16).toByte(), trailer[4])
+        assertEquals((want shr 24).toByte(), trailer[5])
+    }
+
+    @Test
+    fun voiceFrame_totalLen_isPcmOnly() {
+        // 固件 ble.h: total_len = 纯 PCM 字节数(不含 10B 头)
+        val pcm = ByteArray(100) { 7 }
+        val f = BleProtocol.buildVoiceFrame(pcm, 44100, 2, totalPcmLen = 500)
+        assertEquals(110, f.size)
+        assertEquals(0x56.toByte(), f[0]); assertEquals(0x41.toByte(), f[1])
+        val total = (f[2].toInt() and 0xFF) or ((f[3].toInt() and 0xFF) shl 8) or
+                ((f[4].toInt() and 0xFF) shl 16) or ((f[5].toInt() and 0xFF) shl 24)
+        assertEquals(500, total)   // 首包必须声明整段 PCM 长度, 与固件重组逻辑一致
+    }
+
+    @Test
+    fun configPacket_crcCoversCmdLenPayload() {
+        val p = BleProtocol.buildConfigPacket(BleProtocol.ConfigCmd.BEEP, byteArrayOf(0x2C, 0x01))
+        // [cmd][len][payload][crc32 LE]
+        assertEquals(2 + 2 + 4, p.size)
+        assertEquals(BleProtocol.ConfigCmd.BEEP.toByte(), p[0])
+        assertEquals(2, p[1].toInt())
+        val want = BleProtocol.Crc32.calc(p, 0, 4)
+        assertEquals(want, (p[4].toInt() and 0xFF) or ((p[5].toInt() and 0xFF) shl 8) or
+                ((p[6].toInt() and 0xFF) shl 16) or ((p[7].toInt() and 0xFF) shl 24))
+    }
+
+    @Test
+    fun wifiCfgPacket_ssidLenPrefixed() {
+        val p = BleProtocol.buildWifiCfgPacket("MyWiFi", "pass123")
+        assertEquals(1 + 6 + 7, p.size)
+        assertEquals(6, p[0].toInt())
+        assertEquals("MyWiFi", p.copyOfRange(1, 7).toString(Charsets.UTF_8))
+        assertEquals("pass123", p.copyOfRange(7, 14).toString(Charsets.UTF_8))
+    }
+
+    @Test
+    fun timeSyncPacket_8ByteLittleEndian() {
+        val ts = 0x6729ABCD1234L
+        val p = BleProtocol.buildTimeSyncPacket(ts)
+        assertEquals(8, p.size)
+        var back = 0L
+        for (i in 0 until 8) back = back or ((p[i].toLong() and 0xFF) shl (8 * i))
+        assertEquals(ts, back)
+    }
+
+    // OTA 固件升级相关的 START 包测试已于 2026-11-04 整体下线（仅保留 USB 烧录）。
+
+    @Test
+    fun dataPacket_seqWrapsAt256() {
+        // 300 包 > 256, 验证 seq 按调用方回绕语义 (seq & 0xFF)
+        val payload = ByteArray(300) { 5 }
+        val p255 = BleProtocol.buildDataPacket(255, false, payload, 0, 100)
+        val p0 = BleProtocol.buildDataPacket(256, false, payload, 0, 100)   // 256 & 0xFF = 0
+        assertEquals(255, p255[0].toInt() and 0xFF)
+        assertEquals(0, p0[0].toInt() and 0xFF)
+    }
+}

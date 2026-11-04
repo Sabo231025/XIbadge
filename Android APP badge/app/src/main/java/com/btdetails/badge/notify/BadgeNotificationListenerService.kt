@@ -1,0 +1,103 @@
+package com.btdetails.badge.notify
+
+import android.app.Notification
+import android.content.ComponentName
+import android.os.Build
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import android.util.Log
+import com.btdetails.badge.BleProtocol
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** 单条通知事件：seq 保证内容相同的两条通知也能各触发一次推送（StateFlow 值相等会去重） */
+data class NotifyEvent(
+    val category: BleProtocol.NotifyCategory,
+    val text: String,
+    val seq: Long = System.nanoTime()
+)
+
+/**
+ * 吧唧通知同步服务（Phase 2 预留桩）
+ *
+ * 功能：监听手机通知（微信/短信/来电/系统）→ 截取≤200字摘要 → 通过 BLE 推送到吧唧屏幕显示
+ * 前置条件：
+ *   1. 本服务已在 AndroidManifest.xml 声明 `BIND_NOTIFICATION_LISTENER_SERVICE` ✓
+ *   2. 用户前往 Settings → 通知使用权 允许本服务（PermissionManager.openNotificationListenerSettings()）
+ *   3. BleService 已连接 & 固件暴露 0x1100 (SERVICE_NOTIFY)，否则直接丢弃
+ *
+ * v1.2 改进：StateFlow 载荷改为 [NotifyEvent]（带 seq），BleService 在 onCreate 中收集，
+ * 不再依赖 Activity 生命周期转发；过滤 ongoing/群组摘要通知防刷屏。
+ */
+class BadgeNotificationListenerService : NotificationListenerService() {
+
+    companion object {
+        private const val TAG = "BadgeNotifListener"
+
+        /** 通知事件流：BleService 订阅此 Flow 获取通知事件 */
+        private val _notifyFlow = MutableStateFlow<NotifyEvent?>(null)
+        val notifyFlow: StateFlow<NotifyEvent?> = _notifyFlow.asStateFlow()
+
+        const val MAX_SUMMARY_LEN = 200
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        Log.i(TAG, "吧唧通知同步服务已启用")
+    }
+
+    override fun onListenerDisconnected() {
+        Log.i(TAG, "吧唧通知同步服务已断开")
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        sbn ?: return
+        val pkg = sbn.packageName
+        if (pkg == packageName) return // 过滤自身
+        // 过滤常驻通知(音乐播放器/下载进度条)与群组摘要, 防止推送刷屏
+        if (sbn.isOngoing) return
+        if (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
+        // 白名单过滤: 未收录的包一律不同步到吧唧(不影响手机本地通知)
+        val category = categorize(pkg) ?: return
+        val extras = sbn.notification.extras
+        val title = extras.getCharSequence("android.title")?.toString().orEmpty()
+        val text = extras.getCharSequence("android.text")?.toString().orEmpty()
+        val summary = if (text.isBlank()) title.take(MAX_SUMMARY_LEN) else "$title: $text".take(MAX_SUMMARY_LEN)
+        if (summary.isBlank()) return
+        _notifyFlow.value = NotifyEvent(category, summary)
+        /* 安全: 通知正文(微信消息、短信验证码等)不得写入日志。
+         * logcat 可被任何持有 READ_LOGS 权限或能连 ADB 的进程读取, 属于隐私泄露。
+         * 这里只记录元数据(分类/包名/字数), 足以排障。 */
+        Log.d(TAG, "通知入队[$category] $pkg 摘要${summary.length}字")
+    }
+
+    /**
+     * 推送白名单(精确包名匹配): 仅这些包的通知同步到吧唧, 键 = 包名, 值 = 协议分类。
+     * 旧实现用 contains 模糊匹配且无白名单, "com.google.android.gm/youtube" 等含
+     * "android" 的第三方包会被误判为系统通知推到设备, 造成刷屏与隐私泄露。
+     */
+    private val pkgWhitelist: Map<String, BleProtocol.NotifyCategory> = mapOf(
+        "com.tencent.mm" to BleProtocol.NotifyCategory.WeChat,          // 微信
+        "com.tencent.mobileqq" to BleProtocol.NotifyCategory.QQ,        // QQ
+        // 短信
+        "com.android.mms" to BleProtocol.NotifyCategory.Sms,
+        "com.google.android.apps.messaging" to BleProtocol.NotifyCategory.Sms,
+        "com.samsung.android.messaging" to BleProtocol.NotifyCategory.Sms,
+        // 来电
+        "com.android.server.telecom" to BleProtocol.NotifyCategory.Call,
+        "com.android.dialer" to BleProtocol.NotifyCategory.Call,
+        "com.android.incallui" to BleProtocol.NotifyCategory.Call,
+        // 系统
+        "android" to BleProtocol.NotifyCategory.System,
+        "com.android.systemui" to BleProtocol.NotifyCategory.System,
+        // 日历
+        "com.android.calendar" to BleProtocol.NotifyCategory.Calendar,
+        "com.google.android.calendar" to BleProtocol.NotifyCategory.Calendar,
+        // 钉钉
+        "com.alibaba.android.rimet" to BleProtocol.NotifyCategory.DingTalk,
+    )
+
+    /** 白名单命中返回对应分类, 未收录返回 null(调用方丢弃) */
+    private fun categorize(pkg: String): BleProtocol.NotifyCategory? = pkgWhitelist[pkg]
+}

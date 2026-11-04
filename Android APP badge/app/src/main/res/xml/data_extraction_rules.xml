@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?><!--
+   Android 12+ 云备份 / 设备到设备换机迁移的内容规则。
+
+   安全说明: 与 backup_rules.xml 保持一致——排除存放 DashScope API Key 与
+   已配对设备 MAC 的 DataStore 文件(files/datastore/badge_settings.preferences_pb)。
+   device-transfer(换机迁移)同样会搬运该文件, 故两个域都要排除。
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="datastore/" />
+        <exclude domain="database" path="badge_settings.preferences_pb" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="datastore/" />
+        <exclude domain="database" path="badge_settings.preferences_pb" />
+    </device-transfer>
+</data-extraction-rules>

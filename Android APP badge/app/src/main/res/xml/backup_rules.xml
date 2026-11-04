@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?><!--
+   Android 12+ 自动备份(Key-Value/文件)内容规则。
+   本文件在 API 31 以下被忽略; API 31+ 与 data_extraction_rules.xml 二选一生效。
+
+   安全说明: 本应用把 DashScope API Key 与已配对设备 MAC 存在 DataStore 中,
+   实际文件为 files/datastore/badge_settings.preferences_pb。备份若包含该文件,
+   拿到备份的人即可直接读出密钥(明文, 无需 root)。此处显式排除。
+   注: AndroidManifest 已将 allowBackup 设为 false, 本规则为纵深防御——
+   日后即便重新开启备份, 密钥也不会被带走。
+-->
+<full-backup-content>
+    <!-- 排除整个 DataStore 目录(覆盖 badge_settings.preferences_pb 及后续新增的 store) -->
+    <exclude domain="file" path="datastore/" />
+    <!-- 兼容部分 ROM 将 DataStore 误归类到 database 域的情况 -->
+    <exclude domain="database" path="badge_settings.preferences_pb" />
+</full-backup-content>

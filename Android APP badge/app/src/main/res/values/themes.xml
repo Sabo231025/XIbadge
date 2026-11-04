@@ -1,0 +1,26 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!--
+      Theme.Badge: 启动主题 (SplashScreen)
+      - parent=Theme.SplashScreen 来自 androidx.core:core-splashscreen
+      - 冷启动时系统据此渲染 splash (背景 splash_bg + 中心 ic_splash_icon)
+      - postSplashScreenTheme 指向 Theme.Badge.Normal, splash 结束后切换到 Material3 主题
+      - minSdk 28: 库在 API 28-31 自动回退为普通主题 (无 SplashScreen), API 32+ 启用真 SplashScreen
+    -->
+    <style name="Theme.Badge" parent="Theme.SplashScreen">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="windowSplashScreenBackground">@color/splash_bg</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash_icon</item>
+        <item name="postSplashScreenTheme">@style/Theme.Badge.Normal</item>
+    </style>
+
+    <!--
+      Theme.Badge.Normal: 实际运行主题 (Material3 DayNight)
+      - Compose 接管所有 UI 样式, XML 主题仅需提供无 ActionBar 的基础壳
+      - statusBarColor 透明 + windowLightStatusBar 由 BadgeTheme 在运行时按主题模式覆盖
+    -->
+    <style name="Theme.Badge.Normal" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

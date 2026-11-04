@@ -1,0 +1,473 @@
+package com.btdetails.badge
+
+import java.util.UUID
+import kotlin.math.min
+
+/**
+ * BLE 协议常量与帧构建（v1.2 扩展版）
+ *
+ * 与固件 program/main/ble/ble.c 严格匹配。
+ * 常量单一真源: tools/ble_protocol.json -> [BleProtocolGen] (自动生成)，
+ * 本对象保留: ① 历史命名别名(向后兼容 BleService 等调用点) ② 帧构建逻辑
+ * ③ APP 本地策略常量(运行时 MTU 相关)。
+ *
+ * v1.2 新增：
+ *  - 设备配置协议（亮度/旋转/主题色/刷新模式）
+ *  - 扩展 NotifyCategory（来电/微信/QQ/钉钉/日历/系统）
+ *  - CRC32 工具、分包序号+CRC 组合帧
+ *
+ * 注：v1.2 移除了电量读取功能（吧唧硬件不支持）
+ * 注：OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），相关常量与帧构建已删除。
+ */
+object BleProtocol {
+
+    /** 设备 BLE 广播名称 */
+    val DEVICE_NAME = BleProtocolGen.DEVICE_NAME
+
+    // ================== 服务/特征 UUID (真源: BleProtocolGen) ==================
+    /** 图片传输服务 UUID (16-bit 0x0B00) */
+    val SERVICE_IMAGE: UUID = BleProtocolGen.SERVICE_IMAGE
+    val CHAR_IMAGE_WRITE: UUID = BleProtocolGen.CHAR_IMAGE_WRITE   // 写：头包 + 数据包
+    val CHAR_IMAGE_EDIT:  UUID = BleProtocolGen.CHAR_IMAGE_EDIT    // 写：切换 / 删除
+
+    /** 语音对话服务 UUID (0x0C00) */
+    val SERVICE_VOICE: UUID = BleProtocolGen.SERVICE_VOICE
+    val CHAR_VOICE_TX: UUID = BleProtocolGen.CHAR_VOICE_TX   // Notify 设备→手机 16k 单声道
+    val CHAR_VOICE_RX: UUID = BleProtocolGen.CHAR_VOICE_RX   // Write  手机→设备 44.1k 立体声
+    val DESC_CCC: UUID = BleProtocolGen.DESC_CCC             // CCC 描述符
+
+    /** 媒体控制服务 UUID (0x0D00) */
+    val SERVICE_MEDIA: UUID = BleProtocolGen.SERVICE_MEDIA
+    val CHAR_MEDIA_CTRL: UUID = BleProtocolGen.CHAR_MEDIA_CTRL  // 写：播放 / 停止
+
+    /** WiFi 配置服务 UUID (0x0E00) — 固件未实现时 APP 侧空实现降级 */
+    val SERVICE_WIFI_CFG:   UUID = BleProtocolGen.SERVICE_WIFICFG
+    val CHAR_WIFI_CFG_WRITE: UUID = BleProtocolGen.CHAR_WIFICFG_WRITE
+
+    /** 时间同步服务 UUID (0x0F00) */
+    val SERVICE_TIME_SYNC:     UUID = BleProtocolGen.SERVICE_TIMESYNC
+    val CHAR_TIME_SYNC_WRITE:  UUID = BleProtocolGen.CHAR_TIMESYNC_WRITE
+
+    /** 设备信息服务 UUID (0x1000) */
+    val SERVICE_DEV_INFO:    UUID = BleProtocolGen.SERVICE_DEVINFO
+    val CHAR_DEV_INFO_READ:  UUID = BleProtocolGen.CHAR_DEVINFO_READ
+
+    /** 手机消息通知推送服务 UUID (0x1100) — Phase 2 预留 */
+    val SERVICE_NOTIFY:    UUID = BleProtocolGen.SERVICE_NOTIFY
+    val CHAR_NOTIFY_TEXT:  UUID = BleProtocolGen.CHAR_NOTIFY_TEXT   // Write: UTF-8 摘要
+    val CHAR_NOTIFY_CAT:   UUID = BleProtocolGen.CHAR_NOTIFY_CAT    // Write: 分类 1B
+    val CHAR_NOTIFY_ACK:   UUID = BleProtocolGen.CHAR_NOTIFY_ACK    // Notify: 显示完成
+
+    /** NFC 映射编辑服务 UUID (0x1200) — Phase 2 预留 */
+    val SERVICE_NFC_EDIT:   UUID = BleProtocolGen.SERVICE_NFCEDIT
+    val CHAR_FILE_READ:     UUID = BleProtocolGen.CHAR_NFCEDIT_FILE_READ
+    val CHAR_FILE_WRITE:    UUID = BleProtocolGen.CHAR_NFCEDIT_FILE_WRITE
+    val CHAR_CAPTURE_UID:   UUID = BleProtocolGen.CHAR_NFCEDIT_CAPTURE_UID
+
+    // OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），服务与特征定义已删除。
+
+    /** 设备配置服务 UUID (0x1400) — v1.2 新增 */
+    val SERVICE_CONFIG:      UUID = BleProtocolGen.SERVICE_CONFIG
+    val CHAR_CONFIG_WRITE:   UUID = BleProtocolGen.CHAR_CONFIG_WRITE // Write: 配置数据包
+
+    /** 16-bit → 128-bit UUID 扩展与还原 (历史命名, 实现见 BleProtocolGen) */
+    fun shortOf(uuid: UUID): Int = BleProtocolGen.shortOf(uuid)
+
+    // ================== 图传常量 + 防御性阈值 ==================
+    // 类型字节/包长/上限真源: BleProtocolGen (ble_protocol.json)
+    val TYPE_IMAGE_HEADER: Int = BleProtocolGen.IMG_TYPE_HEADER
+    val TYPE_EDIT_SWITCH:   Int = BleProtocolGen.IMG_TYPE_SWITCH
+    val TYPE_EDIT_DELETE:   Int = BleProtocolGen.IMG_TYPE_DELETE
+    /** CRC 校验尾包首字节魔数（固件按 [0xFC][0xFC][crc32 4B LE] 识别，避免与 seq=0xFC 的数据包混淆） */
+    val TYPE_IMAGE_CRC: Int = BleProtocolGen.IMG_TYPE_CRC
+
+    /**
+     * 文件名最大长度。
+     * 固件头包文件名字段为 22B+NUL（ble.c: memcpy 22 后 filename[22]='\0'），编辑包为 23B+NUL；
+     * 为保证"头包声明的文件名"与"编辑包引用的文件名"完全一致，统一按 22 字符截断。
+     */
+    const val FILENAME_MAX: Int = BleProtocolGen.IMG_FILENAME_MAX
+
+    /** 图片大小上限 5MB，超过时 APP 侧直接拒绝不入队（防止固件 firstMeg.len 超大导致 malloc 耗尽） */
+    const val MAX_IMAGE_SIZE: Int = BleProtocolGen.IMG_MAX_SIZE
+    /** 最小图片字节数（至少1字节有效JPEG）—— APP 本地策略，非协议常量 */
+    const val MIN_IMAGE_SIZE: Int = 4
+
+    /** 数据包 payload 最大值(MTU 247-3ATT-2协议=242)；实际用运行时协商值计算 —— APP 本地策略 */
+    const val MAX_PAYLOAD_DEFAULT: Int = 242
+    val HEADER_SIZE: Int = BleProtocolGen.IMG_HDR_SIZE         // 头包总长
+    val EDIT_PACKET_SIZE: Int = BleProtocolGen.IMG_EDIT_SIZE   // 切图/删除包总长
+    val MEDIA_CTRL_SIZE: Int = BleProtocolGen.MEDIA_CTRL_SIZE
+
+    // ================== 语音协议 ==================
+    val VOICE_MAGIC: Int = BleProtocolGen.VOICE_MAGIC  // 'V'(0x56) 'A'(0x41) 小端
+    val VOICE_HDR_SIZE: Int = BleProtocolGen.VOICE_HDR_SIZE
+    val VOICE_UPLINK_SR: Int = BleProtocolGen.VOICE_UPLINK_SR
+    val VOICE_UPLINK_CH: Int = BleProtocolGen.VOICE_UPLINK_CH
+    val VOICE_DOWNLINK_SR: Int = BleProtocolGen.VOICE_DOWNLINK_SR
+    val VOICE_DOWNLINK_CH: Int = BleProtocolGen.VOICE_DOWNLINK_CH
+    /** 下行单帧 PCM 最大值(MTU-3-10)，实际由运行时 MTU 动态计算 —— APP 本地策略 */
+    const val VOICE_MAX_PCM_DEFAULT: Int = 234
+    /** 下行重组缓冲上限 1MB（与固件下行 1MB 上限匹配，防 OOM） */
+    const val VOICE_RX_BUFFER_MAX: Int = BleProtocolGen.VOICE_RX_BUFFER_MAX
+
+    // ================== 媒体控制 ==================
+    val MEDIA_CMD_PLAY: Int = BleProtocolGen.MEDIA_CMD_PLAY
+    val MEDIA_CMD_STOP: Int = BleProtocolGen.MEDIA_CMD_STOP
+
+    // ================== 设备配置协议 (v1.2 新增) ==================
+    /** 配置数据包类型 */
+    object ConfigCmd {
+        val BRIGHTNESS_SET: Int = BleProtocolGen.CONFIG_CMD_BRIGHTNESS_SET  // 亮度设置 [0..100]
+        val ROTATION_SET: Int = BleProtocolGen.CONFIG_CMD_ROTATION_SET      // 旋转 [0=0°, 1=90°, 2=180°, 3=270°]
+        val THEME_SET: Int = BleProtocolGen.CONFIG_CMD_THEME_SET            // 主题色 [R, G, B]
+        val REFRESH_SET: Int = BleProtocolGen.CONFIG_CMD_REFRESH_SET        // 刷新模式 [0=全屏, 1=局刷]
+        val POWER_OFF: Int = BleProtocolGen.CONFIG_CMD_POWER_OFF            // 关机
+        val REBOOT: Int = BleProtocolGen.CONFIG_CMD_REBOOT                  // 重启
+        val BEEP: Int = BleProtocolGen.CONFIG_CMD_BEEP                      // 蜂鸣 [ms]
+        val READ_FW_VERSION: Int = BleProtocolGen.CONFIG_CMD_READ_FW_VERSION // 读取固件版本（Notify 回传）
+        val VOLUME_SET: Int = BleProtocolGen.CONFIG_CMD_VOLUME_SET          // 提示音音量 [1B 0..100]
+        val BACKLIGHT_SET: Int = BleProtocolGen.CONFIG_CMD_BACKLIGHT_SET    // 背光阈值 [dim_s 2B][off_s 2B][pct 1B]
+        val TIME_FORMAT_SET: Int = BleProtocolGen.CONFIG_CMD_TIME_FORMAT_SET // 时间制式 [1B 0=12h 1=24h]
+        val SLEEP_TIMEOUT_SET: Int = BleProtocolGen.CONFIG_CMD_SLEEP_TIMEOUT_SET // 深睡超时 [min 2B LE]
+    }
+    /** 配置包最小 3B: [cmd:1B][len:1B][payload...][crc32 4B LE] */
+    val CONFIG_HEADER_SIZE: Int = BleProtocolGen.CONFIG_HEADER_SIZE
+    val CONFIG_PAYLOAD_MAX: Int = BleProtocolGen.CONFIG_PAYLOAD_MAX
+    val CONFIG_MAX_SIZE: Int = BleProtocolGen.CONFIG_MAX_SIZE
+
+    // OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），协议常量已删除。
+
+    // ================== 通知类别 (v1.2 扩展) ==================
+    enum class NotifyCategory(val code: Int) {
+        WeChat(BleProtocolGen.NOTIFY_CAT_WECHAT), QQ(BleProtocolGen.NOTIFY_CAT_QQ),
+        Call(BleProtocolGen.NOTIFY_CAT_CALL), Sms(BleProtocolGen.NOTIFY_CAT_SMS),
+        System(BleProtocolGen.NOTIFY_CAT_SYSTEM), Calendar(BleProtocolGen.NOTIFY_CAT_CALENDAR),
+        DingTalk(BleProtocolGen.NOTIFY_CAT_DINGTALK), Other(BleProtocolGen.NOTIFY_CAT_OTHER)
+    }
+
+    // ================== CRC32 ==================
+    /** 标准 CRC32 (IEEE 802.3) 表驱动实现 */
+    object Crc32 {
+        private val table = IntArray(256) { i ->
+            var c = i
+            repeat(8) {
+                c = if (c and 1 != 0) (c ushr 1) xor 0xEDB88320.toInt() else c ushr 1
+            }
+            c
+        }
+
+        fun calc(data: ByteArray, offset: Int = 0, len: Int = data.size): Int {
+            var c = 0xFFFFFFFF.toInt()
+            for (i in offset until offset + len) {
+                c = table[(c xor data[i].toInt()) and 0xFF] xor (c ushr 8)
+            }
+            return c xor 0xFFFFFFFF.toInt()
+        }
+
+        /** 把 CRC32 以小端 4 字节写入 buf */
+        fun writeLe(crc: Int, buf: ByteArray, offset: Int) {
+            buf[offset] = (crc and 0xFF).toByte()
+            buf[offset + 1] = ((crc shr 8) and 0xFF).toByte()
+            buf[offset + 2] = ((crc shr 16) and 0xFF).toByte()
+            buf[offset + 3] = ((crc shr 24) and 0xFF).toByte()
+        }
+    }
+
+    // ================== 帧构建函数 ==================
+
+    /**
+     * 构建语音帧
+     * [VA][total_len 4B LE][codec 1B][sr 2B LE][ch 1B] + PCM
+     * @param totalPcmLen 整段 PCM 字节数（不含 10B 头）。与固件 ble.h voice_hdr_t 语义一致；
+     *   分片推流时首包必须声明整段长度，固件按累计 PCM 字节数判定重组完成
+     */
+    fun buildVoiceFrame(
+        pcm: ByteArray,
+        sampleRate: Int,
+        channels: Int,
+        codec: Int = 0,
+        totalPcmLen: Int = pcm.size
+    ): ByteArray {
+        val frame = ByteArray(VOICE_HDR_SIZE + pcm.size)
+        frame[0] = 0x56 // 'V'
+        frame[1] = 0x41 // 'A'
+        val totalLen = totalPcmLen
+        frame[2] = (totalLen and 0xFF).toByte()
+        frame[3] = ((totalLen shr 8) and 0xFF).toByte()
+        frame[4] = ((totalLen shr 16) and 0xFF).toByte()
+        frame[5] = ((totalLen shr 24) and 0xFF).toByte()
+        frame[6] = codec.toByte()
+        frame[7] = (sampleRate and 0xFF).toByte()
+        frame[8] = ((sampleRate shr 8) and 0xFF).toByte()
+        frame[9] = channels.toByte()
+        System.arraycopy(pcm, 0, frame, VOICE_HDR_SIZE, pcm.size)
+        return frame
+    }
+
+    /**
+     * 构建图片头包 [0xFD][filename 22B][len 3B BE] = 26B
+     * 固件按 value[23]<<16 | value[24]<<8 | value[25] 解析长度（大端 3 字节），
+     * 文件名字段 22 字节（固件读取后补 '\0'）
+     * @throws IllegalArgumentException 长度越界时（防御固件 P0 C1）
+     */
+    fun buildHeader(filename: String, imageLen: Int): ByteArray {
+        require(imageLen in MIN_IMAGE_SIZE..MAX_IMAGE_SIZE) {
+            "图片长度非法: $imageLen (允许 $MIN_IMAGE_SIZE-$MAX_IMAGE_SIZE)"
+        }
+        val buf = ByteArray(HEADER_SIZE)
+        buf[0] = TYPE_IMAGE_HEADER.toByte()
+        val nameBytes = filename.toByteArray(Charsets.US_ASCII)
+        val copyLen = min(nameBytes.size, FILENAME_MAX)
+        System.arraycopy(nameBytes, 0, buf, 1, copyLen)
+        buf[23] = ((imageLen shr 16) and 0xFF).toByte()
+        buf[24] = ((imageLen shr 8) and 0xFF).toByte()
+        buf[25] = (imageLen and 0xFF).toByte()
+        return buf
+    }
+
+    /**
+     * v1.3 头包 [0xFD][flags 1B][filename 22B][len 3B BE] = 27B
+     * flags bit0 = RESUME_CAPABLE: 固件收到后建立断点续传会话, 按 SD 临时文件
+     * 已有大小回 RESUME(offset) 通知, APP 从 offset 起以 seq=0 重新连续发送。
+     * 旧版 26B 头包见 [buildHeader] (兼容保留)。
+     */
+    fun buildHeaderV13(filename: String, imageLen: Int): ByteArray {
+        require(imageLen in MIN_IMAGE_SIZE..MAX_IMAGE_SIZE) {
+            "图片长度非法: $imageLen (允许 $MIN_IMAGE_SIZE-$MAX_IMAGE_SIZE)"
+        }
+        val buf = ByteArray(BleProtocolGen.IMG_HDR_V13_SIZE)
+        buf[0] = TYPE_IMAGE_HEADER.toByte()
+        buf[1] = BleProtocolGen.IMG_HDR_FLAGS_RESUME.toByte()
+        val nameBytes = filename.toByteArray(Charsets.US_ASCII)
+        val copyLen = min(nameBytes.size, FILENAME_MAX)
+        System.arraycopy(nameBytes, 0, buf, 2, copyLen)
+        buf[24] = ((imageLen shr 16) and 0xFF).toByte()
+        buf[25] = ((imageLen shr 8) and 0xFF).toByte()
+        buf[26] = (imageLen and 0xFF).toByte()
+        return buf
+    }
+
+    /** 构建图片数据包 [seq 1B][isEnd 1B][payload...] */
+    fun buildDataPacket(
+        seq: Int, isEnd: Boolean,
+        payload: ByteArray, offset: Int, len: Int
+    ): ByteArray {
+        require(len >= 0 && offset >= 0 && offset + len <= payload.size)
+        val buf = ByteArray(2 + len)
+        buf[0] = (seq and 0xFF).toByte()
+        buf[1] = if (isEnd) 1 else 0
+        if (len > 0) System.arraycopy(payload, offset, buf, 2, len)
+        return buf
+    }
+
+    /** 构建图片编辑包 [filename 23B][type 1B] = 24B */
+    fun buildEditPacket(filename: String, type: Int): ByteArray {
+        val buf = ByteArray(EDIT_PACKET_SIZE)
+        val nameBytes = filename.toByteArray(Charsets.US_ASCII)
+        val copyLen = min(nameBytes.size, FILENAME_MAX)
+        System.arraycopy(nameBytes, 0, buf, 0, copyLen)
+        buf[23] = type.toByte()
+        return buf
+    }
+
+    /** 构建图传 CRC 校验尾包 [0xFC][0xFC][crc32 4B LE] = 6B */
+    fun buildImageCrcTrailer(imageData: ByteArray): ByteArray {
+        val buf = ByteArray(6)
+        buf[0] = TYPE_IMAGE_CRC.toByte()
+        buf[1] = TYPE_IMAGE_CRC.toByte()
+        Crc32.writeLe(Crc32.calc(imageData), buf, 2)
+        return buf
+    }
+
+    /** 图传结果 notify（固件 0x0B02 → APP）帧格式 [0xFC][status 1B] */
+    object ImageResult {
+        val MARKER: Int = BleProtocolGen.IMG_TYPE_CRC
+        val OK: Int = BleProtocolGen.IMG_RES_OK            // 校验通过，已写入 SD 并切换显示
+        val CRC_MISMATCH: Int = BleProtocolGen.IMG_RES_CRC_MISMATCH  // CRC32 不符（传输丢包/损坏）
+        val WRITE_FAILED: Int = BleProtocolGen.IMG_RES_WRITE_FAILED  // SD 卡写入失败
+        val INCOMPLETE: Int = BleProtocolGen.IMG_RES_INCOMPLETE      // 实收字节数与声明长度不符
+        val OVERFLOW: Int = BleProtocolGen.IMG_RES_OVERFLOW          // 数据包溢出声明长度
+        val SEQ_ERROR: Int = BleProtocolGen.IMG_RES_SEQ_ERROR        // 数据包序号不连续（丢包）
+        val NO_CRC: Int = BleProtocolGen.IMG_RES_NO_CRC              // 超时未收到 CRC 尾包（按旧协议落盘）
+        val RESUME: Int = BleProtocolGen.IMG_RES_RESUME              // v1.3: 断点续传应答（offset 4B LE 随后）
+    }
+
+    /** 媒体控制包 [cmd 1B][name 22B] = 23B */
+    fun buildMediaCtrlPacket(cmd: Int, name: String = ""): ByteArray {
+        val buf = ByteArray(MEDIA_CTRL_SIZE)
+        buf[0] = cmd.toByte()
+        val nameBytes = name.toByteArray(Charsets.US_ASCII)
+        val copyLen = min(nameBytes.size, 22)
+        System.arraycopy(nameBytes, 0, buf, 1, copyLen)
+        return buf
+    }
+
+    /**
+     * 文件名白名单校验：仅 [A-Za-z0-9._-]，非空且不以 '.' 开头。
+     * 与固件 img_filename_valid 规则一致；编辑包/媒体控制发送前拦截，
+     * 防路径穿越与临时文件（.tmp_*）注入。
+     */
+    fun isFilenameSafe(name: String): Boolean {
+        if (name.isEmpty() || name[0] == '.') return false
+        return name.all {
+            it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' ||
+            it == '.' || it == '_' || it == '-'
+        }
+    }
+
+    /**
+     * 按 UTF-8 字节数安全截断字符串（不切断多字节字符，不拆散代理对）。
+     * P0 修复：SSID/密码按 802.11 标准为字节上限（SSID≤32B、密码≤64B），
+     * 中文等多字节字符下 `take(n)` 按字符数截断会造成实际字节数超限，
+     * 原实现 `require` 抛异常且在 BleService 协程内未捕获 → APP 崩溃。
+     * P5.1 修复：emoji 等增补平面字符为 UTF-16 代理对，原实现按两个独立
+     * char 各计 4B 且会在对中间截断，产生非法孤立代理项。
+     */
+    fun truncateUtf8Bytes(s: String, maxBytes: Int): String {
+        if (maxBytes <= 0) return ""
+        var acc = 0
+        val sb = StringBuilder()
+        var i = 0
+        while (i < s.length) {
+            val ch = s[i]
+            // 代理对作为一个整体计 4 字节
+            val isPair = ch.isHighSurrogate() && i + 1 < s.length && s[i + 1].isLowSurrogate()
+            val n = when {
+                isPair -> 4
+                ch.code <= 0x7F -> 1
+                ch.code <= 0x7FF -> 2
+                ch.code <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (acc + n > maxBytes) break
+            sb.append(ch)
+            acc += n
+            i++
+            if (isPair) {
+                sb.append(s[i])
+                i++
+            }
+        }
+        return sb.toString()
+    }
+
+    /** WiFi 配置包 [ssid_len:1B][ssid:N][password:M]（SSID ≤32B、密码 ≤64B，按 UTF-8 字节计） */
+    fun buildWifiCfgPacket(ssid: String, password: String): ByteArray {
+        // 按字节安全截断（防御层）；空 SSID 属调用方错误，仍以异常显式暴露
+        val ssidBytes = truncateUtf8Bytes(ssid, 32).toByteArray(Charsets.UTF_8)
+        val pwdBytes = truncateUtf8Bytes(password, 64).toByteArray(Charsets.UTF_8)
+        require(ssidBytes.isNotEmpty()) { "SSID 不能为空" }
+        val buf = ByteArray(1 + ssidBytes.size + pwdBytes.size)
+        buf[0] = ssidBytes.size.toByte()
+        System.arraycopy(ssidBytes, 0, buf, 1, ssidBytes.size)
+        System.arraycopy(pwdBytes, 0, buf, 1 + ssidBytes.size, pwdBytes.size)
+        return buf
+    }
+
+    /** 时间同步包 [timestamp 8B LE Unix秒数] */
+    fun buildTimeSyncPacket(timestampSec: Long): ByteArray {
+        val buf = ByteArray(8)
+        var v = timestampSec
+        for (i in 0 until 8) {
+            buf[i] = (v and 0xFF).toByte()
+            v = v shr 8
+        }
+        return buf
+    }
+
+    /** 消息通知推送 [cat:1B][text… UTF-8 最多199B]（P5.1: 按字符边界截断，不产生撕裂 UTF-8） */
+    fun buildNotifyPacket(category: NotifyCategory, text: String): ByteArray {
+        val truncated = truncateUtf8Bytes(text, 199).toByteArray(Charsets.UTF_8)
+        val buf = ByteArray(1 + truncated.size)
+        buf[0] = category.code.toByte()
+        System.arraycopy(truncated, 0, buf, 1, truncated.size)
+        return buf
+    }
+
+    // ================== 设备配置帧 (v1.2 新增) ==================
+
+    /**
+     * 构建设备配置包：[cmd:1B][len:1B][payload...]
+     * 并附带 CRC32 校验。最大 CONFIG_MAX_SIZE 字节。
+     */
+    fun buildConfigPacket(cmd: Int, payload: ByteArray): ByteArray {
+        require(payload.size <= CONFIG_PAYLOAD_MAX) {
+            "配置 payload 过长: ${payload.size} (上限 $CONFIG_PAYLOAD_MAX)"
+        }
+        val buf = ByteArray(CONFIG_HEADER_SIZE + payload.size + 4)
+        buf[0] = cmd.toByte()
+        buf[1] = payload.size.toByte()
+        System.arraycopy(payload, 0, buf, CONFIG_HEADER_SIZE, payload.size)
+        val crc = Crc32.calc(buf, 0, CONFIG_HEADER_SIZE + payload.size)
+        Crc32.writeLe(crc, buf, CONFIG_HEADER_SIZE + payload.size)
+        return buf
+    }
+
+    /** 亮度配置 payload [brightness:1B (0..100)] */
+    fun buildBrightnessPayload(brightness: Int): ByteArray {
+        val b = brightness.coerceIn(0, 100)
+        return byteArrayOf(b.toByte())
+    }
+
+    /** 旋转配置 payload [rotation:1B] */
+    fun buildRotationPayload(rotation: Int): ByteArray {
+        val r = rotation.coerceIn(0, 3)
+        return byteArrayOf(r.toByte())
+    }
+
+    /** 主题色配置 payload [R, G, B] 各 1B */
+    fun buildThemePayload(r: Int, g: Int, b: Int): ByteArray {
+        return byteArrayOf(
+            r.coerceIn(0, 255).toByte(),
+            g.coerceIn(0, 255).toByte(),
+            b.coerceIn(0, 255).toByte()
+        )
+    }
+
+    /** 刷新模式配置 payload [mode:1B] (0=全屏, 1=局刷) */
+    fun buildRefreshPayload(mode: Int): ByteArray {
+        return byteArrayOf(mode.coerceIn(0, 1).toByte())
+    }
+
+    /** 音量配置 payload [volume:1B 0..100]; 固件输出满幅硬顶 80%(喇叭供电上限) */
+    fun buildVolumePayload(volume: Int): ByteArray {
+        return byteArrayOf(volume.coerceIn(0, 100).toByte())
+    }
+
+    /** 背光阈值 payload [dim_s 2B LE][off_s 2B LE][dim_pct 1B] */
+    fun buildBacklightPayload(dimSec: Int, offSec: Int, dimPct: Int): ByteArray {
+        val d = dimSec.coerceIn(5, 1800)
+        val o = offSec.coerceIn(10, 3600)
+        return byteArrayOf(
+            (d and 0xFF).toByte(), ((d shr 8) and 0xFF).toByte(),
+            (o and 0xFF).toByte(), ((o shr 8) and 0xFF).toByte(),
+            dimPct.coerceIn(1, 100).toByte()
+        )
+    }
+
+    /** 时间制式 payload [1B: 0=12h, 1=24h] */
+    fun buildTimeFormatPayload(use24h: Boolean): ByteArray {
+        return byteArrayOf(if (use24h) 1 else 0)
+    }
+
+    /** 闲置自动深睡超时 payload [minutes 2B LE, 1..720] */
+    fun buildSleepTimeoutPayload(minutes: Int): ByteArray {
+        val m = minutes.coerceIn(1, 720)
+        return byteArrayOf(
+            (m and 0xFF).toByte(),
+            ((m shr 8) and 0xFF).toByte()
+        )
+    }
+
+    /** 蜂鸣配置 payload [duration_ms:2B LE] */
+    fun buildBeepPayload(durationMs: Int): ByteArray {
+        val d = durationMs.coerceIn(0, 65535)
+        return byteArrayOf(
+            (d and 0xFF).toByte(),
+            ((d shr 8) and 0xFF).toByte()
+        )
+    }
+
+    // OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），START/DATA/END/ABORT 帧构建已删除。
+}

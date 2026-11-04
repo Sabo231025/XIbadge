@@ -1,0 +1,1990 @@
+package com.btdetails.badge
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.os.Binder
+import android.os.Build
+import android.os.ParcelUuid
+import android.os.IBinder
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.btdetails.badge.notify.BadgeNotificationListenerService
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.asCoroutineDispatcher
+import java.util.concurrent.Executors
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import java.io.ByteArrayOutputStream
+import kotlin.math.max
+import kotlin.math.min
+
+// -------------------- 状态数据类 --------------------
+
+sealed class BleState {
+    data object Idle : BleState()
+    data object Scanning : BleState()
+    data object Connecting : BleState()
+    data class Connected(val deviceName: String, val mac: String, val rssi: Int = -1) : BleState()
+    data class Disconnected(val reason: String, val autoReconnecting: Boolean = false) : BleState()
+}
+
+sealed class TransferState {
+    data object Idle : TransferState()
+    data class Sending(
+        val filename: String,
+        val progress: Float,
+        val bytesSent: Int,
+        val totalBytes: Int,
+        val bps: Int = 0
+    ) : TransferState()
+    data class Success(val filename: String, val bytesTotal: Int, val elapsedMs: Long) : TransferState()
+    data class Failed(val filename: String, val reason: String) : TransferState()
+}
+
+// OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），升级状态机已删除。
+
+data class RssiLevel(val level: Int, val label: String) {
+    companion object {
+        fun from(rssi: Int): RssiLevel = when {
+            rssi >= -55 -> RssiLevel(4, "极强")
+            rssi >= -65 -> RssiLevel(3, "强")
+            rssi >= -75 -> RssiLevel(2, "中")
+            rssi >= -85 -> RssiLevel(1, "弱")
+            else -> RssiLevel(0, "极差")
+        }
+    }
+}
+
+val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "badge_settings")
+private val KEY_LAST_MAC = stringPreferencesKey("last_connected_mac")
+private val KEY_LAST_NAME = stringPreferencesKey("last_connected_name")
+
+/**
+ * BLE 前台服务（v1.1 重构版）
+ *
+ * 改进点:
+ * 1. 自动重连（指数退避：3s→6s→12s→24s→60s，最多10次）
+ * 2. 最近连接MAC持久化：启动后自动尝试后台重连
+ * 3. 固件P0防御：图传APP侧校验 MIN..MAX 5MB；编辑包写入前校验24字节
+ * 4. 吞吐优化：WRITE_NO_RESPONSE 模式 + Channel 令牌桶 + 协程 delay 替代 Thread.sleep
+ * 5. RSSI 信号值定时读取（UI显示 4 档图标）
+ * 6. 连接参数协商超时保护（5s 服务发现/MTU超时）
+ * 7. 预留 0x1100 通知 / 0x1200 NFC 两服务特征发现（OTA 服务已于 2026-11-04 下线）
+ *
+ * 权限说明：本服务只能在 MainActivity.maybeStartBleService() 通过
+ * PermissionManager.hasBlePermissions() 校验后才会启动/绑定，
+ * 因此所有 BLUETOOTH_SCAN/CONNECT API 在此范围内必然已授权，
+ * 统一在类级别抑制 lint MissingPermission（运行时无二次校验路径）。
+ */
+@SuppressLint("MissingPermission")
+class BleService : Service() {
+
+    companion object {
+        private const val TAG = "BleService"
+        private const val CHANNEL_ID = "badge_ble_channel"
+        private const val NOTIFICATION_ID = 1
+        private const val SCAN_TIMEOUT_MS = 10_000L
+        private const val MTU_REQUESTED = 512        // 先主动请求大值
+        private const val MTU_RETRY_DELAY_MS = 300L  // 协商失败重试等待
+        private const val IMAGE_RESUME_WAIT_MS = 800L // 头包后等固件 RESUME 通知的超时
+        private const val SERVICE_DISCOVERY_MS = 8000L
+        /* 固件在 ESP_GATTS_CONNECT_EVT 内即主动 set_encryption，主机侧链路加密需要
+         * 几十~几百 ms 才就绪；连接后立刻 discoverServices 会与其竞争，表现为
+         * 发现回调丢失/status 133 → APP 误判"服务发现超时"。先留稳定窗口再发现。 */
+        private const val DISCOVER_SETTLE_MS = 400L
+        private const val DISCOVER_ATTEMPTS = 2
+        private const val DISCOVER_RETRY_DELAY_MS = 800L
+        private const val WRITE_TOKEN_MS = 2L       // NO_RESPONSE 最小间隔，相比旧20ms快10倍
+        /* Android 13+ (API 33) 起, 同一 BluetoothGatt 上同一时刻只允许一个未完成的
+         * 写操作; 超前发起会被系统以 ERROR_GATT_WRITE_REQUEST_BUSY(201) 直接拒绝
+         * (不排队)。链路拥塞时为 GATT_CONGESTED(143)。二者都应退避重试, 而非判失败。
+         * 这里用字面量而非常量引用, 避免依赖 API 33 才存在的 BluetoothGatt 字段。 */
+        private const val GATT_STATUS_CONGESTED = 143    // BluetoothGatt.GATT_CONGESTED
+        private const val GATT_STATUS_WRITE_BUSY = 201   // BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY
+        private const val WRITE_BUSY_RETRY_MAX = 8
+        private const val WRITE_BUSY_BACKOFF_MS = 25L
+        /* 订阅 / MTU 的回调等待上限: 正常毫秒级返回; 超时按"未确认"处理并继续,
+         * 避免个别 ROM 不回调时整个连接流程卡死。 */
+        private const val CCC_WRITE_TIMEOUT_MS = 3000L
+        private const val MTU_TIMEOUT_MS = 3000L
+        /* P4 性能: 图传令牌流水线深度 1→16. 旧实现每写一包等 2ms 再发令牌,
+         * 吞吐被钳在 ~1 包/2ms; 16 深度允许连续入队 16 包由 BLE 协议栈按连接
+         * 事件批量发出, 实测瓶颈多在 conn interval。
+         * 固件侧写路径仅 memcpy 进 PSRAM 缓冲, 偶发 8KB SD 刷盘由流水线吸收。 */
+        private const val IMG_WRITE_TOKENS = 16
+        private const val RSSI_POLL_MS = 4000L      // 4s轮询一次RSSI
+        private const val SCAN_LOW_LATENCY_MS = 3_000L  // P4.3: 扫描前3s LOW_LATENCY 后降 BALANCED
+        private const val RECONNECT_MAX = 10
+        // OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），写入令牌与超时常量已删除。
+        /* P3.4: 写令牌单包超时。
+         * 原值 2000ms 有严重副作用: WRITE_TYPE_NO_RESPONSE 在不少 ROM 上根本不回调
+         * onCharacteristicWrite, 令牌等不到是常态而非异常。一张 26KB 的图有 52 包,
+         * 而预填充令牌只有 IMG_WRITE_TOKENS=16 个 —— 后 36 包每包干等 2s ≈ 72 秒,
+         * 固件侧 3s CRC 超时早已触发, 传输必然降级/失败。
+         * 降到 30ms: 有回调就立刻推进(快), 没回调也只是每包多 30ms(52 包约 1.5s)。 */
+        private const val WRITE_TOKEN_RECV_MS = 30L
+        /* TTS 下行合并目标长度: 约 100ms @44.1k 立体声 16bit = 17640 字节。
+         * 太小 → 固件每段都要开关功放(爆音/断续); 太大 → 播报延迟明显。 */
+        private const val VOICE_MERGE_BYTES = 17640
+        /** P3.4: 图传整体超时下限/每 MB 附加时间(粗略, 防止 1MB 图也等 180s). 正常 1MB≈30s, ×3 作为兜底 */
+        private const val IMG_XFER_BASE_MS = 30_000L
+        private const val IMG_XFER_PER_MB_MS = 90_000L
+        /** P3.4: PTT 单次最长 60s, 到点强制结束防止用户遗忘按住一直录音 */
+        const val PTT_MAX_DURATION_MS = 60_000L
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /* GATT 单线程调度器: Android 的 BluetoothGatt 不是线程安全的, 而 Dispatchers.IO
+     * 是多线程池——多个协程并发调用 writeCharacteristic 会让底层命令队列交错, 表现为
+     * 偶发 GATT_WRITE_NOT_PERMITTED、丢包、写入乱序(进而触发固件 CRC 校验失败)。
+     * 官方建议所有 GATT 操作在同一线程执行, 故这里单独开一个单线程 executor。 */
+    private val gattDispatcher = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "badge-gatt").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+
+    /** 串行化整段传输: 同一时刻只允许图传/语音/通知中的一段占用 GATT 队列 */
+    private val gattTransferMutex = Mutex()
+
+    /**
+     * 在 GATT 单线程上下文 + 互斥保护下执行一段传输。
+     * 已有传输在跑时直接回调 onBusy 并返回(不排队), 避免 UI 长时间无反馈。
+     */
+    private inline fun runTransfer(onBusy: () -> Unit, crossinline block: suspend () -> Unit) {
+        if (!gattTransferMutex.tryLock()) { onBusy(); return }
+        scope.launch(gattDispatcher) {
+            try { block() } finally { gattTransferMutex.unlock() }
+        }
+    }
+
+    /**
+     * P7-D: 大流量传输(图传)期间将连接优先级提升到 HIGH 以提升吞吐,
+     * 结束(含异常)后恢复 BALANCED 平衡功耗。请求失败不影响传输流程。
+     */
+    private suspend fun <T> BluetoothGatt.withHighConnPriority(block: suspend () -> T): T {
+        runCatching { requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
+        return try {
+            block()
+        } finally {
+            runCatching { requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) }
+        }
+    }
+
+    /* -------------------- GATT 写兼容封装 (P2.5) --------------------
+     * 三参 writeCharacteristic(char, byte[], int) 与两参 writeDescriptor(desc, byte[])
+     * 均为 API 33+ 新增重载: minSdk 28 下 Android 9-12 运行期按签名解析失败,
+     * 抛 NoSuchMethodError → 图传/语音/配置/通知全部必崩。
+     * 低版本必须走 setValue + 旧单参重载。所有 GATT 写一律经由 safeWrite。 */
+
+    /** 兼容 API 28-32 的特征写入; 返回 GATT 状态码 (GATT_SUCCESS=0 成功, 其余失败) */
+    /* 写入 + 对 201(WRITE_REQUEST_BUSY)/143(CONGESTED) 退避重试, 返回最终状态码。
+     * 必须让 CRC 尾包也走这里: 刚写完几十个数据包时 GATT 写队列最忙, 尾包最容易撞 201;
+     * 而旧实现只对数据包做重试, 尾包失败时把状态置 Failed 却不打日志(静默失败),
+     * 现象是"数据明明全发完了, 固件却等 3s 收不到尾包 → 降级按无校验落盘"。 */
+    private suspend fun BluetoothGatt.writeWithBackoff(
+        ch: BluetoothGattCharacteristic,
+        data: ByteArray
+    ): Int {
+        var st = safeWrite(ch, data, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+        var retry = 0
+        while ((st == GATT_STATUS_WRITE_BUSY || st == GATT_STATUS_CONGESTED) &&
+            retry < WRITE_BUSY_RETRY_MAX
+        ) {
+            retry++
+            delay(WRITE_BUSY_BACKOFF_MS * retry)
+            st = safeWrite(ch, data, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+        }
+        if (retry > 0) {
+            Log.w(TAG, "写入遇忙(${WRITE_BUSY_RETRY_MAX} 上限内重试 $retry 次), 最终 status=$st")
+        }
+        return st
+    }
+
+    private fun BluetoothGatt.safeWrite(
+        ch: BluetoothGattCharacteristic,
+        data: ByteArray,
+        writeType: Int
+    ): Int = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            writeCharacteristic(ch, data, writeType)   // API 33+: 返回状态码
+        } else {
+            @Suppress("DEPRECATION")
+            ch.writeType = writeType
+            @Suppress("DEPRECATION")
+            // 旧 API writeCharacteristic 返回 Boolean(仅表示入队), 细分结果走回调
+            if (ch.setValue(data) && writeCharacteristic(ch)) {
+                BluetoothGatt.GATT_SUCCESS
+            } else {
+                -1
+            }
+        }
+    }.getOrDefault(-1)
+
+    private var scanJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var rssiJob: Job? = null
+
+    private var bluetoothAdapter: BluetoothAdapter? = null
+    private var gatt: BluetoothGatt? = null
+    private var negotiatedMtu: Int = 23
+
+    // ---- 已发现特征 ----
+    private var charWrite: BluetoothGattCharacteristic? = null
+    private var charEdit: BluetoothGattCharacteristic? = null
+    private var charMediaCtrl: BluetoothGattCharacteristic? = null
+    private var charWifiCfg: BluetoothGattCharacteristic? = null
+    private var charTimeSync: BluetoothGattCharacteristic? = null
+    private var charDevInfo: BluetoothGattCharacteristic? = null
+    private var charVoiceTx: BluetoothGattCharacteristic? = null
+    private var charVoiceRx: BluetoothGattCharacteristic? = null
+    // Phase 2 预留（发现后即可用）
+    private var charNotifyText: BluetoothGattCharacteristic? = null
+    private var charNotifyAck: BluetoothGattCharacteristic? = null
+    private var charCaptureUid: BluetoothGattCharacteristic? = null
+    // Phase 2 NFC 编辑服务 (0x1200): 文件读写 + UID 捕获
+    private var charFileRead: BluetoothGattCharacteristic? = null
+    private var charFileWrite: BluetoothGattCharacteristic? = null
+    // v1.2 新增（OTA 已于 2026-11-04 下线，相关特征字段已删除）
+    private var charConfigWrite: BluetoothGattCharacteristic? = null
+
+    /** 运行时 MTU 对应的图传 payload (=mtu-ATT3-协议2)。
+     * 不设 20 下限: MTU<27 时 sendImage 已在入口拒绝, floor 反而会写出超 ATT 上限的整包 */
+    private val dataPayloadPerPacket: Int
+        get() = (negotiatedMtu - 3 - 2).coerceIn(0, 507)
+
+    val voiceManager = VoiceManager()
+
+    private val _state = MutableStateFlow<BleState>(BleState.Idle)
+    val state: StateFlow<BleState> = _state.asStateFlow()
+
+    private val _transferState = MutableStateFlow<TransferState>(TransferState.Idle)
+    val transferState: StateFlow<TransferState> = _transferState.asStateFlow()
+
+    private val _devInfoResult = MutableStateFlow<String?>(null)
+    val devInfoResult: StateFlow<String?> = _devInfoResult.asStateFlow()
+
+    // v1.2 新增状态（OTA 升级状态已于 2026-11-04 下线）
+    private val _configResult = MutableStateFlow<String?>(null)
+    val configResult: StateFlow<String?> = _configResult.asStateFlow()
+
+    // ---- NFC 编辑器 Phase 2：结构化结果（替代纯字符串 _configResult，UI 可直接消费）----
+    /**
+     * 0x1201 file_read 结果：成功返回 ByteArray（文件原始字节，通常是 UTF-8 CSV/日志）；
+     * 失败返回 [Result.isFailure]，异常 message 即固件 NFCEDIT_ERR_* 状态码文字。
+     * 每次发起 readNfcFile() 前由调用方置 null，等 Notify 到达后填入。
+     */
+    private val _nfcReadResult = MutableStateFlow<Result<ByteArray>?>(null)
+    val nfcReadResult: StateFlow<Result<ByteArray>?> = _nfcReadResult.asStateFlow()
+
+    /**
+     * 0x1202 file_write 结果：成功 [Result.success]；失败带 NFCEDIT_ERR_* 状态码文字。
+     * 每次发起 writeNfcFile() 前由调用方置 null。
+     */
+    private val _nfcWriteResult = MutableStateFlow<Result<Unit>?>(null)
+    val nfcWriteResult: StateFlow<Result<Unit>?> = _nfcWriteResult.asStateFlow()
+
+    /**
+     * 0x1203 capture_uid 一次性捕获结果：成功为 UID 大写十六进制（与固件 s_capture_cb_ext uid_hex 格式一致，如 "0412ABCD567890"）；
+     * 未捕获时为 null。每次发起 requestNfcCapture() 前由调用方置 null。
+     */
+    private val _nfcCapturedUid = MutableStateFlow<String?>(null)
+    val nfcCapturedUid: StateFlow<String?> = _nfcCapturedUid.asStateFlow()
+
+    /** 0x1201 file_read 分片重组缓冲：按调用前 reset → append(piece) → EOF/错误 流程使用 */
+    private var nfcReadBuffer: ByteArrayOutputStream? = null
+    private val NFC_READ_MAX_BYTES = 128 * 1024   // 防固件异常分片越写越大，128KB 足够 nfc_map+nfc_punch.log
+
+    /** 固件 0x1201 结果包首字节（与内容分片天然区分，因为内容 ASCII 不会出现 0xFD 作为首字节） */
+    private val NFC_STATUS_MAGIC = 0xFD.toByte()
+
+    /** 固件 0x1200 状态码 (BleProtocolGen.NFCEDIT_ERR_*, 单一真源 ble_protocol.json, 缺省时退化为数值) */
+    private fun nfcStatusString(code: Int): String = when (code) {
+        BleProtocolGen.NFCEDIT_ERR_OK -> "OK"
+        BleProtocolGen.NFCEDIT_ERR_PATH -> "PATH_INVALID(文件不在白名单)"
+        BleProtocolGen.NFCEDIT_ERR_TOO_BIG -> "SIZE_LIMIT(文件过大, >64KB)"
+        BleProtocolGen.NFCEDIT_ERR_SD -> "SD_ERROR(SD卡打开/写入失败)"
+        BleProtocolGen.NFCEDIT_ERR_RELOAD -> "RELOAD_FAIL(规则热重载失败)"
+        BleProtocolGen.NFCEDIT_ERR_FRAME -> "FORMAT_ERR(帧格式错误)"
+        BleProtocolGen.NFCEDIT_ERR_BUSY -> "BUSY(上一次文件操作未完成)"
+        else -> "UNKNOWN($code)"
+    }
+
+    /** 设备能力集：固件实际暴露的 16-bit 服务 UUID 短值集合（UI 据此隐藏未实现的功能入口） */
+    private val _capabilities = MutableStateFlow<Set<Int>>(emptySet())
+    val capabilities: StateFlow<Set<Int>> = _capabilities.asStateFlow()
+
+    // ---- 上行语音重组状态（固件 voice_send_audio：首包带 VA 头，续传包为纯 PCM）----
+    @Volatile private var voiceRxExpectedTotal = 0
+    @Volatile private var voiceRxGot = 0
+
+    // 本次图传开始时间（固件结果 notify 回来时计算耗时用）
+    @Volatile private var transferStartMs = 0L
+
+    /** v1.3 断点续传握手: sendImage 发完头包后挂起等待, parseImageResult 收到 RESUME 时以偏移量 complete */
+    @Volatile private var resumeDeferred: CompletableDeferred<Int>? = null
+
+    /** MTU 协商是否已重试过(每连接最多重试一次, 防循环) */
+    @Volatile private var mtuRetryDone = false
+
+    /**
+     * 当前活跃的 GATT 写完成令牌通道。图传在开始传输时把自己的令牌 Channel
+     * 注册到这里, [gattCallback.onCharacteristicWrite] 回调发放令牌, 传输结束置空。
+     */
+    @Volatile private var activeWriteToken: Channel<Unit>? = null
+
+    /** 挂起的 CCC 订阅写回调（由 [gattCallback.onDescriptorWrite] 完成） */
+    private var cccWriteCb: CompletableDeferred<Int>? = null
+    /** 挂起的 MTU 协商回调（由 [gattCallback.onMtuChanged] 完成） */
+    private var mtuCb: CompletableDeferred<Int>? = null
+
+    /**
+     * 固件是否支持图传结果回传（0x0B02 具备 CCC 且订阅成功）。
+     * true 时 sendImage 发完最后一包后要等固件回 [0xFC][status]，由 parseImageResult
+     * 覆盖为 Success/Failed；false 时（旧固件）直接判定成功，避免出现"已推送成功但
+     * 设备显示的是坏图/旧图"却无人知晓的情况无法被发现。
+     */
+    @Volatile private var imageResultSupported = false
+
+    /** 等待固件校验结果的超时；固件侧 CRC 等待超时为 3s，这里留足余量 */
+    private val imageResultTimeoutMs = 8_000L
+
+    // ---- 绑定(加密链路)保障 ----
+    /** 等待配对完成的超时。设备无 IO 能力(Just Works)，配对无用户交互，通常数百毫秒 */
+    private val bondTimeoutMs = 5_000L
+
+    /** 配对结果通知通道（CONFLATED：只关心最新一次结果） */
+    @Volatile private var bondStateChannel: Channel<Boolean>? = null
+
+    private val bondReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+            when (intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)) {
+                BluetoothDevice.BOND_BONDED -> bondStateChannel?.trySend(true)
+                BluetoothDevice.BOND_NONE,
+                BluetoothDevice.BOND_BONDING -> Unit
+            }
+        }
+    }
+
+    /**
+     * 确保与设备已建立绑定（即链路已加密）。
+     *
+     * 固件把图传(0x0B01)/图编辑(0x0B02)/语音下行(0x0C02)/媒体控制(0x0D01)全部设为
+     * WRITE_ENCRYPTED，未加密时写入会被 GATT 层以 GATT_INSUFFICIENT_ENCRYPTION 或
+     * GATT_AUTH_FAIL 拒绝，表现为"图传第一包就失败"。
+     * 设备无 IO 能力(Just Works)，配对过程无用户交互，通常数百毫秒内完成。
+     * 等待超时不阻断流程，仅记录日志——个别 ROM 可能不回调配对广播。
+     */
+    private suspend fun ensureBonded(device: BluetoothDevice): Boolean {
+        if (device.bondState == BluetoothDevice.BOND_BONDED) return true
+        val ch = Channel<Boolean>(capacity = Channel.CONFLATED)
+        bondStateChannel = ch
+        return try {
+            if (!device.createBond()) {
+                Log.w(TAG, "createBond() 调用失败，继续服务发现")
+                return false
+            }
+            withTimeoutOrNull(bondTimeoutMs) {
+                while (!ch.receive()) { /* 直到收到 BOND_BONDED */ }
+                true
+            } ?: run {
+                Log.w(TAG, "等待绑定超时(${bondTimeoutMs}ms)，继续服务发现")
+                false
+            }
+        } finally {
+            bondStateChannel = null
+        }
+    }
+
+    private val binder = LocalBinder()
+    inner class LocalBinder : Binder() {
+        fun getService(): BleService = this@BleService
+    }
+
+    // 重连计数器
+    private val reconnectCount = AtomicInteger(0)
+    // 用户主动断开标志：true 时断开不触发自动重连
+    @Volatile private var userDisconnect = false
+    // 最近一次尝试的 MAC（自动重连用）
+    @Volatile private var lastTargetMac: String? = null
+
+    // -------------------- Service 生命周期 --------------------
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        startForegroundCompat()
+        bluetoothAdapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        // 监听配对状态：固件敏感特征要求加密链路，需等绑定完成再写入
+        ContextCompat.registerReceiver(
+            this, bondReceiver,
+            IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        // 自动重连：从 DataStore 加载上次 MAC，后台静默尝试连接
+        scope.launch {
+            val prefs = settingsDataStore.data.first()
+            val mac = prefs[KEY_LAST_MAC]
+            val name = prefs[KEY_LAST_NAME] ?: BleProtocol.DEVICE_NAME
+            if (!mac.isNullOrBlank()) {
+                lastTargetMac = mac
+                Log.i(TAG, "自动重连上次设备：$name $mac")
+                scheduleReconnect(mac, initialDelay = 1500L)
+            }
+        }
+        // 通知推送：收集通知监听服务的 Flow → BLE 下发（P2.5: 迁入服务自身作用域,
+        // 不再依赖 Activity 生命周期, 退后台/销毁后链路不断）
+        scope.launch {
+            var firstNotify = true   /* StateFlow 会重放当前值: 服务重启后最后一条
+              * 通知会被再次推给设备重复上屏, 首值跳过 */
+            BadgeNotificationListenerService.notifyFlow.collect { ev ->
+                if (ev == null) { firstNotify = true; return@collect }
+                if (firstNotify) { firstNotify = false; return@collect }
+                runCatching { pushNotification(ev.category, ev.text) }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        userDisconnect = true
+        internalDisconnect()
+        voiceManager.release()
+        rssiJob?.cancel()
+        reconnectJob?.cancel()
+        // 注销配对广播（放在 scope.cancel() 之前，避免服务销毁后残留监听）
+        runCatching { unregisterReceiver(bondReceiver) }
+            .onFailure { Log.w(TAG, "注销配对广播失败: ${it.message}") }
+        runCatching { gattDispatcher.close() }
+scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun startForegroundCompat() {
+        val title = "吧唧 BLE 服务运行中"
+        val text = when (val s = _state.value) {
+            is BleState.Connected -> "已连接 ${s.deviceName}"
+            is BleState.Scanning -> "正在扫描设备…"
+            is BleState.Connecting -> "正在连接…"
+            else -> "等待连接电子吧唧"
+        }
+        /* Android 13+ 缺少 POST_NOTIFICATIONS、或 14+ 前台服务类型被系统判定不合规时,
+         * startForeground 会抛 SecurityException。若任其抛出, 服务会在启动阶段直接崩溃
+         * 并断开 BLE, 表现为"一连上就闪退"。这里降级为仅记录日志, 保证 BLE 主功能可用。 */
+        try {
+            val n = buildNotification(title, text)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIFICATION_ID, n,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIFICATION_ID, n)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "前台服务通知启动失败(缺少通知权限?): ${t.message}")
+        }
+    }
+
+    // -------------------- 扫描 & 连接 --------------------
+
+    fun scanAndConnect() {
+        val adapter = bluetoothAdapter
+        if (adapter == null || !adapter.isEnabled) {
+            _state.value = BleState.Disconnected("蓝牙未启用")
+            return
+        }
+        val cur = _state.value
+        if (cur is BleState.Connected || cur is BleState.Connecting || cur is BleState.Scanning) return
+        userDisconnect = false
+        _state.value = BleState.Scanning
+        val scanner = adapter.bluetoothLeScanner
+        if (scanner == null) {
+            _state.value = BleState.Disconnected("BluetoothLeScanner 不可用")
+            return
+        }
+        reconnectJob?.cancel()   /* 重连等待期用户主动扫描: 停掉挂着的重连, 防双 GATT */
+        gatt?.let { old -> runCatching { old.disconnect(); old.close() } }
+        gatt = null
+        scanJob?.cancel()
+        scanJob = scope.launch {
+            val timeoutJob = launch {
+                delay(SCAN_TIMEOUT_MS)
+                runCatching { scanner.stopScan(scanCallback) }
+                if (_state.value is BleState.Scanning) {
+                    _state.value = BleState.Disconnected(
+                        "扫描超时，未找到 ${BleProtocol.DEVICE_NAME}。请确保吧唧屏幕亮屏处于广播状态。")
+                }
+            }
+            runCatching {
+                // P4.3 耗电: 前 3s 用 LOW_LATENCY 快速发现, 之后降为 BALANCED。
+                // ScanFilter 按固件广播的 16-bit 服务 UUID 0x0B00 过滤,
+                // 扫描不再全量接收(系统层过滤, 显著降低蓝牙芯片功耗)。
+                val filter = ScanFilter.Builder()
+                    .setServiceUuid(ParcelUuid(BleProtocol.SERVICE_IMAGE))
+                    .build()
+                scanner.startScan(listOf(filter),
+                    ScanSettings.Builder()
+                        .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                        .build(),
+                    scanCallback)
+            }.onFailure {
+                _state.value = BleState.Disconnected("启动扫描失败: ${it.message}")
+            }
+            launch {
+                delay(SCAN_LOW_LATENCY_MS)
+                if (_state.value is BleState.Scanning) {
+                    runCatching { scanner.stopScan(scanCallback) }
+                    runCatching {
+                        val filter = ScanFilter.Builder()
+                            .setServiceUuid(ParcelUuid(BleProtocol.SERVICE_IMAGE))
+                            .build()
+                        scanner.startScan(listOf(filter),
+                            ScanSettings.Builder()
+                                .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
+                                .build(),
+                            scanCallback)
+                    }
+                    Log.d(TAG, "扫描模式切换: LOW_LATENCY → BALANCED")
+                }
+            }
+            timeoutJob.join()
+        }
+    }
+
+    private val scanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val device = result.device
+            val name = device.name ?: result.scanRecord?.deviceName
+            if (name == BleProtocol.DEVICE_NAME) {
+                Log.i(TAG, "发现设备: $name (${device.address}), RSSI=${result.rssi}")
+                runCatching { bluetoothAdapter?.bluetoothLeScanner?.stopScan(this) }
+                scanJob?.cancel()
+                connectToDevice(device, isReconnect = false)
+            }
+        }
+
+        override fun onScanFailed(errorCode: Int) {
+            Log.e(TAG, "BLE 扫描失败: errorCode=$errorCode")
+            _state.value = BleState.Disconnected("扫描失败: errorCode=$errorCode")
+        }
+    }
+
+    private fun connectToDevice(device: BluetoothDevice, isReconnect: Boolean = false) {
+        _state.value = BleState.Connecting
+        if (!isReconnect) reconnectCount.set(0)   /* 仅新扫描连接清零; 重连路径保持退避计数 */
+        lastTargetMac = device.address
+        // TRANSPORT_LE：强制 BLE，部分手机默认BREDR会失败
+        gatt = device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    // -------------------- GATT 回调 --------------------
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> {
+                    // status != SUCCESS 时即使 newState 是 CONNECTED, 链路实际不可用
+                    // (典型 133), 此时 discoverServices 必然失败, 直接丢弃重连
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        Log.w(TAG, "GATT 连接异常(status=$status)，丢弃该链路并重连")
+                        runCatching { g.close() }
+                        handleUnexpectedDisconnect("连接异常 status=$status")
+                        return
+                    }
+                    Log.i(TAG, "GATT 已连接(status=$status)")
+                    scope.launch {
+                        // 固件把图传/语音下行/媒体控制特征设为 WRITE_ENCRYPTED，
+                        // 未绑定时先配对(Just Works，无用户交互)再发现服务，
+                        // 否则写入会被 GATT 层以"加密不足"拒绝。
+                        ensureBonded(g.device)
+                        // 让固件侧并发发起的链路加密先就绪, 避免与发现服务竞争
+                        delay(DISCOVER_SETTLE_MS)
+                        var discovered = charWrite != null
+                        var attempt = 0
+                        while (!discovered && attempt < DISCOVER_ATTEMPTS) {
+                            attempt++
+                            val started = runCatching { g.discoverServices() }.getOrDefault(false)
+                            if (!started) {
+                                Log.w(TAG, "discoverServices 调用失败(第${attempt}次)")
+                            } else {
+                                discovered = withTimeoutOrNull(SERVICE_DISCOVERY_MS) {
+                                    repeat(80) {
+                                        if (charWrite != null) return@withTimeoutOrNull true
+                                        delay(100)
+                                    }
+                                    false
+                                } == true
+                            }
+                            if (!discovered && attempt < DISCOVER_ATTEMPTS) {
+                                Log.w(TAG, "服务发现未完成(第${attempt}次)，重试")
+                                delay(DISCOVER_RETRY_DELAY_MS)
+                            }
+                        }
+                        if (!discovered && charWrite == null) {
+                            Log.w(TAG, "服务发现失败(${DISCOVER_ATTEMPTS}次尝试)，断开重连")
+                            runCatching { g.close() }
+                            handleUnexpectedDisconnect("服务发现超时")
+                        }
+                    }
+                }
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    val reason = "GATT 断开 (status=$status)"
+                    Log.w(TAG, reason)
+                    handleUnexpectedDisconnect(reason)
+                }
+            }
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                // 首连/配对后这一帧失败很常见(133/137: 链路加密尚未就绪)。
+                // 不立即断开, 交由 onConnectionStateChange 侧的重试逻辑再发起一次发现
+                Log.w(TAG, "服务发现回调失败: status=$status，等待重试")
+                return
+            }
+            // === 必选服务：图传 0x0B00 ===
+            val imgService = g.getService(BleProtocol.SERVICE_IMAGE)
+            if (imgService == null) {
+                handleUnexpectedDisconnect("固件未暴露图片服务，版本过低？")
+                return
+            }
+            charWrite = imgService.getCharacteristic(BleProtocol.CHAR_IMAGE_WRITE)
+            charEdit = imgService.getCharacteristic(BleProtocol.CHAR_IMAGE_EDIT)
+            if (charWrite == null || charEdit == null) {
+                handleUnexpectedDisconnect("图传特征不完整")
+                return
+            }
+            // === 可选服务：媒体 ===
+            g.getService(BleProtocol.SERVICE_MEDIA)?.let {
+                charMediaCtrl = it.getCharacteristic(BleProtocol.CHAR_MEDIA_CTRL)
+            }
+            // === 可选服务：语音 ===
+            g.getService(BleProtocol.SERVICE_VOICE)?.let {
+                charVoiceTx = it.getCharacteristic(BleProtocol.CHAR_VOICE_TX)
+                charVoiceRx = it.getCharacteristic(BleProtocol.CHAR_VOICE_RX)
+            }
+            // === 可选服务：WiFi / 时间 / 设备信息（固件未实现则为null，调用处null安全降级） ===
+            g.getService(BleProtocol.SERVICE_WIFI_CFG)?.let {
+                charWifiCfg = it.getCharacteristic(BleProtocol.CHAR_WIFI_CFG_WRITE)
+            }
+            g.getService(BleProtocol.SERVICE_TIME_SYNC)?.let {
+                charTimeSync = it.getCharacteristic(BleProtocol.CHAR_TIME_SYNC_WRITE)
+            }
+            g.getService(BleProtocol.SERVICE_DEV_INFO)?.let {
+                charDevInfo = it.getCharacteristic(BleProtocol.CHAR_DEV_INFO_READ)
+            }
+            // === Phase 2 预留：通知推送 / NFC编辑 ===
+            g.getService(BleProtocol.SERVICE_NOTIFY)?.let {
+                charNotifyText = it.getCharacteristic(BleProtocol.CHAR_NOTIFY_TEXT)
+                charNotifyAck = it.getCharacteristic(BleProtocol.CHAR_NOTIFY_ACK)
+            }
+            g.getService(BleProtocol.SERVICE_NFC_EDIT)?.let {
+                charCaptureUid = it.getCharacteristic(BleProtocol.CHAR_CAPTURE_UID)
+                charFileRead = it.getCharacteristic(BleProtocol.CHAR_FILE_READ)
+                charFileWrite = it.getCharacteristic(BleProtocol.CHAR_FILE_WRITE)
+            }
+            // === v1.2 新增：设备配置（OTA 服务已于 2026-11-04 下线） ===
+            g.getService(BleProtocol.SERVICE_CONFIG)?.let {
+                charConfigWrite = it.getCharacteristic(BleProtocol.CHAR_CONFIG_WRITE)
+            }
+            // 能力集上报：记录固件实际暴露的服务
+            _capabilities.value = setOfNotNull(
+                charWrite?.let { BleProtocol.shortOf(BleProtocol.SERVICE_IMAGE) },
+                charVoiceTx?.let { BleProtocol.shortOf(BleProtocol.SERVICE_VOICE) },
+                charMediaCtrl?.let { BleProtocol.shortOf(BleProtocol.SERVICE_MEDIA) },
+                charWifiCfg?.let { BleProtocol.shortOf(BleProtocol.SERVICE_WIFI_CFG) },
+                charTimeSync?.let { BleProtocol.shortOf(BleProtocol.SERVICE_TIME_SYNC) },
+                charDevInfo?.let { BleProtocol.shortOf(BleProtocol.SERVICE_DEV_INFO) },
+                charNotifyText?.let { BleProtocol.shortOf(BleProtocol.SERVICE_NOTIFY) },
+                (charCaptureUid ?: charFileRead ?: charFileWrite)?.let {
+                    BleProtocol.shortOf(BleProtocol.SERVICE_NFC_EDIT)
+                },
+                charConfigWrite?.let { BleProtocol.shortOf(BleProtocol.SERVICE_CONFIG) },
+            )
+            /* ---- 订阅 + MTU 协商：必须串行执行 ----
+             * Android 同一 BluetoothGatt 上同一时刻只允许一个未完成的 GATT 操作。
+             * 旧实现在本回调里 13ms 内连发 5 个 writeDescriptor + 1 个 requestMtu,
+             * 实测只有第一个(0x1103)真正生效, 其余被静默丢弃 —— 其中 0x0B02 正是
+             * 图传结果通道, 于是固件从不回传 RESUME / 校验结果, APP 只能靠 8s 超时
+             * 降级判定。这里改为逐个发起并等待 onDescriptorWrite / onMtuChanged 回调。 */
+            scope.launch(gattDispatcher) {
+                val nfcReadSub = charFileRead?.let { g.subscribeNotify(it) } ?: false
+                val nfcCapSub = charCaptureUid?.let { g.subscribeNotify(it) } ?: false
+                Log.i(TAG, "NFC_EDIT 订阅: file_read=$nfcReadSub, capture_uid=$nfcCapSub")
+                charNotifyAck?.let { g.subscribeNotify(it) }
+                // 是否订阅成功决定 sendImage 末尾要不要等固件回传的校验结果
+                imageResultSupported = charEdit?.let { g.subscribeNotify(it) } ?: false
+                Log.i(TAG, "图传结果回传: ${if (imageResultSupported) "已订阅" else "订阅失败，将按超时判定"}")
+                g.negotiateMtu()
+                charVoiceTx?.let { g.subscribeNotify(it) }
+                finishConnection(g)
+            }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS && mtu > 23) {
+                negotiatedMtu = mtu
+                Log.i(TAG, "MTU 协商: $mtu")
+            } else {
+                negotiatedMtu = 23
+                Log.w(TAG, "MTU 协商失败 status=$status mtu=$mtu, 回退 23")
+            }
+            mtuCb?.complete(status)   // 唤醒 negotiateMtu()
+        }
+
+        /** 连接收尾：置 Connected、持久化 MAC、启动 RSSI 轮询、自动时间同步 */
+        private fun finishConnection(g: BluetoothGatt) {
+            if (gatt !== g) {
+                Log.w(TAG, "finishConnection: gatt 已被断连清理, 忽略幻影连接")
+                return
+            }
+            val name = g.device.name ?: BleProtocol.DEVICE_NAME
+            val mac = g.device.address
+            _state.value = BleState.Connected(name, mac, rssi = -1)
+            persistLastDevice(name, mac)
+            userDisconnect = false
+            reconnectCount.set(0)
+            rssiJob?.cancel()
+            rssiJob = scope.launch {
+                while (gatt != null && _state.value is BleState.Connected) {
+                    runCatching { gatt?.readRemoteRssi() }
+                    delay(RSSI_POLL_MS)
+                }
+            }
+            startForegroundCompat()
+            // 时间自动同步: 连接建立后主动把手机时间推给设备(0x0F01)，
+            // 设备没有 WiFi 也能靠蓝牙保持时钟正确；深睡重启后 BLE 重连同样触发。
+            // 设备特征要求加密链路，配对已在连接流程完成；稍等让加密协商稳定。
+            scope.launch {
+                delay(500)
+                if (_state.value is BleState.Connected && gatt === g) {
+                    runCatching { sendTimeSync() }
+                }
+            }
+        }
+
+        override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                val s = _state.value
+                if (s is BleState.Connected) {
+                    _state.value = s.copy(rssi = rssi)
+                }
+            }
+        }
+
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray
+        ) {
+            handleNotify(characteristic.uuid, value)
+        }
+
+        /**
+         * 旧版 2 参签名（Android 12/API 32 及以下系统只回调此版本；targetSdk 33+ 时
+         * Android 13+ 系统只回调上面的新版签名，两版互不代理）。
+         * 必须同时 override，否则 Android 9-12 设备上收不到任何 notify（语音上行全丢）。
+         */
+        @Suppress("DEPRECATION", "OverridingDeprecatedMember")
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            handleNotify(characteristic.uuid, characteristic.value ?: return)
+        }
+
+        private fun handleNotify(uuid: UUID, value: ByteArray) {
+            when (uuid) {
+                BleProtocol.CHAR_VOICE_TX -> parseVoiceFrame(value)
+                BleProtocol.CHAR_NOTIFY_ACK -> parseNotifyAck(value)
+                BleProtocol.CHAR_IMAGE_EDIT -> parseImageResult(value)
+                BleProtocol.CHAR_FILE_READ -> parseNfcFileReadNotify(value)
+                BleProtocol.CHAR_CAPTURE_UID -> parseNfcCaptureUidNotify(value)
+            }
+        }
+
+        /**
+         * 解析 0x1201 file_read Notify：
+         *  - 空包：EOF，拼接所有分片后 emit _nfcReadResult.success
+         *  - data.size>=2 && data[0]==0xFD：status 包（读/写结果）。写结果走 _nfcWriteResult，读结果走 _nfcReadResult.failure
+         *  - 其它：内容分片，append 到 ByteArrayOutputStream（防超过 NFC_READ_MAX_BYTES）
+         * 说明：固件约定「写结果通过 file_read 通道 notify [0xFD, status]」，调用上下文由 _nfcWriteResult 是否在 pending(null) 状态区分。
+         */
+        private fun parseNfcFileReadNotify(data: ByteArray) {
+            val svc = this@BleService  // 显式绑定外部 BleService, 消除成员/作用域歧义
+            // 1) 空包 EOF → 发射读结果
+            if (data.isEmpty()) {
+                val buf: ByteArrayOutputStream? = svc.nfcReadBuffer
+                if (buf != null) {
+                    svc.nfcReadBuffer = null
+                    val bytes: ByteArray = buf.toByteArray()
+                    Log.i(TAG, "NFC file_read EOF: 收到 ${bytes.size} B")
+                    svc._nfcReadResult.value = Result.success(bytes)
+                } else {
+                    Log.w(TAG, "NFC file_read EOF: 无缓冲, 忽略 (可能是 write 成功的 0-length ACK, 但这里按约定走 [0xFD,0] status 包)")
+                }
+                return
+            }
+            // 2) Status 包：[0xFD, status 1B]
+            if (data.size >= 2 && data[0] == svc.NFC_STATUS_MAGIC) {
+                val status = data[1].toInt() and 0xFF
+                val msg = svc.nfcStatusString(status)
+                Log.i(TAG, "NFC file_read status: 0xFD $msg")
+                if (status == 0) {
+                    // OK：优先视为 writeNfcFile 成功（读成功的 EOF 走上面空包分支）
+                    if (svc._nfcWriteResult.value == null) {
+                        svc._nfcWriteResult.value = Result.success(Unit)
+                    } else {
+                        Log.w(TAG, "NFC status=OK 但 writeResult 已非 null, 可能是乱序; 不覆盖")
+                    }
+                } else {
+                    val exc = IllegalStateException("NFC 错误 $msg")
+                    // 挂起中的写优先于挂起中的读（写挂起返回写错误, 读挂起返回读错误, 都挂起返回读错误）
+                    when {
+                        svc._nfcWriteResult.value == null && svc._nfcReadResult.value == null ->
+                            svc._nfcReadResult.value = Result.failure(exc)
+                        svc._nfcWriteResult.value == null ->
+                            svc._nfcWriteResult.value = Result.failure(exc)
+                        else ->
+                            svc._nfcReadResult.value = Result.failure(exc)
+                    }
+                    svc.nfcReadBuffer = null
+                }
+                return
+            }
+            // 3) 普通分片：追加到缓冲（朴素写法，避免 also/扩展函数作用域冲突）
+            var buf: ByteArrayOutputStream? = svc.nfcReadBuffer
+            if (buf == null) {
+                buf = ByteArrayOutputStream(4096)
+                svc.nfcReadBuffer = buf
+            }
+            if (buf.size() + data.size > svc.NFC_READ_MAX_BYTES) {
+                svc.nfcReadBuffer = null
+                Log.e(TAG, "NFC file_read 分片超过 ${svc.NFC_READ_MAX_BYTES} 上限, 丢弃已收")
+                svc._nfcReadResult.value = Result.failure(
+                    IllegalStateException("SIZE_LIMIT(超过 ${svc.NFC_READ_MAX_BYTES} 上限)"))
+                return
+            }
+            buf.write(data)
+        }
+
+        /**
+         * 解析 0x1203 capture_uid Notify：[uid_len 1B][UID raw bytes] → 转大写十六进制（与固件 uid_to_hex 同格式）
+         */
+        private fun parseNfcCaptureUidNotify(data: ByteArray) {
+            if (data.isEmpty()) {
+                Log.w(TAG, "NFC capture_uid: 空包忽略")
+                return
+            }
+            val len = data[0].toInt() and 0xFF
+            if (data.size < 1 + len) {
+                Log.w(TAG, "NFC capture_uid: 数据不足 (len=$len, 实际=${data.size-1})")
+                _nfcCapturedUid.value = ""
+                return
+            }
+            val hex = buildString(capacity = len * 2) {
+                val chars = "0123456789ABCDEF".toCharArray()
+                for (i in 1..len) {
+                    val b = data[i].toInt() and 0xFF
+                    append(chars[b ushr 4])
+                    append(chars[b and 0x0F])
+                }
+            }
+            Log.i(TAG, "NFC capture_uid: ${hex} (len=$len)")
+            _nfcCapturedUid.value = hex
+        }
+
+        /**
+         * 上行语音重组：固件 voice_send_audio 首包带 VA 头（total_len=纯 PCM 总字节数），
+         * 续传包为纯 PCM。旧实现把无 VA 头的续传包全部丢弃，导致上行只剩首包约 499 字节。
+         */
+        private fun parseVoiceFrame(data: ByteArray) {
+            if (voiceRxExpectedTotal == 0) {
+                // 等待新帧：必须以 VA 头开始
+                if (data.size < BleProtocol.VOICE_HDR_SIZE) return
+                if (data[0] != 0x56.toByte() || data[1] != 0x41.toByte()) return
+                val total = (data[2].toInt() and 0xFF) or
+                        ((data[3].toInt() and 0xFF) shl 8) or
+                        ((data[4].toInt() and 0xFF) shl 16) or
+                        ((data[5].toInt() and 0xFF) shl 24)
+                val pcm = data.copyOfRange(BleProtocol.VOICE_HDR_SIZE, data.size)
+                if (pcm.isNotEmpty()) voiceManager.feedUplinkPcm(pcm)
+                if (total > pcm.size) {
+                    voiceRxExpectedTotal = total
+                    voiceRxGot = pcm.size
+                }
+            } else {
+                // 续传包：纯 PCM。丢包后 total 永远凑不齐 → 上行永久错位,
+                // 因此续传中检测到新的 VA 头则按新会话重新开始(固件有效 PCM
+                // 首字节恰为 'V''A' 的概率可忽略)。
+                if (data.size >= BleProtocol.VOICE_HDR_SIZE &&
+                    data[0] == 0x56.toByte() && data[1] == 0x41.toByte()) {
+                    voiceRxExpectedTotal = 0
+                    voiceRxGot = 0
+                }
+                voiceManager.feedUplinkPcm(data)
+                voiceRxGot += data.size
+                if (voiceRxGot >= voiceRxExpectedTotal) {
+                    voiceRxExpectedTotal = 0
+                    voiceRxGot = 0
+                }
+            }
+        }
+
+        // OTA 进度/结果 notify 解析已于 2026-11-04 整体下线（仅保留 USB 烧录）。
+
+        private fun parseNotifyAck(data: ByteArray) {
+            if (data.size < 2) return
+            val category = data[0].toInt() and 0xFF
+            val status = data[1].toInt() and 0xFF
+            Log.d(TAG, "通知 ACK: cat=$category status=$status (1=已显示)")
+            _configResult.value = "notify_ack: cat=$category shown=$status"
+        }
+
+        /**
+         * 图传结果 notify（0x0B02）:
+         *   2B 帧 [0xFC][status 1B]                          -- 最终结果(旧格式)
+         *   6B 帧 [0xFC][status 1B][offset 4B LE]            -- v1.3: RESUME/SEQ_ERROR 附带偏移
+         */
+        private fun parseImageResult(data: ByteArray) {
+            if (data.size < 2) return
+            if ((data[0].toInt() and 0xFF) != BleProtocol.ImageResult.MARKER) return
+            val status = data[1].toInt() and 0xFF
+            val offset = if (data.size >= 6) {
+                (data[2].toInt() and 0xFF) or
+                ((data[3].toInt() and 0xFF) shl 8) or
+                ((data[4].toInt() and 0xFF) shl 16) or
+                ((data[5].toInt() and 0xFF) shl 24)
+            } else 0
+            // RESUME: 头包握手应答, 交给 sendImage 中的 deferred, 不改变传输状态
+            if (status == BleProtocol.ImageResult.RESUME) {
+                Log.i(TAG, "固件 RESUME: 已有 $offset 字节, 断点续传")
+                resumeDeferred?.complete(offset)
+                return
+            }
+            val cur = _transferState.value
+            if (cur !is TransferState.Sending) return
+            if (status == BleProtocol.ImageResult.OK) {
+                _transferState.value = TransferState.Success(
+                    cur.filename, cur.totalBytes, System.currentTimeMillis() - transferStartMs)
+                Log.i(TAG, "固件校验通过，图片已写入 ${cur.filename}")
+            } else {
+                val hint = if (status == BleProtocol.ImageResult.SEQ_ERROR && data.size >= 6) {
+                    " (固件已保留 $offset 字节进度, 点击重试将自动续传)"
+                } else ""
+                _transferState.value = TransferState.Failed(
+                    cur.filename, "固件校验未通过: ${imageResultText(status)}$hint")
+                Log.e(TAG, "图传被固件拒绝 status=$status offset=$offset")
+            }
+        }
+
+        private fun imageResultText(status: Int) = when (status) {
+            BleProtocol.ImageResult.CRC_MISMATCH -> "CRC 校验失败（丢包或数据损坏）"
+            BleProtocol.ImageResult.WRITE_FAILED -> "SD 卡写入失败"
+            BleProtocol.ImageResult.INCOMPLETE -> "接收不完整"
+            BleProtocol.ImageResult.OVERFLOW -> "数据溢出"
+            BleProtocol.ImageResult.SEQ_ERROR -> "包序号不连续（丢包）"
+            BleProtocol.ImageResult.NO_CRC -> "未收到 CRC 尾包"
+            else -> "未知错误(status=$status)"
+        }
+
+        override fun onCharacteristicRead(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+            status: Int
+        ) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(TAG, "特征读取失败: ${characteristic.uuid} status=$status")
+                return
+            }
+            handleReadValue(characteristic, value)
+        }
+
+        /** 旧版 3 参读回调（Android 12 及以下只回调此版本） */
+        @Suppress("DEPRECATION", "OverridingDeprecatedMember")
+        override fun onCharacteristicRead(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            if (status != BluetoothGatt.GATT_SUCCESS) return
+            handleReadValue(characteristic, characteristic.value ?: return)
+        }
+
+        /**
+         * GATT 写完成回调 —— 写令牌流水线真正的节奏来源。
+         *
+         * Android 要求同一 BluetoothGatt 上同一时刻只能有一个未完成的写操作; 即使
+         * WRITE_TYPE_NO_RESPONSE, 系统也会在本地发送完成后回调本方法。旧实现**从不
+         * 等待本回调**, 只靠 delay(2ms) 猜节奏 —— 连接间隔 15ms 时每连接事件只能发
+         * 出几包, 2ms 远超链路真实能力, 请求持续超前, 最终被系统以
+         * ERROR_GATT_WRITE_REQUEST_BUSY(201) 拒绝, 表现为"图传传到一半 status=201"。
+         */
+        override fun onCharacteristicWrite(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(TAG, "特征写入失败: ${characteristic.uuid} status=$status")
+            }
+            activeWriteToken?.trySend(Unit)
+        }
+
+        /**
+         * CCC 描述符写入回调 —— 订阅是否真正生效的唯一可靠证据。
+         *
+         * [enableNotify] 里 writeDescriptor 的返回值只表示"入队", 不代表对端接受。
+         * 若服务端把 CCC 设为 WRITE_ENCRYPTED 而链路加密尚未就绪, 这里会返回
+         * GATT_INSUFFICIENT_ENCRYPTION(15) / GATT_AUTH_FAIL(137), 表现就是
+         * "APP 以为订阅了、固件却从不回传 notify"。
+         */
+        override fun onDescriptorWrite(
+            g: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int
+        ) {
+            cccWriteCb?.complete(status)
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.e(TAG, "CCC 写入回调异常: ${descriptor.characteristic.uuid} status=$status " +
+                    "(15=INSUFFICIENT_ENCRYPTION 137=AUTH_FAIL)")
+            }
+        }
+
+        private fun handleReadValue(characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+            when (characteristic.uuid) {
+                BleProtocol.CHAR_DEV_INFO_READ -> {
+                    _devInfoResult.value = value.toString(Charsets.UTF_8)
+                }
+                else -> {
+                    _configResult.value = value.toString(Charsets.UTF_8)
+                }
+            }
+        }
+    }
+
+    // -------------------- 断连 & 自动重连 --------------------
+
+    private fun handleUnexpectedDisconnect(reason: String) {
+        // 清空引用
+        charWrite = null; charEdit = null; charMediaCtrl = null
+        charWifiCfg = null; charTimeSync = null; charDevInfo = null
+        charVoiceTx = null; charVoiceRx = null; charNotifyText = null
+        charNotifyAck = null; charCaptureUid = null
+        charFileRead = null; charFileWrite = null
+        charConfigWrite = null
+        _capabilities.value = emptySet()
+        imageResultSupported = false   // 重连后需重新订阅图传结果通知
+        voiceRxExpectedTotal = 0
+        voiceRxGot = 0
+        runCatching { gatt?.close() }
+        gatt = null
+        // 通知UI
+        val mac = lastTargetMac
+        val name = BleProtocol.DEVICE_NAME
+        val shouldReconnect = !userDisconnect && !mac.isNullOrBlank()
+                && reconnectCount.get() < RECONNECT_MAX
+        _state.value = BleState.Disconnected(reason, autoReconnecting = shouldReconnect)
+        voiceManager.stopRecording()
+        voiceManager.stopPlayback()
+        startForegroundCompat()
+        // 触发指数退避重连
+        if (shouldReconnect) {
+            val cnt = reconnectCount.incrementAndGet()
+            // 指数退避：3s * 2^(cnt-1)，上限60s
+            val base = 3000L
+            val waitMs = min(60_000L, base * (1L shl (cnt - 1).coerceAtMost(5)))
+            Log.i(TAG, "触发自动重连(第${cnt}次), 延迟${waitMs}ms")
+            scheduleReconnect(mac!!, waitMs)
+        } else {
+            reconnectJob?.cancel()
+        }
+    }
+
+    private fun scheduleReconnect(mac: String, initialDelay: Long) {
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(initialDelay)
+            val adapter = bluetoothAdapter
+            if (adapter == null || !adapter.isEnabled) {
+                /* 蓝牙已关: 走 handleUnexpectedDisconnect 会再次调度重连 → 3s 死循环。
+                 * 这里直接终止重连流程, 等用户开蓝牙后手动/首次扫描恢复。 */
+                reconnectJob = null
+                _state.value = BleState.Disconnected("蓝牙已关闭，已停止自动重连", autoReconnecting = false)
+                return@launch
+            }
+            if (userDisconnect) return@launch
+            val device = runCatching { adapter.getRemoteDevice(mac) }.getOrNull()
+            if (device == null) {
+                handleUnexpectedDisconnect("MAC $mac 无效")
+                return@launch
+            }
+            _state.value = BleState.Connecting
+            connectToDevice(device, isReconnect = true)
+        }
+    }
+
+    fun disconnect() {
+        userDisconnect = true
+        reconnectJob?.cancel()
+        internalDisconnect()
+        _state.value = BleState.Idle
+    }
+
+    private fun internalDisconnect() {
+        enableVoiceNotify(false)
+        runCatching { bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback) }
+        scanJob?.cancel()
+        gatt?.let {
+            runCatching { it.disconnect() }
+            runCatching { it.close() }
+        }
+        gatt = null
+        charWrite = null; charEdit = null; charMediaCtrl = null
+        charWifiCfg = null; charTimeSync = null; charDevInfo = null
+        charVoiceTx = null; charVoiceRx = null; charNotifyText = null
+        charNotifyAck = null; charCaptureUid = null
+        charFileRead = null; charFileWrite = null
+        charConfigWrite = null
+        // NFC 编辑器: 断开清理三路结构化结果与缓冲, 避免重连后读到旧值 (与固件 DISCONNECT_EVT 自动 stop_capture 对称)
+        _nfcReadResult.value = null
+        _nfcWriteResult.value = null
+        _nfcCapturedUid.value = null
+        if (nfcReadBuffer != null) { try { nfcReadBuffer!!.reset() } finally { nfcReadBuffer = null } } else { nfcReadBuffer = null }
+        rssiJob?.cancel()
+    }
+
+    private fun persistLastDevice(name: String, mac: String) {
+        scope.launch {
+            settingsDataStore.edit {
+                it[KEY_LAST_MAC] = mac
+                it[KEY_LAST_NAME] = name
+            }
+        }
+    }
+
+    // -------------------- 图传：固件 P0(C1) 防御 + 吞吐优化 --------------------
+
+    /**
+     * 推送图片到设备 (v1.3: 支持断点续传)
+     *
+     * 流程:
+     *   1. 发 v1.3 头包(27B, flags=RESUME_CAPABLE)
+     *   2. 等固件 RESUME(offset) 应答(超时按 0 = 从头传)
+     *   3. 从 offset 起按 seq=0 连续发送数据包, 末包 isEnd
+     *   4. 发 CRC 尾包(整文件 CRC32), 等固件最终结果
+     *
+     * 防御项：
+     * - imageSize 不在 MIN..MAX 5MB 时，直接拒绝入队
+     * - 使用协商 MTU 计算单包 payload（协商失败自动重试一次，仍失败回退保守值）
+     * - 每写入间隔用 Channel+协程 delay(WRITE_TOKEN_MS)，替代 Thread.sleep
+     * - 传输中途若连接断开立即停止
+     */
+    fun sendImage(filename: String, imageData: ByteArray) {
+        val safeFilename = filename.take(BleProtocol.FILENAME_MAX)
+        val g = gatt; val ch = charWrite
+        if (g == null || ch == null) {
+            _transferState.value = TransferState.Failed(safeFilename, "BLE 未连接")
+            return
+        }
+        if (imageData.size !in BleProtocol.MIN_IMAGE_SIZE..BleProtocol.MAX_IMAGE_SIZE) {
+            _transferState.value = TransferState.Failed(safeFilename,
+                "图片大小非法 ${imageData.size} 字节 (允许 ${BleProtocol.MIN_IMAGE_SIZE}-${BleProtocol.MAX_IMAGE_SIZE})")
+            return
+        }
+        // v1.3 头包 27B + ATT 3B 头: MTU 不足时头包都写不进去, 直接拒绝而非让固件收到残包
+        if (negotiatedMtu < BleProtocolGen.IMG_HDR_V13_SIZE + 3) {
+            _transferState.value = TransferState.Failed(safeFilename,
+                "MTU 过小(${negotiatedMtu})，无法开始传输，请重连设备后重试")
+            return
+        }
+        runTransfer(
+            onBusy = { _transferState.value = TransferState.Failed(safeFilename, "已有传输在进行中，请稍候") }
+        ) {
+            val payload = dataPayloadPerPacket
+            val startMs = System.currentTimeMillis()
+            transferStartMs = startMs
+            val imageBytesTotal = imageData.size
+            _transferState.value = TransferState.Sending(safeFilename, 0.01f, 0, imageBytesTotal, 0)
+
+            // P3.4: 图传整体超时 (30s 基准 + 90s/MB, 保证小图不会等太久, 大图留有 BLE 慢速余量)
+            val overallTimeoutMs = IMG_XFER_BASE_MS +
+                    ((imageBytesTotal.toLong() * IMG_XFER_PER_MB_MS) / (1024 * 1024))
+            val done = g.withHighConnPriority {
+                withTimeoutOrNull(overallTimeoutMs) {
+                    doSendImageBody(g, ch, safeFilename, imageBytesTotal, imageData, payload, startMs)
+                }
+            }
+            if (done == null) {
+                Log.e(TAG, "图传整体超时(${overallTimeoutMs}ms): $safeFilename")
+                if (_transferState.value is TransferState.Sending || _transferState.value == TransferState.Idle) {
+                    _transferState.value = TransferState.Failed(safeFilename,
+                        "图传整体超时(${overallTimeoutMs / 1000}s), 请检查连接并重试")
+                }
+            }
+        }
+    }
+
+    /**
+     * P3.4 抽出: 图传主体 (头包握手 / 数据包循环 / CRC 尾包 / 等待固件校验结果)
+     * @return true 表示流程已收尾(状态已在内部设置); false 表示入口级失败(调用方决定)
+     */
+    private suspend fun doSendImageBody(
+        g: BluetoothGatt,
+        ch: BluetoothGattCharacteristic,
+        safeFilename: String,
+        imageBytesTotal: Int,
+        imageData: ByteArray,
+        payload: Int,
+        startMs: Long
+    ): Boolean {
+        // 1. v1.3 头包 + 2. RESUME 握手
+        var resumeDef = CompletableDeferred<Int>()
+        resumeDeferred = resumeDef
+        var writeFail = false
+        try {
+            val st = g.safeWrite(ch, BleProtocol.buildHeaderV13(safeFilename, imageBytesTotal),
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+            if (st != BluetoothGatt.GATT_SUCCESS) {
+                _transferState.value = TransferState.Failed(safeFilename, "头包写入失败 status=$st")
+                writeFail = true
+            }
+        } finally {
+            if (writeFail) resumeDeferred = null
+        }
+        if (writeFail) return false
+        var resumeOffset = runCatching {
+            withTimeoutOrNull(IMAGE_RESUME_WAIT_MS) { resumeDef.await() }
+        }.getOrNull()
+        if (resumeOffset == null) {
+            Log.w(TAG, "未收到 RESUME(${IMAGE_RESUME_WAIT_MS}ms), 重发头包重试握手")
+            resumeDef = CompletableDeferred()
+            resumeDeferred = resumeDef
+            val st2 = g.safeWrite(ch, BleProtocol.buildHeaderV13(safeFilename, imageBytesTotal),
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+            resumeOffset = if (st2 == BluetoothGatt.GATT_SUCCESS) runCatching {
+                withTimeoutOrNull(IMAGE_RESUME_WAIT_MS) { resumeDef.await() }
+            }.getOrNull() else null
+        }
+        resumeOffset = resumeOffset ?: 0
+        resumeDeferred = null
+        if (resumeOffset > imageBytesTotal) {
+            _transferState.value = TransferState.Failed(safeFilename,
+                "续传偏移异常($resumeOffset > $imageBytesTotal), 请重试")
+            return true
+        }
+        if (resumeOffset > 0) {
+            Log.i(TAG, "断点续传: 跳过前 $resumeOffset 字节 (${imageBytesTotal - resumeOffset} 待传)")
+        }
+
+        // 3. 数据包 (从 resumeOffset 起)
+        val writeToken = Channel<Unit>(capacity = IMG_WRITE_TOKENS)
+        try {
+            activeWriteToken = writeToken   // 注册到 onCharacteristicWrite, 由真实写完成发令牌
+            repeat(IMG_WRITE_TOKENS) { writeToken.trySend(Unit) }
+            var seq = 0
+            var offset = resumeOffset
+            var bytesReported = 0
+            var lastReportMs = System.currentTimeMillis()
+            var tokenWarned = false   // 令牌超时警告只打一次, 避免刷屏
+
+            while (offset < imageBytesTotal) {
+                if (_state.value !is BleState.Connected) {
+                    _transferState.value = TransferState.Failed(safeFilename,
+                        "连接已断开 (进度 $offset/$imageBytesTotal 已保留, 重试可续传)")
+                    return true
+                }
+                // P3.4: 单包写令牌超时. GATT 回调一般毫秒级返回, 2s 未到即卡死
+                val got = withTimeoutOrNull(WRITE_TOKEN_RECV_MS) { writeToken.receiveCatching().getOrNull() }
+                if (got == null) {
+                    /* 降级而不是判失败: WRITE_TYPE_NO_RESPONSE 在不少 ROM 上不回调
+                     * onCharacteristicWrite, 此时退回定时推进(比直接失败可靠)。
+                     * 只打印首次, 否则每包一条会把 logcat 刷满。 */
+                    if (!tokenWarned) {
+                        tokenWarned = true
+                        Log.w(TAG, "写完成回调超时(${WRITE_TOKEN_RECV_MS}ms), 降级为定时推进 " +
+                            "(起始 offset=$offset, 后续同类不再重复打印)")
+                    }
+                    delay(WRITE_TOKEN_MS)
+                }
+                val chunkLen = min(payload, imageBytesTotal - offset)
+                val isEnd = (offset + chunkLen) >= imageBytesTotal
+                val pkt = BleProtocol.buildDataPacket(seq, isEnd, imageData, offset, chunkLen)
+                /* 系统忙(201)/链路拥塞(143): 退避重试当前包, 不推进 offset */
+                val st = g.writeWithBackoff(ch, pkt)
+                if (st != BluetoothGatt.GATT_SUCCESS) {
+                    _transferState.value = TransferState.Failed(safeFilename,
+                        "写入失败 (offset=$offset status=$st)")
+                    return true
+                }
+                offset += chunkLen
+                seq = (seq + 1) and 0xFF
+                bytesReported += chunkLen
+                val now = System.currentTimeMillis()
+                val dt = now - lastReportMs
+                val bps = if (dt >= 200) {
+                    val actual = (bytesReported.toDouble() / dt * 1000).toInt()
+                    lastReportMs = now; bytesReported = 0
+                    actual
+                } else 0
+                if (dt >= 200 || isEnd) {
+                    _transferState.value = TransferState.Sending(
+                        safeFilename, offset.toFloat() / imageBytesTotal,
+                        offset, imageBytesTotal, bps)
+                }
+                /* 令牌不再由这里自行发放(那是盲猜节奏, 会导致 201 BUSY),
+                 * 改由 onCharacteristicWrite 在本次写真正完成后补发。 */
+            }
+
+            // 4. CRC 尾包
+            val stCrc = g.writeWithBackoff(ch, BleProtocol.buildImageCrcTrailer(imageData))
+            val elapsed = System.currentTimeMillis() - startMs
+            /* 日志必须在失败分支之前打印: 旧代码把 Log 放在 if 之后, 尾包撞 201 时
+             * 只置 Failed 状态不打日志, 排查时看到的是"数据发完了却无任何结果"的空白。 */
+            Log.i(TAG, "数据发送完毕: $safeFilename, ${imageBytesTotal}B(本次 ${imageBytesTotal - resumeOffset}B), " +
+                "耗时${elapsed}ms, CRC尾包 status=$stCrc")
+            if (stCrc != BluetoothGatt.GATT_SUCCESS) {
+                Log.e(TAG, "CRC 尾包写入失败 status=$stCrc (固件将等待 3s 后降级按无校验落盘)")
+                _transferState.value = TransferState.Failed(safeFilename, "CRC 尾包写入失败 status=$stCrc")
+                return true
+            }
+            if (imageResultSupported) {
+                delay(imageResultTimeoutMs)
+                if (_transferState.value is TransferState.Sending) {
+                    Log.w(TAG, "等待固件校验结果超时(${imageResultTimeoutMs}ms), 降级判定为成功")
+                    _transferState.value = TransferState.Success(
+                        safeFilename, imageBytesTotal, System.currentTimeMillis() - startMs)
+                }
+            } else {
+                _transferState.value = TransferState.Success(safeFilename, imageBytesTotal, elapsed)
+            }
+            return true
+        } finally {
+            if (activeWriteToken === writeToken) activeWriteToken = null
+            // P3.4: 任何退出路径都 cancel channel. 保证挂起 receive 立刻抛 CancellationException,
+            // 不会因整体 withTimeoutOrNull 取消而继续挂住 channel 资源
+            writeToken.cancel()
+        }
+    }
+
+    fun switchImage(filename: String) = sendEditPacket(filename, BleProtocol.TYPE_EDIT_SWITCH)
+    fun deleteImage(filename: String) = sendEditPacket(filename, BleProtocol.TYPE_EDIT_DELETE)
+
+    private fun sendEditPacket(filename: String, type: Int) {
+        val g = gatt; val ch = charEdit
+        if (g == null || ch == null) return
+        if (!BleProtocol.isFilenameSafe(filename)) {
+            Log.w(TAG, "拒绝发送编辑包：文件名非法 \"$filename\"")
+            return
+        }
+        scope.launch(gattDispatcher) {
+            val data = BleProtocol.buildEditPacket(filename.take(BleProtocol.FILENAME_MAX), type)
+            // 防御 H4/M1：长度校验 24B
+            if (data.size != BleProtocol.EDIT_PACKET_SIZE) {
+                Log.w(TAG, "编辑包长度异常: ${data.size}")
+                return@launch
+            }
+            val st = g.safeWrite(ch, data,
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            Log.i(TAG, "编辑包 type=0x${type.toString(16)} name=$filename status=$st")
+        }
+    }
+
+    // -------------------- 媒体控制 --------------------
+    fun playVideo(videoName: String) = sendMediaCtrl(BleProtocol.MEDIA_CMD_PLAY, videoName)
+    fun stopVideo() = sendMediaCtrl(BleProtocol.MEDIA_CMD_STOP)
+
+    private fun sendMediaCtrl(cmd: Int, name: String = "") {
+        val g = gatt; val ch = charMediaCtrl
+        if (g == null || ch == null) {
+            Log.w(TAG, "媒体控制服务不可用（固件版本过低？）")
+            return
+        }
+        if (cmd == BleProtocol.MEDIA_CMD_PLAY && !BleProtocol.isFilenameSafe(name)) {
+            Log.w(TAG, "拒绝发送媒体控制：文件名非法 \"$name\"")
+            return
+        }
+        scope.launch(gattDispatcher) {
+            val data = BleProtocol.buildMediaCtrlPacket(cmd, name)
+            val st = g.safeWrite(ch, data,
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            Log.i(TAG, "媒体控制 cmd=0x${cmd.toString(16)} name=$name st=$st")
+        }
+    }
+
+    // -------------------- WiFi 配置 --------------------
+    fun sendWifiConfig(ssid: String, password: String) {
+        val g = gatt; val ch = charWifiCfg
+        if (g == null || ch == null) {
+            Log.w(TAG, "WiFi配置服务不可用：固件暂未暴露 0x0E00，请先升级吧唧固件")
+            _configResult.value = "wifi_cfg_error: service not exposed"
+            return
+        }
+        scope.launch(gattDispatcher) {
+            try {
+                val data = BleProtocol.buildWifiCfgPacket(ssid, password)
+                // P0 安全：日志不再输出 SSID 明文，只输出长度
+                Log.i(TAG, "下发 WiFi 配置: ssid_len=${data[0].toInt() and 0xFF}, pwd_len=${data.size - 1 - (data[0].toInt() and 0xFF)}")
+                val st = g.safeWrite(ch, data,
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                Log.i(TAG, "WiFi 配置已发送 st=$st")
+                _configResult.value = "wifi_cfg st=$st"
+            } catch (e: Exception) {
+                // P0 修复：原实现 require() 异常在协程内未捕获 → APP 崩溃
+                Log.e(TAG, "WiFi 配置构建失败", e)
+                _configResult.value = "wifi_cfg_error: ${e.message}"
+            }
+        }
+    }
+
+    // -------------------- 时间同步 --------------------
+    fun sendTimeSync(timestampSec: Long = System.currentTimeMillis() / 1000) {
+        val g = gatt; val ch = charTimeSync
+        if (g == null || ch == null) {
+            Log.w(TAG, "时间同步服务不可用：固件暂未暴露 0x0F00，请先升级吧唧固件")
+            return
+        }
+        scope.launch(gattDispatcher) {
+            val data = BleProtocol.buildTimeSyncPacket(timestampSec)
+            val st = g.safeWrite(ch, data,
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            Log.i(TAG, "时间同步 ts=$timestampSec st=$st")
+        }
+    }
+
+    // -------------------- 设备信息 --------------------
+    fun readDeviceInfo() {
+        val g = gatt; val ch = charDevInfo
+        if (g == null || ch == null) {
+            Log.w(TAG, "设备信息服务不可用：固件暂未暴露 0x1000，请先升级吧唧固件")
+            _devInfoResult.value = null
+            return
+        }
+        _devInfoResult.value = null
+        runCatching { g.readCharacteristic(ch) }
+    }
+
+    // -------------------- 通知推送 (Phase 2 预留) --------------------
+    fun pushNotification(category: BleProtocol.NotifyCategory, text: String): Boolean {
+        val g = gatt ?: return false
+        val ch = charNotifyText ?: return false
+        scope.launch(gattDispatcher) {
+            val data = BleProtocol.buildNotifyPacket(category, text)
+            g.safeWrite(ch, data, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+        }
+        return true
+    }
+
+    // -------------------- 设备配置 (v1.2 新增) --------------------
+
+    /** 发送配置包到设备（带 CRC32 校验） */
+    private fun writeConfigPacket(cmd: Int, payload: ByteArray): Boolean {
+        val g = gatt ?: return false
+        val ch = charConfigWrite
+        if (ch == null) {
+            Log.w(TAG, "设备配置服务不可用：固件暂未暴露 0x1400，请升级固件")
+            _configResult.value = "config_service_unavailable"
+            return false
+        }
+        scope.launch(gattDispatcher) {
+            val data = BleProtocol.buildConfigPacket(cmd, payload)
+            val st = g.safeWrite(ch, data,
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            Log.i(TAG, "配置包 cmd=0x${cmd.toString(16)} len=${data.size} status=$st")
+            _configResult.value = "cmd=$cmd st=$st"
+        }
+        return true
+    }
+
+    /** 设置屏幕亮度 (0..100) */
+    fun setBrightness(brightness: Int) = writeConfigPacket(
+        BleProtocol.ConfigCmd.BRIGHTNESS_SET,
+        BleProtocol.buildBrightnessPayload(brightness)
+    )
+
+    /** 设置屏幕旋转 (0=0°, 1=90°, 2=180°, 3=270°) */
+    fun setRotation(rotation: Int) = writeConfigPacket(
+        BleProtocol.ConfigCmd.ROTATION_SET,
+        BleProtocol.buildRotationPayload(rotation)
+    )
+
+    /** 设置主题色 (R,G,B 各 0..255) */
+    fun setThemeColor(r: Int, g: Int, b: Int) = writeConfigPacket(
+        BleProtocol.ConfigCmd.THEME_SET,
+        BleProtocol.buildThemePayload(r, g, b)
+    )
+
+    /** 设置刷新模式 (0=全屏, 1=局刷) */
+    fun setRefreshMode(mode: Int) = writeConfigPacket(
+        BleProtocol.ConfigCmd.REFRESH_SET,
+        BleProtocol.buildRefreshPayload(mode)
+    )
+
+    /** 蜂鸣提示 (durationMs: 0..65535) */
+    /** 设置提示音音量 (0..100; 设备输出满幅硬顶 80%) */
+    fun setVolume(volume: Int) = writeConfigPacket(
+        BleProtocol.ConfigCmd.VOLUME_SET,
+        BleProtocol.buildVolumePayload(volume)
+    )
+
+    /** 设置背光阈值: 无操作 dimSec 秒后调光至 dimPct%, offSec 秒后熄灭 */
+    fun setBacklightTimeouts(dimSec: Int, offSec: Int, dimPct: Int) = writeConfigPacket(
+        BleProtocol.ConfigCmd.BACKLIGHT_SET,
+        BleProtocol.buildBacklightPayload(dimSec, offSec, dimPct)
+    )
+
+    /** 设置时钟制式 (true=24h) */
+    fun setTimeFormat(use24h: Boolean) = writeConfigPacket(
+        BleProtocol.ConfigCmd.TIME_FORMAT_SET,
+        BleProtocol.buildTimeFormatPayload(use24h)
+    )
+
+    /** 设置闲置自动深睡超时 (分钟, 1..720) */
+    fun setSleepTimeout(minutes: Int) = writeConfigPacket(
+        BleProtocol.ConfigCmd.SLEEP_TIMEOUT_SET,
+        BleProtocol.buildSleepTimeoutPayload(minutes)
+    )
+
+    fun beep(durationMs: Int = 200) = writeConfigPacket(
+        BleProtocol.ConfigCmd.BEEP,
+        BleProtocol.buildBeepPayload(durationMs)
+    )
+
+    /** 关机 */
+    fun powerOff() = writeConfigPacket(BleProtocol.ConfigCmd.POWER_OFF, byteArrayOf())
+
+    /** 重启 */
+    fun reboot() = writeConfigPacket(BleProtocol.ConfigCmd.REBOOT, byteArrayOf())
+
+    /** 读取固件版本 */
+    fun readFirmwareVersion() {
+        writeConfigPacket(BleProtocol.ConfigCmd.READ_FW_VERSION, byteArrayOf())
+    }
+
+    // -------------------- NFC 编辑服务 (Phase 2 预留) --------------------
+    // 协议: 单一真源 ble_protocol.json v1.3, 服务 0x1200
+    //   CHAR_FILE_READ  (0x1201): 读 NFC 映射文件, APP 下发文件名(≤22B ASCII) -> 固件 Notify 回来
+    //   CHAR_FILE_WRITE (0x1202): 写 NFC 映射文件, 协议帧 = [4B 路径长度 LE][UTF-8 文件名][4B 内容长度 LE][内容]
+    //   CHAR_CAPTURE_UID(0x1203): 单字节 0x01 -> 固件进入 UID 捕获模式, 下次刷卡 Notify 回来
+
+    /**
+     * 请求固件进入 NFC UID 捕获模式（一次性）。
+     * 结果通过 [nfcCapturedUid] StateFlow 回传: 成功=UID大写十六进制; 超时未刷到=值仍为null, 调用方自行加超时兜底。
+     * @return true=指令已下发, false=服务不可用/GATT 断开
+     */
+    fun requestNfcCapture(): Boolean {
+        val g = gatt; val ch = charCaptureUid
+        if (g == null || ch == null) {
+            Log.w(TAG, "NFC 捕获不可用：固件未暴露 0x1200 capture_uid 特征")
+            return false
+        }
+        // P2: 先 reset, 保证 collectLatest 判断的是"本次请求"的结果
+        _nfcCapturedUid.value = null
+        var ok = false
+        scope.launch(gattDispatcher) {
+            val st = g.safeWrite(ch, byteArrayOf(0x01),
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            Log.i(TAG, "NFC 捕获请求 st=$st")
+            if (st != BluetoothGatt.GATT_SUCCESS) {
+                _nfcCapturedUid.value = ""   // 空串代表下发失败, UI 可区分"未抓到"
+            }
+        }
+        ok = true
+        return ok
+    }
+
+    /**
+     * 读取 NFC 映射文件 (如 nfc_map.txt / nfc_punch.log)。
+     * 读取到的原始字节通过 [nfcReadResult] StateFlow 异步回传。
+     * @return true=读请求已入队, false=服务不可用或参数非法
+     */
+    fun readNfcFile(filename: String): Boolean {
+        val g = gatt; val ch = charFileRead
+        if (g == null || ch == null) {
+            Log.w(TAG, "NFC 文件读取不可用：固件未暴露 0x1200 file_read 特征")
+            _nfcReadResult.value = Result.failure(IllegalStateException("SERVICE_UNAVAILABLE(0x1200 未暴露)"))
+            return false
+        }
+        val nameBytes = filename.toByteArray(Charsets.UTF_8)
+        if (nameBytes.isEmpty() || nameBytes.size > 22) {
+            val e = IllegalArgumentException("filename length ${nameBytes.size} out of [1,22]")
+            _nfcReadResult.value = Result.failure(e)
+            return false
+        }
+        // P2: reset 结构化结果 + 缓冲 (保证不会读到上一次读遗留的分片)
+        _nfcReadResult.value = null
+        if (nfcReadBuffer != null) { try { nfcReadBuffer!!.reset() } finally { nfcReadBuffer = null } } else { nfcReadBuffer = null }
+        scope.launch(gattDispatcher) {
+            val st = g.safeWrite(ch, nameBytes,
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            Log.i(TAG, "NFC 文件读取请求 name=$filename st=$st")
+            if (st != BluetoothGatt.GATT_SUCCESS) {
+                _nfcReadResult.value = Result.failure(IllegalStateException("WRITE_ST=$st"))
+                if (nfcReadBuffer != null) { try { nfcReadBuffer!!.reset() } finally { nfcReadBuffer = null } } else { nfcReadBuffer = null }
+            }
+            // 注意: 内容由 0x1201 Notify 分片回传 (见 parseNfcFileReadNotify)
+        }
+        return true
+    }
+
+    /**
+     * 写入 NFC 映射文件（仅允许 nfc_map.txt；白名单与固件 NFC_WHITELIST 一致）。
+     * 写结果通过 [nfcWriteResult] StateFlow 异步回传。写成功后固件会自动 nfc_action_reload() 热重载。
+     * 协议帧: [4B 路径长度 (小端)][UTF-8 文件名][4B 内容长度 (小端)][内容字节]
+     * @return true=写请求已入队, false=入参/服务不合法
+     */
+    fun writeNfcFile(filename: String, content: ByteArray): Boolean {
+        val g = gatt; val ch = charFileWrite
+        if (g == null || ch == null) {
+            Log.w(TAG, "NFC 文件写入不可用：固件未暴露 0x1200 file_write 特征")
+            _nfcWriteResult.value = Result.failure(IllegalStateException("SERVICE_UNAVAILABLE(0x1200 未暴露)"))
+            return false
+        }
+        val nameBytes = filename.toByteArray(Charsets.UTF_8)
+        if (nameBytes.isEmpty() || nameBytes.size > 22) {
+            _nfcWriteResult.value = Result.failure(
+                IllegalArgumentException("filename length ${nameBytes.size} out of [1,22]"))
+            return false
+        }
+        if (content.size > 64 * 1024) {
+            _nfcWriteResult.value = Result.failure(
+                IllegalArgumentException("content ${content.size} B > 64KB 上限"))
+            return false
+        }
+        // P2: reset 写结果
+        _nfcWriteResult.value = null
+        val frame = ByteArray(4 + nameBytes.size + 4 + content.size)
+        var p = 0
+        val nLen = nameBytes.size
+        frame[p++] = (nLen and 0xFF).toByte()
+        frame[p++] = ((nLen shr 8) and 0xFF).toByte()
+        frame[p++] = ((nLen shr 16) and 0xFF).toByte()
+        frame[p++] = ((nLen shr 24) and 0xFF).toByte()
+        nameBytes.copyInto(frame, destinationOffset = p); p += nameBytes.size
+        val cLen = content.size
+        frame[p++] = (cLen and 0xFF).toByte()
+        frame[p++] = ((cLen shr 8) and 0xFF).toByte()
+        frame[p++] = ((cLen shr 16) and 0xFF).toByte()
+        frame[p++] = ((cLen shr 24) and 0xFF).toByte()
+        content.copyInto(frame, destinationOffset = p)
+        scope.launch(gattDispatcher) {
+            val st = g.safeWrite(ch, frame,
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            Log.i(TAG, "NFC 文件写入 name=$filename bytes=${content.size} st=$st")
+            if (st != BluetoothGatt.GATT_SUCCESS) {
+                _nfcWriteResult.value = Result.failure(IllegalStateException("WRITE_ST=$st"))
+            }
+            // 结果 [0xFD,status] 会从 0x1201 Notify 通道回来 (parseNfcFileReadNotify 中填 _nfcWriteResult)
+        }
+        return true
+    }
+
+    // OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），升级入口/主体/中止函数已删除。
+
+    // -------------------- 语音对话 --------------------
+
+    /**
+     * 订阅特征通知: 打开本地 notify 开关并写入 CCC(0x2902) 描述符。
+     * 特征无 CCC 描述符(如旧固件)时静默跳过, 不阻断连接流程。
+     * (P0 修复: 该函数此前被调用但未定义, 编译期即失败)
+     */
+    /**
+     * @return 订阅是否真正生效(特征存在 CCC 且写入未抛异常)。
+     *   调用方据此判断"固件是否支持该路 notify": 旧固件无 CCC 时返回 false,
+     *   上层可降级为超时判定, 而不是永远等待一条不会到来的通知。
+     */
+    private fun enableNotify(g: BluetoothGatt, ch: BluetoothGattCharacteristic): Boolean {
+        runCatching { g.setCharacteristicNotification(ch, true) }
+            .onFailure { Log.w(TAG, "setCharacteristicNotification 失败: ${it.message}") }
+        val ccc = ch.getDescriptor(BleProtocol.DESC_CCC) ?: return false
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeDescriptor(ccc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            } else {
+                @Suppress("DEPRECATION")
+                ccc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                g.writeDescriptor(ccc)
+            }
+            true
+        }.onFailure { Log.w(TAG, "订阅通知失败 ${ch.uuid}: ${it.message}") }.getOrDefault(false)
+    }
+
+    /** 兼容 API 28-32 的描述符写入; 返回 GATT 状态码 (GATT_SUCCESS=0 成功, 其余失败) */
+    private fun BluetoothGatt.safeWriteDesc(
+        d: BluetoothGattDescriptor,
+        value: ByteArray
+    ): Int = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            writeDescriptor(d, value)   // API 33+: 返回状态码
+        } else {
+            @Suppress("DEPRECATION")
+            d.value = value
+            @Suppress("DEPRECATION")
+            if (writeDescriptor(d)) BluetoothGatt.GATT_SUCCESS else -1
+        }
+    }.getOrDefault(-1)
+
+    /**
+     * 串行订阅一路 notify: 打开本地开关 → 写 CCC → **等待 onDescriptorWrite 回调**。
+     *
+     * 与旧的 [enableNotify] 的关键区别: 旧版 writeDescriptor 后立即返回 true, 既不检查
+     * 状态码也不等回调, 于是并发的多个订阅里只有第一个真正生效, 其余被 Android 静默
+     * 丢弃 —— 图传结果通道(0x0B02)正是这样丢的, 固件因此从不回传校验结果。
+     */
+    private suspend fun BluetoothGatt.subscribeNotify(
+        ch: BluetoothGattCharacteristic
+    ): Boolean {
+        runCatching { setCharacteristicNotification(ch, true) }
+            .onFailure { Log.w(TAG, "setCharacteristicNotification 失败: ${it.message}") }
+        val ccc = ch.getDescriptor(BleProtocol.DESC_CCC)
+        if (ccc == null) {
+            Log.w(TAG, "订阅跳过: ${ch.uuid} 无 CCC 描述符(旧固件)")
+            return false
+        }
+        val d = CompletableDeferred<Int>()
+        cccWriteCb = d
+        return try {
+            val st = safeWriteDesc(ccc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            if (st != BluetoothGatt.GATT_SUCCESS) {
+                Log.e(TAG, "CCC 订阅发起失败: ${ch.uuid} status=$st")
+                return false
+            }
+            when (val r = withTimeoutOrNull(CCC_WRITE_TIMEOUT_MS) { d.await() }) {
+                BluetoothGatt.GATT_SUCCESS -> {
+                    Log.i(TAG, "CCC 订阅成功: ${ch.uuid}")
+                    true
+                }
+                null -> {   // 回调丢失: 不视为失败, 否则会误关整条通道
+                    Log.w(TAG, "CCC 订阅回调超时, 按成功处理: ${ch.uuid}")
+                    true
+                }
+                else -> {
+                    Log.e(TAG, "CCC 订阅被拒: ${ch.uuid} status=$r")
+                    false
+                }
+            }
+        } finally {
+            cccWriteCb = null
+        }
+    }
+
+    /** 串行 MTU 协商: 发起 → 等 onMtuChanged → 失败重试一次 */
+    private suspend fun BluetoothGatt.negotiateMtu(): Int {
+        for (attempt in 0..1) {
+            val d = CompletableDeferred<Int>()
+            mtuCb = d
+            try {
+                runCatching { requestMtu(MTU_REQUESTED) }
+                val st = withTimeoutOrNull(MTU_TIMEOUT_MS) { d.await() }
+                if (st == BluetoothGatt.GATT_SUCCESS && negotiatedMtu > 23) {
+                    return negotiatedMtu
+                }
+                if (attempt == 0) {
+                    Log.w(TAG, "MTU 协商未成功(status=$st), 重试一次")
+                    delay(MTU_RETRY_DELAY_MS)
+                    continue
+                }
+                Log.w(TAG, "MTU 协商重试仍失败, 沿用 $negotiatedMtu")
+            } finally {
+                mtuCb = null
+            }
+        }
+        return negotiatedMtu
+    }
+
+    private fun enableVoiceNotify(enable: Boolean) {
+        val g = gatt; val ch = charVoiceTx
+        if (g == null || ch == null) return
+        runCatching { g.setCharacteristicNotification(ch, enable) }
+        val ccc = ch.getDescriptor(BleProtocol.DESC_CCC) ?: return
+        val value = if (enable) BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeDescriptor(ccc, value)
+            } else {
+                @Suppress("DEPRECATION")
+                ccc.value = value
+                g.writeDescriptor(ccc)
+            }
+        }
+    }
+
+    /* TTS 流式分块串行下发器。
+     * 原实现每个 TTS chunk 各自 scope.launch 并发投递, 三个后果(实测):
+     *  1) 包序错乱 → 固件大量报 "下行非 VA 帧头";
+     *  2) 并发互抢 GATT 队列 → 撞 201 剧增(有整段重试 8 次仍失败被放弃);
+     *  3) 固件把每个 20ms chunk 当独立会话, 逐段开关功放 → 播放断续 + 爆音。
+     * 改为: 单协程串行发送, 并累积合并到约 100ms 再下发一段。 */
+    private val voiceTxCh = Channel<ByteArray>(capacity = 128)
+    private val voiceTxPumpOn = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun sendVoicePcm(pcm: ByteArray) {
+        if (pcm.isEmpty()) return
+        if (voiceTxCh.trySend(pcm).isFailure) {
+            Log.w(TAG, "语音下行队列已满, 丢弃 ${pcm.size}B")
+            return
+        }
+        /* CAS 防双 pump: PTT 回调线程与 TTS 收集协程并发进入时,
+         * check-then-act 会启动两个 pump, 下行帧交错导致固件重组失败 */
+        if (!voiceTxPumpOn.compareAndSet(false, true)) return
+        scope.launch(gattDispatcher) { voiceTxPump() }
+    }
+
+    private suspend fun voiceTxPump() {
+        try {
+            val acc = ArrayList<ByteArray>()
+            var accLen = 0
+            while (true) {
+                /* 等到有数据; 随后累积到 VOICE_MERGE_BYTES, 或空闲 150ms 就下发,
+                 * 兼顾"少分段(少开关功放)"与"不过度增加播报延迟"。 */
+                val first = voiceTxCh.receive()
+                acc.add(first); accLen += first.size
+                while (accLen < VOICE_MERGE_BYTES) {
+                    val next = withTimeoutOrNull(150L) { voiceTxCh.receiveCatching().getOrNull() }
+                        ?: break
+                    acc.add(next); accLen += next.size
+                }
+                val merged = ByteArray(accLen)
+                var p = 0
+                for (b in acc) { System.arraycopy(b, 0, merged, p, b.size); p += b.size }
+                acc.clear(); accLen = 0
+                sendVoiceSegment(merged)
+            }
+        } finally {
+            voiceTxPumpOn.set(false)
+        }
+    }
+
+    private suspend fun sendVoiceSegment(pcm: ByteArray) {
+        val g = gatt; val ch = charVoiceRx
+        if (g == null || ch == null) return
+        if (pcm.isEmpty()) return
+        val maxPcm = (negotiatedMtu - 3 - BleProtocol.VOICE_HDR_SIZE)   // 不设下限: MTU 过小时由调用方拒绝
+            .coerceAtMost(BleProtocol.VOICE_MAX_PCM_DEFAULT + 200)
+        if (maxPcm <= 0) {
+            Log.w(TAG, "MTU 过小(${negotiatedMtu})，语音下行不可用")
+            return
+        }
+        // P0 修复：固件要求整段长度为 4 字节倍数(44.1k/16bit/立体声帧)，不足补静音对齐，
+        // 否则固件以"下行长度非 4 倍数"整段丢弃
+        val pad = (4 - (pcm.size and 3)) and 3
+        val data = if (pad == 0) pcm else pcm + ByteArray(pad)
+        var offset = 0
+        var firstChunk = true
+        while (offset < data.size) {
+            val chunkLen = min(data.size - offset, maxPcm)
+            val chunk = data.copyOfRange(offset, offset + chunkLen)
+            val frame = if (firstChunk) {
+                firstChunk = false
+                // P0 修复：首帧必须声明整段 PCM 总字节数(不含 10B 头)——
+                // 固件 voice_downlink_rx 按 total_len 判定重组完成，
+                // 原实现误用默认参数(仅首块大小)，导致下行语音被截断为首块
+                BleProtocol.buildVoiceFrame(
+                    chunk, BleProtocol.VOICE_DOWNLINK_SR, BleProtocol.VOICE_DOWNLINK_CH,
+                    totalPcmLen = data.size)
+            } else chunk
+            /* P0 修复: 必须带 201/143 退避重试。一段 TTS 有数百上千帧 NO_RESPONSE 写,
+             * 连续入队极易撞 ERROR_GATT_WRITE_REQUEST_BUSY(201); 原实现撞上即
+             * 放弃整段, 固件 10s 重组超时后丢弃 → "TTS 时响时不响"。
+             * 与图传数据包共用 writeWithBackoff。 */
+            val st = g.writeWithBackoff(ch, frame)
+            if (st != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(TAG, "语音帧写入失败 offset=$offset/${data.size} status=$st")
+                return
+            }
+            offset += chunkLen
+            delay(2)
+        }
+    }
+
+    @Volatile private var pttTimeoutJob: Job? = null
+
+    fun startPtt() {
+        voiceManager.onPcmRecorded = { pcm -> sendVoicePcm(pcm) }
+        voiceManager.startRecording()
+        // P3.4: PTT 单次最长 PTT_MAX_DURATION_MS(60s). 到点自动松手, 防止按住忘记释放
+        // 导致一直占麦克风 + 固件侧 10s 重组缓冲被持续耗尽 + 耗电异常.
+        pttTimeoutJob?.cancel()
+        pttTimeoutJob = scope.launch {
+            delay(PTT_MAX_DURATION_MS)
+            Log.w(TAG, "PTT 达到最大时长 ${PTT_MAX_DURATION_MS}ms, 自动结束录音")
+            stopPtt()
+        }
+    }
+    fun stopPtt() {
+        pttTimeoutJob?.cancel(); pttTimeoutJob = null
+        voiceManager.stopRecording()
+    }
+    fun stopVoicePlayback() = voiceManager.stopPlayback()
+
+    // -------------------- 前台通知 --------------------
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID, "吧唧 BLE 服务",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply { description = "保持与电子吧唧的蓝牙连接" }
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+            .createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(title: String, text: String): Notification {
+        val intent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        val pi = PendingIntent.getActivity(
+            this, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setOngoing(true)
+            .setContentIntent(pi)
+            .build()
+    }
+}
