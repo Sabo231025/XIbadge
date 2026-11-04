@@ -295,6 +295,114 @@ static esp_err_t wifi_store_save(void)
     return err;
 }
 
+/* ---------------- P2③: nvs.net80211 遗留明文凭据清理 ----------------
+ * 历史固件使用 esp_wifi 默认的 WIFI_STORAGE_FLASH, 驱动会把 SSID/密码以及由密码
+ * 推导的 PMK 以**明文**写进命名空间 "nvs.net80211"(键名 sta.ssid / sta.pswd /
+ * sta.pmk / ap.ssid / ap.passwd / ap.pmk)。P1-14 改为加密 blob + WIFI_STORAGE_RAM
+ * 之后, 驱动不再新增明文副本, 但存量设备里的旧键仍在, 拆机 dump NVS 依然可读。
+ * 因此这里做开机一次性清理:
+ *   · 仅在加密 blob 已存在(长度与加密格式一致)时才擦除 —— 保证清理不会删掉设备
+ *     唯一一份可用凭据, 否则跳过并等下次开机;
+ *   · 只擦凭据类键, 不动 wifi.opmode / wifi.country 等驱动参数, 更不整片擦 NVS
+ *     (PHY 校准等数据位于其它命名空间, 整片擦除只会带来无谓损失);
+ *   · 失败只记日志、不阻塞启动; 擦除是幂等的, 未清掉的键会在下次开机重试
+ *     (已不存在的键返回 ESP_ERR_NVS_NOT_FOUND, 视为正常)。 */
+#define WIFI_LEGACY_NVS_NS   "nvs.net80211"
+static const char *const WIFI_LEGACY_CRED_KEYS[] = {
+    "sta.ssid", "sta.pswd", "sta.pmk",
+    "ap.ssid",  "ap.passwd", "ap.pmk",
+};
+
+static bool wifi_store_has_encrypted_blob(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NS, NVS_READONLY, &handle) != ESP_OK) {
+        return false;
+    }
+    size_t size = 0;
+    esp_err_t err = nvs_get_blob(handle, NVS_KEY, NULL, &size);
+    nvs_close(handle);
+    return err == ESP_OK &&
+           size == sizeof(wifi_store_enc_hdr_t) + sizeof(wifi_store_t);
+}
+
+/* 上板复测用: 枚举 nvs.net80211 现存键(最多 16 条), 便于确认明文键已消失。 */
+static void wifi_log_legacy_ns_keys(void)
+{
+    nvs_iterator_t it = NULL;
+    esp_err_t err = nvs_entry_find("nvs", WIFI_LEGACY_NVS_NS, NVS_TYPE_ANY, &it);
+    if (err != ESP_OK) {
+        ESP_LOGI(TAG, "NVS 遍历: nvs.net80211 已无任何键");
+        return;
+    }
+    int n = 0;
+    while (it != NULL && n < 16) {
+        nvs_entry_info_t info;
+        nvs_entry_info(it, &info);
+        ESP_LOGI(TAG, "NVS 遍历: nvs.net80211 残留键 '%s' (type=%d)",
+                 info.key, (int)info.type);
+        n++;
+        if (nvs_entry_next(&it) != ESP_OK) {
+            break;
+        }
+    }
+    nvs_release_iterator(it);
+}
+
+static void wifi_purge_legacy_plaintext_creds(void)
+{
+    if (!wifi_store_has_encrypted_blob()) {
+        ESP_LOGW(TAG, "明文凭据清理: 无加密 blob, 跳过 nvs.net80211 擦除(保留旧键以免丢失凭据)");
+        return;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(WIFI_LEGACY_NVS_NS, NVS_READWRITE, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGI(TAG, "明文凭据清理: nvs.net80211 命名空间不存在, 无需处理");
+        return;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "明文凭据清理: 打开 nvs.net80211 失败(%s), 下次开机重试",
+                 esp_err_to_name(err));
+        return;
+    }
+
+    int erased = 0;
+    int failed = 0;
+    for (size_t i = 0; i < sizeof(WIFI_LEGACY_CRED_KEYS) / sizeof(WIFI_LEGACY_CRED_KEYS[0]); i++) {
+        err = nvs_erase_key(handle, WIFI_LEGACY_CRED_KEYS[i]);
+        if (err == ESP_OK) {
+            erased++;
+            ESP_LOGW(TAG, "明文凭据清理: 已擦除 nvs.net80211:%s", WIFI_LEGACY_CRED_KEYS[i]);
+        } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+            failed++;
+            ESP_LOGE(TAG, "明文凭据清理: 擦除 nvs.net80211:%s 失败(%s), 下次开机重试",
+                     WIFI_LEGACY_CRED_KEYS[i], esp_err_to_name(err));
+        }
+    }
+
+    if (erased > 0) {
+        err = nvs_commit(handle);
+        if (err != ESP_OK) {
+            failed++;
+            ESP_LOGE(TAG, "明文凭据清理: nvs.net80211 提交失败(%s), 擦除结果可能未落盘",
+                     esp_err_to_name(err));
+        }
+    }
+    nvs_close(handle);
+
+    if (failed > 0) {
+        ESP_LOGW(TAG, "明文凭据清理: 擦除 %d 项, 失败 %d 项(不阻塞启动, 下次开机重试)",
+                 erased, failed);
+    } else if (erased > 0) {
+        ESP_LOGW(TAG, "明文凭据清理: 完成, 共擦除 %d 项旧键", erased);
+    } else {
+        ESP_LOGI(TAG, "明文凭据清理: 未发现遗留明文凭据键");
+    }
+    wifi_log_legacy_ns_keys();
+}
+
 esp_err_t wifi_store_credentials(const char *ssid, const char *password)
 {
     if (ssid == NULL || ssid[0] == '\0') {
@@ -645,6 +753,9 @@ void wifi_init(void)
 
     wifi_store_load();
 
+    /* P2③: 存量设备升级后的自愈清理 —— 加密 blob 就绪后擦掉 nvs.net80211 里的
+     * 历史明文凭据键(详见 wifi_purge_legacy_plaintext_creds 注释)。 */
+    wifi_purge_legacy_plaintext_creds();
     /* 开机自动连接: 如果之前保存过至少一个 SSID, 用第一条立即发起连接.
      * 后续失败由 WIFI_EVENT_STA_DISCONNECTED 驱动的指数退避重连接管 (最多 10 次). */
     if (s_store.count > 0 && s_store.entries[0].ssid[0] != '\0') {
