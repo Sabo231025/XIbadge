@@ -88,24 +88,50 @@ static bool is_fourcc(const uint8_t *p, const char *s)
 #define VID_SAFE_W      LCD_WID
 #define VID_SAFE_H      (LCD_HIGH - VIDEO_TOP_RESERVED - VIDEO_BOTTOM_RESERVED)
 
-/* 缩放缓冲(PSRAM 优先) */
+/* 缩放缓冲(PSRAM 优先), 懒分配。
+ * 播放任务(blit_to_safe_area)与单帧 API(video_play_frame)可能在不同任务里
+ * 首次进入: 堆分配不能放临界区, 因此采用"临界区外分配 + 临界区内安装",
+ * 竞争者释放自己的副本, 保证全局只有一块缓冲、不会两个线程写同一指针。 */
 static uint16_t *s_vid_scaled = NULL;
+
+static uint16_t *vid_scaled_buf(int w, int h)
+{
+    taskENTER_CRITICAL(&s_state_lock);
+    uint16_t *cur = s_vid_scaled;
+    taskEXIT_CRITICAL(&s_state_lock);
+    if (cur != NULL) {
+        return cur;
+    }
+
+    uint16_t *p = heap_caps_malloc((size_t)w * h * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    if (p == NULL) {
+        p = malloc((size_t)w * h * sizeof(uint16_t));
+    }
+    if (p == NULL) {
+        return NULL;
+    }
+
+    taskENTER_CRITICAL(&s_state_lock);
+    if (s_vid_scaled == NULL) {
+        s_vid_scaled = p;
+        p = NULL;                 /* 安装成功, 由全局持有 */
+    }
+    uint16_t *winner = s_vid_scaled;
+    taskEXIT_CRITICAL(&s_state_lock);
+    free(p);                      /* 竞争失败则释放自己的副本 */
+    return winner;
+}
 
 /* 把一帧 RGB565 以 contain 方式缩放绘制到视频安全区(黑边 letterbox),
  * 使 LVGL 顶部的状态栏与底部的控制条像素区不被视频裸 blit 覆盖。 */
 static void blit_to_safe_area(const uint16_t *src, int sw, int sh)
 {
     const int dw = VID_SAFE_W, dh = VID_SAFE_H;
-    if (s_vid_scaled == NULL) {
-        s_vid_scaled = heap_caps_malloc((size_t)dw * dh * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
-        if (s_vid_scaled == NULL) {
-            s_vid_scaled = malloc((size_t)dw * dh * sizeof(uint16_t));
-        }
-    }
-    if (s_vid_scaled == NULL) {
+    uint16_t *scaled = vid_scaled_buf(dw, dh);
+    if (scaled == NULL) {
         return;
     }
-    memset(s_vid_scaled, 0, (size_t)dw * dh * sizeof(uint16_t));  /* 黑底 */
+    memset(scaled, 0, (size_t)dw * dh * sizeof(uint16_t));  /* 黑底 */
     if (src != NULL && sw > 0 && sh > 0) {
         int ow, oh;
         if ((long)sw * dh > (long)sh * dw) { ow = dw; oh = (int)((long)dw * sh / sw); }
@@ -114,14 +140,14 @@ static void blit_to_safe_area(const uint16_t *src, int sw, int sh)
         int oy = (dh - oh) / 2;
         for (int j = 0; j < oh; j++) {
             int sy = (int)((long)j * sh / oh);
-            uint16_t *dp = s_vid_scaled + ((long)(oy + j) * dw + ox);
+            uint16_t *dp = scaled + ((long)(oy + j) * dw + ox);
             const uint16_t *sp = src + (long)sy * sw;
             for (int i = 0; i < ow; i++) {
                 dp[i] = sp[(int)((long)i * sw / ow)];
             }
         }
     }
-    lcd_blit_rgb565(VID_SAFE_X, VID_SAFE_Y, dw, dh, s_vid_scaled);
+    lcd_blit_rgb565(VID_SAFE_X, VID_SAFE_Y, dw, dh, scaled);
 }
 
 /* ===================================================================
@@ -271,7 +297,10 @@ static void avi_find_fps(const uint8_t *base, size_t sz, uint32_t *fps)
                     uint32_t       ssz  = rd_le32(body + 4 + q + 4);
                     const uint8_t *sbody = body + 4 + q + 8;
                     size_t sstep = 8 + ssz; if (sstep & 1) sstep++;
-                    if (is_fourcc(sid, "strh")) {
+                    /* 防御: 声明尺寸越过 strl 边界, 或 strh 不足 AVISTREAMHEADER
+                     * 的 28 字节(dwRate@24 越界), 都不能继续读 */
+                    if (q + sstep > lsz) break;
+                    if (is_fourcc(sid, "strh") && ssz >= 28) {
                         /* AVISTREAMHEADER: fccType@0, dwScale@20, dwRate@24 */
                         if (is_fourcc(sbody, "vids") || is_fourcc(sbody, "VIDS")) {
                             uint32_t scale = rd_le32(sbody + 20);
@@ -709,6 +738,9 @@ esp_err_t video_play_demo(void)
     char video_name[64] = {0};
     bool found = false;
 
+    /* 本函数可能在 LVGL 线程被调用; 目录遍历同样属于卷访问, 必须与图传/
+     * 图片解码/GIF 的 fatfs_lock 串行化(video_task 内部读文件已持锁)。 */
+    fatfs_lock();
     DIR *dir = opendir(IMG_BASE_PATH);
     if (dir) {
         struct dirent *e;
@@ -727,6 +759,7 @@ esp_err_t video_play_demo(void)
         }
         closedir(dir);
     }
+    fatfs_unlock();
 
     if (!found) {
         ESP_LOGW(TAG, "SD 卡无视频(.avi/.mjpeg), demo 跳过 (放一个到 %s)", IMG_BASE_PATH);
