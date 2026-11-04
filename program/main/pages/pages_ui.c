@@ -348,7 +348,8 @@ void ui_theme_accent_set(uint8_t r, uint8_t g, uint8_t b)
     theme_acc_job_t *t = malloc(sizeof(*t));
     if (t == NULL) return;
     t->r = r; t->g = g; t->b = b;
-    ui_async_call(ui_theme_accent_apply_cb, t);
+    /* P2-35: 失败时回调不会 free(t), 由调用方释放 */
+    if (!ui_async_call(ui_theme_accent_apply_cb, t)) free(t);
 }
 
 void ui_status_bar_create(void)

@@ -212,7 +212,19 @@ static void gallery_thumb_decode_task(void *arg)
         r->h = out.height > 0 ? out.height : (360 >> GALLERY_THUMB_SCALE);
     }
 
-    ui_async_call(gallery_thumb_apply_cb, r);
+    /* P2-35: 投递失败时回调永不执行。必须在这里释放并复位流水线, 否则
+     * 该缩略图永久未解码、s_thumb_decode_running 永久为 true(后续缩略图全停)。
+     * 标 failed 让 5s 重试定时器重新驱动; 不在此处递归提交, 避免 LVGL 卡锁时打转。 */
+    if (!ui_async_call(gallery_thumb_apply_cb, r)) {
+        if (r->data) free(r->data);
+        if (r->idx >= 0 && r->idx < GALLERY_MAX_IMGS) {
+            s_thumbs[r->idx].decoding = false;
+            s_thumbs[r->idx].failed = true;
+        }
+        s_thumb_decode_running = false;
+        free(r);
+        ESP_LOGW("GALLERY", "缩略图 UI 投递失败, 已标 failed 等待重试");
+    }
     /* P4.1: 池内执行, return 即交还 worker */
 }
 
@@ -535,7 +547,17 @@ static void gallery_decode_task(void *arg)
         }
     }
 
-    ui_async_call(gallery_apply_preview_ui_cb, result);
+    /* P2-35: 投递失败 → 回调不会运行, 这里补做回调的清理与流水线复位
+     * (否则 gallery_decode_busy 永久为 true, 之后换图不再解码)。 */
+    if (!ui_async_call(gallery_apply_preview_ui_cb, result)) {
+        if (result->data) free(result->data);
+        free(result);
+        gallery_decode_busy = false;
+        if (seq != gallery_decode_seq) {
+            gallery_start_decode_task(gallery_decode_seq);
+        }
+        ESP_LOGW("GALLERY", "预览 UI 投递失败, 已复位解码流水线");
+    }
     /* P4.1: 池内执行, return 即交还 worker */
 }
 
@@ -617,7 +639,11 @@ static void gallery_reload_list_task(void *arg)
     }
 
     result->count = fat_get_all_img_names(result->names, GALLERY_MAX_IMGS);
-    ui_async_call(gallery_reload_list_apply_cb, result);
+    /* P2-35: 投递失败时回调不会 free, 这里兜底, 避免每次列表刷新泄漏一份结果 */
+    if (!ui_async_call(gallery_reload_list_apply_cb, result)) {
+        free(result);
+        ESP_LOGW("GALLERY", "列表 UI 投递失败, 已释放结果");
+    }
     /* P4.1: 池内执行, return 即交还 worker */
 }
 

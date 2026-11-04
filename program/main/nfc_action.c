@@ -1138,6 +1138,17 @@ static void nfc_toast_cb(void *p)
     free(p);
 }
 
+/* P2-35: ui_async_call 拿不到 LVGL 锁时返回 false, 且 arg 所有权仍在调用方。
+ * 旧调用点全部直接 ui_async_call(nfc_toast_cb, strdup(...)), 失败即泄漏;
+ * 统一走这个包装, 失败时立刻释放。 */
+static void nfc_toast_async(const char *text)
+{
+    if (text == NULL) return;
+    char *p = strdup(text);
+    if (p == NULL) return;
+    if (!ui_async_call(nfc_toast_cb, p)) free(p);
+}
+
 /* ============================================================
  * 公共: 快照 + 基本动作执行 + 轮播执行
  * ============================================================ */
@@ -1412,7 +1423,7 @@ static void chain_step_run(chain_step_t *st)
         strncpy(txt, st->arg, sizeof(txt) - 1);
         txt[sizeof(txt) - 1] = '\0';
         for (char *p = txt; *p; p++) if (*p == '_') *p = ' ';
-        ui_async_call(nfc_toast_cb, strdup(txt));
+        nfc_toast_async(txt);
     }
 }
 
@@ -1617,17 +1628,17 @@ static void apply_ndef_side_effects(const ndef_result_t *nr)
         if (strncasecmp(t, "URL=", 4) == 0) {
             char m[96];
             snprintf(m, sizeof(m), "NDEF: %s", t + 4);
-            ui_async_call(nfc_toast_cb, strdup(m));
+            nfc_toast_async(m);
             return;
         }
         /* 其他文本: 吐司首 48 字 */
         char m[96];
         snprintf(m, sizeof(m), "卡内容: %.48s", t);
-        ui_async_call(nfc_toast_cb, strdup(m));
+        nfc_toast_async(m);
     } else if (nr->record.type == NDEF_URI) {
         char m[128];
         snprintf(m, sizeof(m), "NDEF URL: %.110s", nr->record.text);
-        ui_async_call(nfc_toast_cb, strdup(m));
+        nfc_toast_async(m);
     }
 }
 
@@ -1814,7 +1825,7 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
             char msg_buf[64];
             snprintf(msg_buf, sizeof(msg_buf), "第 %d/%d 次", cur_count, cnt_rule->count_target);
             action_unlock();
-            ui_async_call(nfc_toast_cb, strdup(msg_buf));
+            nfc_toast_async(msg_buf);
             action_lock();
             /* 继续向下 (轮播/RANDOM/WHEN/普通) */
         }
@@ -1906,36 +1917,36 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
     switch (rule_used) {
         case RULE_COMBO:
             if (have_rule) execute_action(&snap.act);
-            ui_async_call(nfc_toast_cb, strdup("组合触发!"));
+            nfc_toast_async("组合触发!");
             break;
         case RULE_COUNT:
             if (have_rule) execute_action(&snap.act);
-            ui_async_call(nfc_toast_cb, strdup("计数彩蛋触发!"));
+            nfc_toast_async("计数彩蛋触发!");
             break;
         case RULE_CAROUSEL:
             if (have_rule) execute_carousel(&snap.act, punch_uid);
-            ui_async_call(nfc_toast_cb, strdup("轮播切换"));
+            nfc_toast_async("轮播切换");
             break;
         case RULE_RANDOM:
             if (have_rule) execute_random(&snap.act, punch_uid);
-            ui_async_call(nfc_toast_cb, strdup("随机动作!"));
+            nfc_toast_async("随机动作!");
             break;
         case RULE_WHEN:
             if (have_rule) execute_when(&snap.act);
-            ui_async_call(nfc_toast_cb, strdup("时段规则"));
+            nfc_toast_async("时段规则");
             break;
         case RULE_CHAIN:
             if (have_rule) schedule_chain(&snap.act);
-            ui_async_call(nfc_toast_cb, strdup("动作链开始"));
+            nfc_toast_async("动作链开始");
             break;
         case RULE_NORMAL:
         default:
             if (have_rule) {
                 execute_action(&snap.act);
-                ui_async_call(nfc_toast_cb, strdup("识别到卡片"));
+                nfc_toast_async("识别到卡片");
             } else {
                 audio_play_beep(880, 200, 70);
-                ui_async_call(nfc_toast_cb, strdup(ndef.has_ndef ? "NDEF-only 卡" : "未识别卡片"));
+                nfc_toast_async(ndef.has_ndef ? "NDEF-only 卡" : "未识别卡片");
             }
             break;
     }

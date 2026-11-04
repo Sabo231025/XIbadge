@@ -422,7 +422,22 @@ static void app_img_decode_task(void *arg)
 
     pkt->w = outdata.width > 0 ? outdata.width : 360;
     pkt->h = outdata.height > 0 ? outdata.height : 360;
-    ui_async_call(app_img_apply_ui_cb, pkt);
+    /* P2-35: 投递失败 → 回调不会运行, 这里补做同样的释放与流水线复位,
+     * 否则 s_app_img_decode_busy 永久为 true, 后续换壁纸全部不生效。 */
+    if (!ui_async_call(app_img_apply_ui_cb, pkt)) {
+        free(pkt->data);
+        free(pkt);
+        bool rerun = false;
+        taskENTER_CRITICAL(&s_app_img_lock);
+        s_app_img_decode_busy = false;
+        if (s_app_img_decode_pending) {
+            s_app_img_decode_pending = false;
+            rerun = true;
+        }
+        taskEXIT_CRITICAL(&s_app_img_lock);
+        if (rerun) app_img_change();
+        ESP_LOGW("IMG", "壁纸 UI 投递失败, 已复位解码流水线");
+    }
     /* P4.1: 池内执行, return 即交还 worker */
 }
 
