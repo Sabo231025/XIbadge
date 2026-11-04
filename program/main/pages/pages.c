@@ -162,6 +162,29 @@ static volatile bool s_app_img_decode_pending;
  * 任务 → 并发 nvs_read_img() 双 free img_filename */
 static portMUX_TYPE s_app_img_lock = portMUX_INITIALIZER_UNLOCKED;
 
+/* P2-29: img_filename 读侧安全拷贝。
+ * 临界区内只做定长拷贝(最多 cap-1 字节, 不调用 malloc/free/日志), 副本由调用方
+ * 在锁外使用; 写者改为"锁内换指针, 锁外 free 旧值"。这样读者既不会拿到即将被
+ * 释放的指针(UAF), 也不会在关中断期间做堆操作。返回拷贝长度(0=当前无壁纸名)。 */
+size_t nvs_img_filename_copy(char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return 0;
+    }
+    size_t n = 0;
+    taskENTER_CRITICAL(&s_app_img_lock);
+    const char *src = img_filename;
+    if (src != NULL) {
+        while (n + 1 < cap && src[n] != '\0') {
+            out[n] = src[n];
+            n++;
+        }
+    }
+    out[n] = '\0';
+    taskEXIT_CRITICAL(&s_app_img_lock);
+    return n;
+}
+
 static esp_err_t nvs_load_img_filename_fallback(void)
 {
     char names[1][FAT_IMG_NAME_LEN];
@@ -176,18 +199,19 @@ static esp_err_t nvs_load_img_filename_fallback(void)
         return err;
     }
 
-    /* 临界区: img_filename 的释放/替换原子化(与 nvs_read_img 同一把锁) */
-    taskENTER_CRITICAL(&s_app_img_lock);
-    if (img_filename) {
-        free(img_filename);
-    }
-    img_filename = strdup(names[0]);
-    taskEXIT_CRITICAL(&s_app_img_lock);
-    if (img_filename == NULL) {
+    /* P2-29: 堆操作全部在锁外; 锁内只换指针, 旧值锁外释放 */
+    char *new_name = strdup(names[0]);
+    if (new_name == NULL) {
         return ESP_ERR_NO_MEM;
     }
+    char *old = NULL;
+    taskENTER_CRITICAL(&s_app_img_lock);
+    old = img_filename;
+    img_filename = new_name;
+    taskEXIT_CRITICAL(&s_app_img_lock);
+    free(old);
 
-    ESP_LOGI("NVS", "使用 Flash 默认图片: %s", img_filename);
+    ESP_LOGI("NVS", "使用 Flash 默认图片: %s", new_name);
     return ESP_OK;
 }
 
@@ -226,14 +250,14 @@ esp_err_t nvs_read_img(void)
         return err;
     }
 
-    /* 临界区: 旧 img_filename 的释放与新值替换原子化, 防并发双 free */
+    /* P2-29: 锁内只换指针, free 旧值放到锁外(关中断期间不做堆操作) */
+    char *old = NULL;
     taskENTER_CRITICAL(&s_app_img_lock);
-    if (img_filename) {
-        free(img_filename);
-    }
+    old = img_filename;
     img_filename = name;
     taskEXIT_CRITICAL(&s_app_img_lock);
-    ESP_LOGI("NVS", "img_filename: %s", img_filename);
+    free(old);
+    ESP_LOGI("NVS", "img_filename: %s", name);
     return ESP_OK;
 }
 
@@ -338,13 +362,11 @@ static void app_img_decode_task(void *arg)
         return;   /* P4.1: 池内执行, 不可 vTaskDelete */
     }
 
-    /* 锁内拷贝当前壁纸名: img_filename 的 free/替换有 s_app_img_lock 保护,
-     * 而另一 worker 可能并发切图 —— 无锁读取是 use-after-free */
+    /* 拷贝当前壁纸名: 统一走 nvs_img_filename_copy(临界区内无堆操作),
+     * 避免与另一 worker 并发切图时的 use-after-free */
     {
         char local_name[FAT_IMG_NAME_LEN];
-        taskENTER_CRITICAL(&s_app_img_lock);
-        strlcpy(local_name, img_filename ? img_filename : "", sizeof(local_name));
-        taskEXIT_CRITICAL(&s_app_img_lock);
+        nvs_img_filename_copy(local_name, sizeof(local_name));
         snprintf(img_path, sizeof(img_path), IMG_BASE_PATH "/%s", local_name);
     }
 
@@ -362,9 +384,11 @@ static void app_img_decode_task(void *arg)
         ESP_LOGE("IMG", "图片解码失败: %s", img_path);
         /* 自愈: NVS 壁纸名可能指向被清理/损坏的文件(如图传中断残留的 0 字节
          * .tmp 文件)。回退到 SD 卡里第一张有效 JPG, 恢复壁纸显示。 */
-        char fallback[FAT_IMG_NAME_LEN];
-        if (nvs_read_img() == ESP_OK && strcasecmp(img_filename, img_path + strlen(IMG_BASE_PATH) + 1) == 0) {
-            const char *failed_name = img_path + strlen(IMG_BASE_PATH) + 1;
+        char cur_name[FAT_IMG_NAME_LEN];
+        const char *failed_name = img_path + strlen(IMG_BASE_PATH) + 1;
+        if (nvs_read_img() == ESP_OK &&
+            nvs_img_filename_copy(cur_name, sizeof(cur_name)) > 0 &&
+            strcasecmp(cur_name, failed_name) == 0) {
             char names[8][FAT_IMG_NAME_LEN];
             uint8_t n = fat_get_all_img_names(names, 8);
             for (uint8_t i = 0; i < n; i++) {

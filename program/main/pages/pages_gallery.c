@@ -651,9 +651,10 @@ static void gallery_reload_list_apply(void)
         gallery_index = 0;
     }
 
-    if (img_filename) {
+    char cur_name[FAT_IMG_NAME_LEN];
+    if (nvs_img_filename_copy(cur_name, sizeof(cur_name)) > 0) {
         for (int i = 0; i < gallery_count; i++) {
-            if (strcmp(gallery_names[i], img_filename) == 0) {
+            if (strcmp(gallery_names[i], cur_name) == 0) {
                 gallery_index = i;
                 break;
             }

@@ -1282,8 +1282,8 @@ static void nfc_write_worker(void *arg)
 static void ui_nfc_bind_ndef_write_wp_cb(lv_event_t *e)
 {
     LV_UNUSED(e);
-    const char *cur = img_filename;   /* pages_internal.h 暴露的当前壁纸文件名 */
-    if (!cur || cur[0] == '\0') { ui_toast("尚未设置壁纸"); return; }
+    char cur[FAT_IMG_NAME_LEN];   /* 当前壁纸名快照(P2-29: 不裸读 img_filename) */
+    if (nvs_img_filename_copy(cur, sizeof(cur)) == 0) { ui_toast("尚未设置壁纸"); return; }
     nfc_write_req_t *req = (nfc_write_req_t *)calloc(1, sizeof(*req));
     if (!req) return;
     snprintf(req->text, sizeof(req->text), "IMG=%s", cur);
@@ -1916,10 +1916,12 @@ static void home_wp_job_exec(void *arg)
     } else {
         /* 定位当前壁纸: 优先用本次会话最后设置的(连滑时 NVS 异步解码尚未刷新
          * img_filename), 否则用 NVS 记录的文件名; 都找不到就从第 0 张开始 */
-        const char *cur_name = (s_home_wp_current[0] != '\0') ? s_home_wp_current : img_filename;
+        char nvs_cur[FAT_IMG_NAME_LEN];
+        nvs_img_filename_copy(nvs_cur, sizeof(nvs_cur));
+        const char *cur_name = (s_home_wp_current[0] != '\0') ? s_home_wp_current : nvs_cur;
         int cur = 0;
         for (int i = 0; i < s_home_wp_count; i++) {
-            if (cur_name && strcasecmp(s_home_wp_names[i], cur_name) == 0) {
+            if (cur_name[0] != '\0' && strcasecmp(s_home_wp_names[i], cur_name) == 0) {
                 cur = i;
                 break;
             }
