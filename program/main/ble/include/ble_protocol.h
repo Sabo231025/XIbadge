@@ -1,7 +1,7 @@
 /* =====================================================================
  * 本文件由 tools/gen_ble_protocol.py 从 tools/ble_protocol.json 自动生成。
  * !!! 禁止手动修改 !!! 协议变更请改 ble_protocol.json 后重新生成。
- * 与 APP 端 BleProtocolGen.kt 严格同步 (协议版本: v1.3)。
+ * 与 APP 端 BleProtocolGen.kt 严格同步 (协议版本: v1.4)。
  * ===================================================================== */
 #pragma once
 
@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 /* ---- 基本信息 ---- */
-#define BLE_PROTO_VERSION      "v1.3"
+#define BLE_PROTO_VERSION      "v1.4"
 #define BLE_DEVICE_NAME        "XI-BADGE"
 
 /* ---- 服务/特征 UUID (16-bit) ---- */
@@ -64,7 +64,7 @@ extern "C" {
 #define IMG_HDR_FLAGS_RESUME   1   /* 头包 flags bit0: APP 支持断点续传 */
 #define IMG_TYPE_SWITCH        0xFF   /* 编辑包: 切换显示 */
 #define IMG_TYPE_DELETE        0xF1   /* 编辑包: 删除 */
-#define IMG_TYPE_LIST          0xF2   /* 编辑包: 请求文件列表(仅协议保留, 固件未实现) */
+#define IMG_TYPE_LIST          0xF2   /* 编辑包: 请求 SD 文件列表(mtu 内分片回传) */
 #define IMG_TYPE_CRC           0xFC   /* CRC 尾包/结果 notify 魔数 */
 #define IMG_FILENAME_MAX       22   /* 头包文件名字段(不含 NUL) */
 #define IMG_EDIT_NAME_MAX      23   /* 编辑包文件名字段(不含 NUL) */
@@ -106,6 +106,22 @@ extern "C" {
 #define NFCEDIT_ERR_RELOAD       4   /* 写入后规则热重载失败 */
 #define NFCEDIT_ERR_FRAME        5   /* 帧格式非法 */
 #define NFCEDIT_ERR_BUSY         6   /* 上一次文件任务未完成 */
+#define NFCEDIT_ERR_TIMEOUT      7   /* 分片会话整帧超时 */
+#define NFCEDIT_ERR_SEQ          8   /* 分片乱序/丢片/重复 */
+#define NFCEDIT_ERR_NO_SESSION   9   /* 无重组会话却收到 seq>0 */
+#define NFCEDIT_ERR_VER          10   /* 分片版本不支持 */
+#define NFCEDIT_ERR_OVERFLOW     11   /* 总长/累计长度越界 */
+
+/* ---- NFC 0x1202 分片写入 v1 (v1.4) ---- */
+#define NFC_CHUNK_MAGIC0       0x42   /* 'B' */
+#define NFC_CHUNK_MAGIC1       0x31   /* '1' */
+#define NFC_CHUNK_VER          1
+#define NFC_CHUNK_HDR_SIZE     14   /* magic 2B + ver + flags + session 2B + seq 2B + total 4B + chunk_len 2B */
+#define NFC_CHUNK_FLAG_LAST    1   /* bit0 末片 */
+#define NFC_CHUNK_FLAG_ABORT   2   /* bit1 APP 主动放弃 */
+#define NFC_CHUNK_MAX_TOTAL    65604   /* 重组上限 = 4+64+4+65536, 与 NFC_EDIT_WRITE_BUF_CAP 一致 */
+#define NFC_CHUNK_TIMEOUT_MS   10000   /* 单帧总超时(从 seq=0 起算) */
+#define BLE_CAP_NFC_CHUNK      1   /* 0x1001 dev_info JSON 'ble_caps' bit0 */
 
 /* ---- WiFi 配置 ---- */
 #define WIFI_SSID_MAX          32

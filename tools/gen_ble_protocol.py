@@ -98,6 +98,7 @@ def gen_c(p):
     w, t = p["wifi_cfg"], p["time_sync"]
     cfg, cat = p["config"], p["notify_categories"]
     ned = p["nfc_edit_errs"]
+    nch = p["nfc_chunk"]
     L += [
         "/* ---- 图传协议 ---- */",
         f"#define IMG_TYPE_HEADER        {c_hex(parse_num(img['type_header']))}   /* 头包首字节 */",
@@ -106,7 +107,7 @@ def gen_c(p):
         f"#define IMG_HDR_FLAGS_RESUME   {img['header_flags_resume']}   /* 头包 flags bit0: APP 支持断点续传 */",
         f"#define IMG_TYPE_SWITCH        {c_hex(parse_num(img['type_switch']))}   /* 编辑包: 切换显示 */",
         f"#define IMG_TYPE_DELETE        {c_hex(parse_num(img['type_delete']))}   /* 编辑包: 删除 */",
-        f"#define IMG_TYPE_LIST          {c_hex(parse_num(img['type_list']))}   /* 编辑包: 请求文件列表(仅协议保留, 固件未实现) */",
+        f"#define IMG_TYPE_LIST          {c_hex(parse_num(img['type_list']))}   /* 编辑包: 请求 SD 文件列表(mtu 内分片回传) */",
         f"#define IMG_TYPE_CRC           {c_hex(parse_num(img['type_crc']))}   /* CRC 尾包/结果 notify 魔数 */",
         f"#define IMG_FILENAME_MAX       {img['filename_max']}   /* 头包文件名字段(不含 NUL) */",
         f"#define IMG_EDIT_NAME_MAX      {img['edit_filename_max']}   /* 编辑包文件名字段(不含 NUL) */",
@@ -148,6 +149,22 @@ def gen_c(p):
         f"#define NFCEDIT_ERR_RELOAD       {ned['err_reload']}   /* 写入后规则热重载失败 */",
         f"#define NFCEDIT_ERR_FRAME        {ned['err_frame']}   /* 帧格式非法 */",
         f"#define NFCEDIT_ERR_BUSY         {ned['err_busy']}   /* 上一次文件任务未完成 */",
+        f"#define NFCEDIT_ERR_TIMEOUT      {ned['err_timeout']}   /* 分片会话整帧超时 */",
+        f"#define NFCEDIT_ERR_SEQ          {ned['err_seq']}   /* 分片乱序/丢片/重复 */",
+        f"#define NFCEDIT_ERR_NO_SESSION   {ned['err_no_session']}   /* 无重组会话却收到 seq>0 */",
+        f"#define NFCEDIT_ERR_VER          {ned['err_ver']}   /* 分片版本不支持 */",
+        f"#define NFCEDIT_ERR_OVERFLOW     {ned['err_overflow']}   /* 总长/累计长度越界 */",
+        "",
+        "/* ---- NFC 0x1202 分片写入 v1 (v1.4) ---- */",
+        f"#define NFC_CHUNK_MAGIC0       {c_hex(parse_num(nch['magic0']))}   /* 'B' */",
+        f"#define NFC_CHUNK_MAGIC1       {c_hex(parse_num(nch['magic1']))}   /* '1' */",
+        f"#define NFC_CHUNK_VER          {nch['ver']}",
+        f"#define NFC_CHUNK_HDR_SIZE     {nch['hdr_size']}   /* magic 2B + ver + flags + session 2B + seq 2B + total 4B + chunk_len 2B */",
+        f"#define NFC_CHUNK_FLAG_LAST    {nch['flag_last']}   /* bit0 末片 */",
+        f"#define NFC_CHUNK_FLAG_ABORT   {nch['flag_abort']}   /* bit1 APP 主动放弃 */",
+        f"#define NFC_CHUNK_MAX_TOTAL    {nch['max_total']}   /* 重组上限 = 4+64+4+65536, 与 NFC_EDIT_WRITE_BUF_CAP 一致 */",
+        f"#define NFC_CHUNK_TIMEOUT_MS   {nch['timeout_ms']}   /* 单帧总超时(从 seq=0 起算) */",
+        f"#define BLE_CAP_NFC_CHUNK      {nch['cap_bit']}   /* 0x1001 dev_info JSON 'ble_caps' bit0 */",
         "",
         "/* ---- WiFi 配置 ---- */",
         f"#define WIFI_SSID_MAX          {w['ssid_max']}",
@@ -216,6 +233,7 @@ def gen_kt(p):
     w, t = p["wifi_cfg"], p["time_sync"]
     cfg, cat = p["config"], p["notify_categories"]
     ned = p["nfc_edit_errs"]
+    nch = p["nfc_chunk"]
     L += [
         "    // ================== 图传协议 ==================",
         f"    const val IMG_TYPE_HEADER: Int = {parse_num(img['type_header'])}",
@@ -224,7 +242,7 @@ def gen_kt(p):
         f"    const val IMG_HDR_FLAGS_RESUME: Int = {img['header_flags_resume']}   // 头包 flags bit0: 支持断点续传",
         f"    const val IMG_TYPE_SWITCH: Int = {parse_num(img['type_switch'])}",
         f"    const val IMG_TYPE_DELETE: Int = {parse_num(img['type_delete'])}",
-        f"    const val IMG_TYPE_LIST: Int = {parse_num(img['type_list'])}   // 文件列表(协议保留, 固件未实现)",
+        f"    const val IMG_TYPE_LIST: Int = {parse_num(img['type_list'])}   // 文件列表请求(mtu 内分片回传)",
         f"    const val IMG_TYPE_CRC: Int = {parse_num(img['type_crc'])}",
         f"    const val IMG_FILENAME_MAX: Int = {img['filename_max']}",
         f"    const val IMG_EDIT_NAME_MAX: Int = {img['edit_filename_max']}",
@@ -265,6 +283,22 @@ def gen_kt(p):
         f"    const val NFCEDIT_ERR_RELOAD: Int = {ned['err_reload']}  // 写入后规则热重载失败",
         f"    const val NFCEDIT_ERR_FRAME: Int = {ned['err_frame']}  // 帧格式非法",
         f"    const val NFCEDIT_ERR_BUSY: Int = {ned['err_busy']}  // 上一次文件任务未完成",
+        f"    const val NFCEDIT_ERR_TIMEOUT: Int = {ned['err_timeout']}  // 分片会话整帧超时",
+        f"    const val NFCEDIT_ERR_SEQ: Int = {ned['err_seq']}  // 分片乱序/丢片/重复",
+        f"    const val NFCEDIT_ERR_NO_SESSION: Int = {ned['err_no_session']}  // 无重组会话却收到 seq>0",
+        f"    const val NFCEDIT_ERR_VER: Int = {ned['err_ver']}  // 分片版本不支持",
+        f"    const val NFCEDIT_ERR_OVERFLOW: Int = {ned['err_overflow']}  // 总长/累计长度越界",
+        "",
+        "    // ================== NFC 0x1202 分片写入 v1 (v1.4) ==================",
+        f"    const val NFC_CHUNK_MAGIC0: Int = {parse_num(nch['magic0'])}   // 'B'",
+        f"    const val NFC_CHUNK_MAGIC1: Int = {parse_num(nch['magic1'])}   // '1'",
+        f"    const val NFC_CHUNK_VER: Int = {nch['ver']}",
+        f"    const val NFC_CHUNK_HDR_SIZE: Int = {nch['hdr_size']}",
+        f"    const val NFC_CHUNK_FLAG_LAST: Int = {nch['flag_last']}   // bit0 末片",
+        f"    const val NFC_CHUNK_FLAG_ABORT: Int = {nch['flag_abort']}   // bit1 APP 主动放弃",
+        f"    const val NFC_CHUNK_MAX_TOTAL: Int = {nch['max_total']}",
+        f"    const val NFC_CHUNK_TIMEOUT_MS: Long = {nch['timeout_ms']}L",
+        f"    const val BLE_CAP_NFC_CHUNK: Int = {nch['cap_bit']}   // dev_info JSON 'ble_caps' bit0",
         "",
         "    // ================== WiFi 配置 ==================",
         f"    const val WIFI_SSID_MAX: Int = {w['ssid_max']}",

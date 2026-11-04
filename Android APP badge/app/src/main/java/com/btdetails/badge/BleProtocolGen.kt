@@ -7,7 +7,7 @@ import java.util.UUID
 /**
  * 本文件由 tools/gen_ble_protocol.py 从 tools/ble_protocol.json 自动生成。
  * !!! 禁止手动修改 !!! 协议变更请改 ble_protocol.json 后重新生成。
- * 与固件 program/main/ble/include/ble_protocol.h 严格同步 (协议版本: v1.3)。
+ * 与固件 program/main/ble/include/ble_protocol.h 严格同步 (协议版本: v1.4)。
  *
  * 帧构建逻辑(非常量)见 [BleProtocol]。
  */
@@ -63,7 +63,7 @@ object BleProtocolGen {
     const val IMG_HDR_FLAGS_RESUME: Int = 1   // 头包 flags bit0: 支持断点续传
     const val IMG_TYPE_SWITCH: Int = 255
     const val IMG_TYPE_DELETE: Int = 241
-    const val IMG_TYPE_LIST: Int = 242   // 文件列表(协议保留, 固件未实现)
+    const val IMG_TYPE_LIST: Int = 242   // 文件列表请求(mtu 内分片回传)
     const val IMG_TYPE_CRC: Int = 252
     const val IMG_FILENAME_MAX: Int = 22
     const val IMG_EDIT_NAME_MAX: Int = 23
@@ -104,6 +104,22 @@ object BleProtocolGen {
     const val NFCEDIT_ERR_RELOAD: Int = 4  // 写入后规则热重载失败
     const val NFCEDIT_ERR_FRAME: Int = 5  // 帧格式非法
     const val NFCEDIT_ERR_BUSY: Int = 6  // 上一次文件任务未完成
+    const val NFCEDIT_ERR_TIMEOUT: Int = 7  // 分片会话整帧超时
+    const val NFCEDIT_ERR_SEQ: Int = 8  // 分片乱序/丢片/重复
+    const val NFCEDIT_ERR_NO_SESSION: Int = 9  // 无重组会话却收到 seq>0
+    const val NFCEDIT_ERR_VER: Int = 10  // 分片版本不支持
+    const val NFCEDIT_ERR_OVERFLOW: Int = 11  // 总长/累计长度越界
+
+    // ================== NFC 0x1202 分片写入 v1 (v1.4) ==================
+    const val NFC_CHUNK_MAGIC0: Int = 66   // 'B'
+    const val NFC_CHUNK_MAGIC1: Int = 49   // '1'
+    const val NFC_CHUNK_VER: Int = 1
+    const val NFC_CHUNK_HDR_SIZE: Int = 14
+    const val NFC_CHUNK_FLAG_LAST: Int = 1   // bit0 末片
+    const val NFC_CHUNK_FLAG_ABORT: Int = 2   // bit1 APP 主动放弃
+    const val NFC_CHUNK_MAX_TOTAL: Int = 65604
+    const val NFC_CHUNK_TIMEOUT_MS: Long = 10000L
+    const val BLE_CAP_NFC_CHUNK: Int = 1   // dev_info JSON 'ble_caps' bit0
 
     // ================== WiFi 配置 ==================
     const val WIFI_SSID_MAX: Int = 32

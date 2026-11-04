@@ -37,6 +37,7 @@
 #include "esp_system.h"     /* esp_restart (配置服务 cmd_reboot) */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"   /* P1-04: 分片重组会话互斥 */
 
 
 #define APP_ID_PLACEHOLDER 0
@@ -1384,6 +1385,258 @@ fail:
     return false;
 }
 
+/* ==================== P1-04: 0x1202 分片写入 v1 (固件侧) ====================
+ * 背景: Android JNI 把写入值 resize 到 GATT_MAX_ATTR_LEN(512), 而 0x1202 的
+ * attr_max_len 也是 512, 因此“单包整帧”实际可用只有约 480B; 固件侧单独调大
+ * attr_max_len 毫无意义, 必须靠分片协议把上限推到 ~496B/片。
+ *
+ * 契约真源: tools/ble_protocol.json → nfc_chunk (生成 NFC_CHUNK_* 常量)。
+ *   帧头 14B: [0]0x42 'B' [1]0x31 '1' [2]ver(1) [3]flags
+ *             [4..5]session u16 LE [6..7]seq u16 LE
+ *             [8..11]total_len u32 LE(逻辑整帧长) [12..13]chunk_len u16 LE
+ *   片上限 chunk_max = MTU - 3(ATT 头) - 14(本帧头); MTU=512 时为 495B。
+ *   seq 从 0 连续递增; flags bit0=LAST(末片), bit1=ABORT(APP 主动放弃)。
+ *   重组出的“逻辑整帧”就是老 APP 的 [4B namelen][name][4B clen][content],
+ *   末片到达后交给原有 nfc_edit_do_file_write 路径, 解析/落盘语义完全不变。
+ *
+ * 向后兼容: 老 APP 整帧首字节是 namelen 低字节且 namelen<=64, 第 2/3 字节恒为 0,
+ * 不可能是 'B''1'(0x3142=12610>64), 因此 magic 判定不会误伤老帧; 新 APP 只在
+ * 整帧 > MTU-3 时改发分片帧。
+ *
+ * 失败策略: 全部回明确状态码(经 file_read notify 的 [0xFD][code]), 并作废会话,
+ * APP 从 seq=0 整帧重发; 固件不做逐片重传(BLE 链路层已保证单片完整)。
+ * 并发: 仅一个重组会话, 落盘仍由 s_nfc_file_job_active 串行化。
+ * 本函数只在 GATTS 回调里做“校验帧头 + memcpy + 判序”, 不做解析、不碰 SD。 */
+static SemaphoreHandle_t s_nfc_chunk_mutex = NULL;
+static esp_timer_handle_t s_nfc_chunk_timer = NULL;
+static uint8_t  *s_nfc_chunk_buf = NULL;
+static uint32_t  s_nfc_chunk_total = 0;
+static uint32_t  s_nfc_chunk_used = 0;
+static uint16_t  s_nfc_chunk_session = 0;
+static uint16_t  s_nfc_chunk_next_seq = 0;
+static bool      s_nfc_chunk_active = false;
+
+static bool nfc_chunk_is_frame(const uint8_t *value, uint16_t len)
+{
+    return len >= NFC_CHUNK_HDR_SIZE &&
+           value[0] == NFC_CHUNK_MAGIC0 && value[1] == NFC_CHUNK_MAGIC1;
+}
+
+/* 释放会话资源; 调用方必须已持 s_nfc_chunk_mutex */
+static void nfc_chunk_reset_locked(void)
+{
+    free(s_nfc_chunk_buf);
+    s_nfc_chunk_buf = NULL;
+    s_nfc_chunk_total = 0;
+    s_nfc_chunk_used = 0;
+    s_nfc_chunk_session = 0;
+    s_nfc_chunk_next_seq = 0;
+    s_nfc_chunk_active = false;
+}
+
+static void nfc_chunk_abort(const char *why, uint8_t err_code)
+{
+    bool had_session = false;
+    if (s_nfc_chunk_mutex != NULL &&
+        xSemaphoreTake(s_nfc_chunk_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        had_session = s_nfc_chunk_active;
+        nfc_chunk_reset_locked();
+        if (s_nfc_chunk_timer != NULL) esp_timer_stop(s_nfc_chunk_timer);
+        xSemaphoreGive(s_nfc_chunk_mutex);
+    }
+    if (had_session) {
+        ESP_LOGW(CONN_TAG, "NFC chunk: 会话作废(%s), 状态码 %u", why, (unsigned)err_code);
+        /* 0xFF 表示不需要回包(断连/APP 主动放弃) */
+        if (err_code != 0xFF) nfc_edit_notify_write_result(err_code);
+    }
+}
+
+static void nfc_chunk_timeout_cb(void *arg)
+{
+    (void)arg;
+    nfc_chunk_abort("整帧超时", NFCEDIT_ERR_TIMEOUT);
+}
+
+/* 开启新会话: 按 total 申请重组缓冲(优先 PSRAM, 退化到内部堆, 再失败回错误码) */
+static bool nfc_chunk_begin_locked(uint16_t session, uint32_t total)
+{
+    nfc_chunk_reset_locked();
+    uint8_t *buf = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        buf = heap_caps_malloc(total, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (buf == NULL) return false;
+    s_nfc_chunk_buf = buf;
+    s_nfc_chunk_total = total;
+    s_nfc_chunk_used = 0;
+    s_nfc_chunk_session = session;
+    s_nfc_chunk_next_seq = 0;
+    s_nfc_chunk_active = true;
+    return true;
+}
+
+static void nfc_chunk_on_write(const uint8_t *value, uint16_t len)
+{
+    /* 懒创建: 只有真正用到分片协议才付出这 2 个对象的内存 */
+    if (s_nfc_chunk_mutex == NULL) {
+        s_nfc_chunk_mutex = xSemaphoreCreateMutex();
+        if (s_nfc_chunk_mutex == NULL) {
+            ESP_LOGE(CONN_TAG, "NFC chunk: 创建互斥量失败, 拒绝分片写入");
+            nfc_edit_notify_write_result(NFCEDIT_ERR_BUSY);
+            return;
+        }
+    }
+    if (s_nfc_chunk_timer == NULL) {
+        esp_timer_create_args_t args = {
+            .callback = nfc_chunk_timeout_cb,
+            .name = "nfc_chunk",
+        };
+        if (esp_timer_create(&args, &s_nfc_chunk_timer) != ESP_OK) {
+            s_nfc_chunk_timer = NULL;   /* 无超时兜底, 但整帧仍可正常重组 */
+            ESP_LOGW(CONN_TAG, "NFC chunk: 创建超时定时器失败, 仅靠断连兜底");
+        }
+    }
+
+    uint8_t  ver     = value[2];
+    uint8_t  flags   = value[3];
+    uint16_t session = (uint16_t)(value[4] | ((uint16_t)value[5] << 8));
+    uint16_t seq     = (uint16_t)(value[6] | ((uint16_t)value[7] << 8));
+    uint32_t total   = (uint32_t)value[8] | ((uint32_t)value[9] << 8) |
+                       ((uint32_t)value[10] << 16) | ((uint32_t)value[11] << 24);
+    uint16_t clen    = (uint16_t)(value[12] | ((uint16_t)value[13] << 8));
+
+    if (ver != NFC_CHUNK_VER) {
+        ESP_LOGE(CONN_TAG, "NFC chunk: 不支持的版本 %u", (unsigned)ver);
+        nfc_chunk_abort("版本不支持", NFCEDIT_ERR_VER);
+        return;
+    }
+    if ((uint32_t)clen + NFC_CHUNK_HDR_SIZE != (uint32_t)len) {
+        ESP_LOGE(CONN_TAG, "NFC chunk: 帧头 chunk_len=%u 与实际负载 %u 不符",
+                 (unsigned)clen, (unsigned)(len - NFC_CHUNK_HDR_SIZE));
+        nfc_chunk_abort("片长不符", NFCEDIT_ERR_FRAME);
+        return;
+    }
+
+    uint8_t  notify_code = 0xFF;   /* 0xFF = 中间片正常, 不回包 */
+    uint8_t *submit_buf  = NULL;
+    uint32_t submit_len  = 0;
+
+    xSemaphoreTake(s_nfc_chunk_mutex, portMAX_DELAY);
+
+    if ((flags & NFC_CHUNK_FLAG_ABORT) != 0) {
+        if (s_nfc_chunk_active) {
+            ESP_LOGW(CONN_TAG, "NFC chunk: APP 放弃会话 %u (%u/%u 字节)",
+                     (unsigned)s_nfc_chunk_session,
+                     (unsigned)s_nfc_chunk_used, (unsigned)s_nfc_chunk_total);
+        }
+        nfc_chunk_reset_locked();
+        if (s_nfc_chunk_timer != NULL) esp_timer_stop(s_nfc_chunk_timer);
+        goto done;
+    }
+
+    if (seq == 0) {
+        if (s_nfc_chunk_active) {
+            ESP_LOGW(CONN_TAG, "NFC chunk: 新会话 %u 替换未完成的旧会话 %u (%u/%u 字节)",
+                     (unsigned)session, (unsigned)s_nfc_chunk_session,
+                     (unsigned)s_nfc_chunk_used, (unsigned)s_nfc_chunk_total);
+        }
+        if (total < 8 || total > NFC_CHUNK_MAX_TOTAL) {
+            ESP_LOGE(CONN_TAG, "NFC chunk: 整帧长度非法 %u (上限 %u)",
+                     (unsigned)total, (unsigned)NFC_CHUNK_MAX_TOTAL);
+            nfc_chunk_reset_locked();
+            if (s_nfc_chunk_timer != NULL) esp_timer_stop(s_nfc_chunk_timer);
+            notify_code = NFCEDIT_ERR_OVERFLOW;
+            goto done;
+        }
+        if (!nfc_chunk_begin_locked(session, total)) {
+            ESP_LOGE(CONN_TAG, "NFC chunk: 申请 %u 字节重组缓冲失败", (unsigned)total);
+            notify_code = NFCEDIT_ERR_OVERFLOW;
+            goto done;
+        }
+        if (s_nfc_chunk_timer != NULL) {
+            esp_timer_stop(s_nfc_chunk_timer);
+            esp_timer_start_once(s_nfc_chunk_timer, (uint64_t)NFC_CHUNK_TIMEOUT_MS * 1000ULL);
+        }
+        ESP_LOGI(CONN_TAG, "NFC chunk: 会话 %u 开始, 整帧 %u 字节, 首片 %u 字节",
+                 (unsigned)session, (unsigned)total, (unsigned)clen);
+    } else {
+        if (!s_nfc_chunk_active) {
+            notify_code = NFCEDIT_ERR_NO_SESSION;
+            goto done;
+        }
+        if (session != s_nfc_chunk_session) {
+            /* 不清现有会话: 可能是上一次传输的残包, 让当前会话继续 */
+            ESP_LOGW(CONN_TAG, "NFC chunk: 收到陌生会话 %u (当前 %u)",
+                     (unsigned)session, (unsigned)s_nfc_chunk_session);
+            notify_code = NFCEDIT_ERR_NO_SESSION;
+            goto done;
+        }
+        if (total != s_nfc_chunk_total) {
+            ESP_LOGE(CONN_TAG, "NFC chunk: total_len 中途变化 %u → %u",
+                     (unsigned)s_nfc_chunk_total, (unsigned)total);
+            nfc_chunk_reset_locked();
+            if (s_nfc_chunk_timer != NULL) esp_timer_stop(s_nfc_chunk_timer);
+            notify_code = NFCEDIT_ERR_FRAME;
+            goto done;
+        }
+        if (seq != s_nfc_chunk_next_seq) {
+            ESP_LOGW(CONN_TAG, "NFC chunk: 序号异常, 期望 %u 实收 %u(乱序/丢片/重复)",
+                     (unsigned)s_nfc_chunk_next_seq, (unsigned)seq);
+            nfc_chunk_reset_locked();
+            if (s_nfc_chunk_timer != NULL) esp_timer_stop(s_nfc_chunk_timer);
+            notify_code = NFCEDIT_ERR_SEQ;
+            goto done;
+        }
+    }
+
+    if (s_nfc_chunk_used + clen > s_nfc_chunk_total) {
+        ESP_LOGE(CONN_TAG, "NFC chunk: 累计 %u + %u 超过整帧 %u",
+                 (unsigned)s_nfc_chunk_used, (unsigned)clen, (unsigned)s_nfc_chunk_total);
+        nfc_chunk_reset_locked();
+        if (s_nfc_chunk_timer != NULL) esp_timer_stop(s_nfc_chunk_timer);
+        notify_code = NFCEDIT_ERR_OVERFLOW;
+        goto done;
+    }
+
+    memcpy(s_nfc_chunk_buf + s_nfc_chunk_used, value + NFC_CHUNK_HDR_SIZE, clen);
+    s_nfc_chunk_used += clen;
+    s_nfc_chunk_next_seq++;
+
+    if ((flags & NFC_CHUNK_FLAG_LAST) != 0) {
+        if (s_nfc_chunk_used != s_nfc_chunk_total) {
+            ESP_LOGE(CONN_TAG, "NFC chunk: 末片到达但累计 %u != 整帧 %u",
+                     (unsigned)s_nfc_chunk_used, (unsigned)s_nfc_chunk_total);
+            nfc_chunk_reset_locked();
+            if (s_nfc_chunk_timer != NULL) esp_timer_stop(s_nfc_chunk_timer);
+            notify_code = NFCEDIT_ERR_FRAME;
+            goto done;
+        }
+        if (s_nfc_chunk_timer != NULL) esp_timer_stop(s_nfc_chunk_timer);
+        submit_buf = s_nfc_chunk_buf;   /* 所有权移交, worker 深拷贝后由本函数释放 */
+        submit_len = s_nfc_chunk_used;
+        s_nfc_chunk_buf = NULL;
+        s_nfc_chunk_active = false;
+        s_nfc_chunk_total = 0;
+        s_nfc_chunk_used = 0;
+        s_nfc_chunk_session = 0;
+        s_nfc_chunk_next_seq = 0;
+        ESP_LOGI(CONN_TAG, "NFC chunk: 会话 %u 重组完成, 整帧 %u 字节, 派发落盘",
+                 (unsigned)session, (unsigned)submit_len);
+    }
+
+done:
+    xSemaphoreGive(s_nfc_chunk_mutex);
+
+    if (submit_buf != NULL) {
+        if (!nfc_file_job_submit(true, submit_buf, submit_len)) {
+            nfc_edit_notify_write_result(NFCEDIT_ERR_BUSY);
+        }
+        free(submit_buf);
+    } else if (notify_code != 0xFF) {
+        nfc_edit_notify_write_result(notify_code);
+    }
+}
+
 /* 音频播放作业 (0xF3): audio_play_file 含整文件读 SD + 秒级播放, 独立任务执行 */
 typedef struct { char path[96]; } media_audio_job_t;
 
@@ -2319,11 +2572,12 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     "{\"fw\":\"%s\",\"idf\":\"%s\",\"chip\":\"ESP32-S3 rev%d\",\"cores\":%d,"
                     "\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\","
                     "\"ip\":\"" IPSTR "\",\"sd_total\":%llu,\"sd_free\":%llu,"
-                    "\"heap\":%lu,\"uptime\":%llu}",
+                    "\"heap\":%lu,\"uptime\":%llu,\"ble_caps\":%u}",
                     app->version, esp_get_idf_version(), chip.revision, chip.cores,
                     wmac[0],wmac[1],wmac[2],wmac[3],wmac[4],wmac[5],
                     IP2STR(&ip.ip), sd_total, sd_free,
-                    (unsigned long)esp_get_free_heap_size(), up_s);
+                    (unsigned long)esp_get_free_heap_size(), up_s,
+                    (unsigned)BLE_CAP_NFC_CHUNK);
                 char_val_dev_info_read.attr_len = p - (char *)dev_info_read_buf;
                 break;
             }
@@ -2754,6 +3008,13 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     break;
                 }
                 ESP_LOGI(CONN_TAG, "NFC file_write: 收到 %u 字节", (unsigned)param->write.len);
+                /* P1-04: 分片帧优先 —— 首两字节 'B''1' 与老整帧的 namelen 低字节
+                 * (namelen<=64, 第 2/3 字节为 0) 不可能碰撞; 命中则只入缓冲/判序,
+                 * 末片重组完成后在 nfc_chunk_on_write 内派发到原落盘路径。 */
+                if (nfc_chunk_is_frame(param->write.value, param->write.len)) {
+                    nfc_chunk_on_write(param->write.value, param->write.len);
+                    break;
+                }
                 if (!nfc_file_job_submit(true, param->write.value, param->write.len)) {
                     nfc_edit_notify_write_result(NFCEDIT_ERR_BUSY);
                 }
@@ -2847,6 +3108,8 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
             s_nfc_capture_notify_enabled = false;
             s_nfc_write_pending = false;
             s_nfc_write_discard = false;
+            /* P1-04: 断连即释放分片重组缓冲并停超时定时器(不回包, 链路已断) */
+            nfc_chunk_abort("断开连接", 0xFF);
             /* 断连即放弃未提交的 Long Write: 半成品只存在于协议栈属性缓冲,
              * 不会落盘; 重连后第一片 prepare write 会把 attr_len 归零重新累积。 */
             s_nfc_write_start_tick = 0;
