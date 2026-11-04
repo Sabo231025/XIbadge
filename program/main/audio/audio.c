@@ -7,6 +7,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "driver/i2s_std.h"
 #include "driver/i2c.h"
 #include "esp_timer.h"
@@ -248,6 +249,37 @@ static void audio_pcm_pa_idle_cb(void *arg)
  * 0→1 / 1→0 的跳变才打日志, 否则串口会被每段一条的 PA 日志淹没。 */
 static int s_pa_level = -1;
 
+/* ---------------- 音频输出互斥 (P2-33) ----------------
+ * 背景: 旧实现没有任何串行化, beep / WAV / MP3 / TTS 四条路径都可能同时
+ * i2s_channel_write 同一个 TX 通道, 两段采样流交织成杂音; 且
+ * i2s_tx_ensure_started() 的静态标志本身无锁, 两个任务首次并发使能时,
+ * 后到者会拿到 ESP_ERR_INVALID_STATE 并被当成失败 → 提示音静默。
+ * 这里用一把递归互斥量把"一次播放会话"串起来:
+ *   - 文件播放/自检: 从解析前持有到播完(含功放关断), 整段独占;
+ *   - TTS PCM: 按 20ms 片持有, 与手机分段下发的模型一致;
+ *   - beep: 从写 I2S 持有到等完尾部送出。
+ * 递归而非普通二值锁: 文件播放失败会在同一任务内回落到 audio_play_beep(),
+ * 普通锁会自锁死; 递归锁允许同一任务重入, 跨任务仍互斥。
+ * 不包 audio_stop(): 它是"打断者", 必须能在播放任务持锁期间立刻置位中止
+ * 标志并静音功放, 若先抢锁就会等整段播完才生效, 取消语义失效。 */
+static SemaphoreHandle_t s_out_mutex = NULL;
+#define AUDIO_OUT_WAIT_FOREVER  0xFFFFFFFFu
+#define AUDIO_BEEP_LOCK_MS      1000u   /* 等不到就跳过提示音, 不让 LVGL/BLE 线程久等 */
+#define AUDIO_PCM_LOCK_MS       2000u   /* 一片 TTS 等不到锁就丢这片, 避免拖着语音任务 */
+
+static bool audio_out_take(uint32_t timeout_ms)
+{
+    if (s_out_mutex == NULL) return true;   /* 建锁失败/未初始化: 退化为不串行(保可用性) */
+    TickType_t ticks = (timeout_ms == AUDIO_OUT_WAIT_FOREVER)
+                       ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+    return xSemaphoreTakeRecursive(s_out_mutex, ticks) == pdTRUE;
+}
+
+static void audio_out_give(void)
+{
+    if (s_out_mutex) xSemaphoreGiveRecursive(s_out_mutex);
+}
+
 void audio_pa_enable(bool enable)
 {
     int level = enable ? 1 : 0;
@@ -408,6 +440,14 @@ esp_err_t audio_init(void)
         }
     }
 
+    /* P2-33: 音频输出互斥锁。必须在任何播放路径/音频任务启动之前创建。 */
+    if (s_out_mutex == NULL) {
+        s_out_mutex = xSemaphoreCreateRecursiveMutex();
+        if (s_out_mutex == NULL) {
+            ESP_LOGW(TAG, "音频输出互斥锁创建失败, 多任务播放将不串行");
+        }
+    }
+
     /* PA 使能脚: 默认输出低 (静音/断电)。
      * 关键: 用 GPIO_MODE_INPUT_OUTPUT 而非纯 OUTPUT —— 否则引脚输入缓冲未开,
      *       gpio_get_level() 读到的是断开的 IN 寄存器, 恒返回 0, 自检日志会误报
@@ -565,12 +605,21 @@ esp_err_t audio_play_beep(uint32_t freq_hz, uint32_t duration_ms, uint8_t volume
     if (volume > 100) volume = 100;
     if (freq_hz == 0 || duration_ms == 0) return ESP_ERR_INVALID_ARG;
 
+    /* P2-33: 与文件/TTS 播放串行。等不到锁就跳过(不让设置页的 LVGL 线程
+     * 或 BLE 后台任务被一段长音频拖住), 日志留痕便于现场判断"没响"的原因。 */
+    if (!audio_out_take(AUDIO_BEEP_LOCK_MS)) {
+        ESP_LOGW(TAG, "audio_play_beep: 音频输出忙(其他播放进行中), 跳过 %u ms 提示音",
+                 (unsigned)duration_ms);
+        return ESP_ERR_TIMEOUT;
+    }
+
     /* TX 通道首次使用时使能 (audio_init 仅初始化未使能)。
      * 复用幂等的 i2s_tx_ensure_started(), 不要用本函数自己的 tx_started + i2s_channel_enable:
      * 开机自检已通过该路径使能过通道, 独立的 tx_started 仍为 false, 会再调一次
      * i2s_channel_enable(已使能通道) → ESP_ERR_INVALID_STATE → 回退提示音静默失败。 */
     if (!i2s_tx_ensure_started()) {
         ESP_LOGE(TAG, "audio_play_beep: I2S TX 使能失败");
+        audio_out_give();
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -585,6 +634,7 @@ esp_err_t audio_play_beep(uint32_t freq_hz, uint32_t duration_ms, uint8_t volume
     int16_t *buf = (int16_t *)malloc(buf_bytes);
     if (buf == NULL) {
         audio_pa_enable(false);
+        audio_out_give();
         return ESP_ERR_NO_MEM;
     }
 
@@ -603,6 +653,7 @@ esp_err_t audio_play_beep(uint32_t freq_hz, uint32_t duration_ms, uint8_t volume
 
     vTaskDelay(pdMS_TO_TICKS(duration_ms + 30)); /* 等播放尾部送出 */
     audio_pa_enable(false); /* 静音功放回馈省电 */
+    audio_out_give();
 
     return wr;
 }
@@ -621,11 +672,20 @@ esp_err_t audio_play_pcm(const int16_t *pcm_stereo, size_t frames)
     }
     if (pcm_stereo == NULL || frames == 0) return ESP_ERR_INVALID_ARG;
 
+    /* P2-33: 按片串行(锁粒度 = 一片 TTS, 不跨片持有), 与"手机 20ms 一段"
+     * 的生产节奏匹配。仅当有长文件播放/其它任务持锁超过 2s 时才丢这一片,
+     * 避免把语音下行任务无限期拖住。 */
+    if (!audio_out_take(AUDIO_PCM_LOCK_MS)) {
+        ESP_LOGW(TAG, "audio_play_pcm: 音频输出忙, 丢弃本片 %u 帧", (unsigned)frames);
+        return ESP_ERR_TIMEOUT;
+    }
+
     /* P0 修复: 不能直接 i2s_channel_enable —— IDF v5.5.5 的该函数对已启用通道
      * 返回 ESP_ERR_INVALID_STATE(i2s_common.c: state != READY 即报错)。
      * 原实现导致第二次播放 TTS 起全部静音: 首次播放后 TX 保持 RUNNING,
      * 此后每次进入这里都被提前 return。复用幂等的 i2s_tx_ensure_started()。 */
     if (!i2s_tx_ensure_started()) {
+        audio_out_give();
         return ESP_ERR_INVALID_STATE;
     }
     /* ES8311 DAC 通电 + 解除静音 (读改写, 不破坏 ADC 配置) */
@@ -645,7 +705,7 @@ esp_err_t audio_play_pcm(const int16_t *pcm_stereo, size_t frames)
      * 分片同时经暂存缓冲做数字音量缩放, 不改写调用方的缓冲。 */
     static int16_t *stage = NULL;   /* 4KB = 1024 立体声帧, PSRAM(voice_pb 专用) */
     if (stage == NULL) stage = audio_psram_stage("tts_pcm", 4096);
-    if (stage == NULL) { audio_pa_enable(false); return ESP_ERR_NO_MEM; }
+    if (stage == NULL) { audio_pa_enable(false); audio_out_give(); return ESP_ERR_NO_MEM; }
     for (size_t off = 0; off < buf_bytes && !s_pcm_abort; ) {
         size_t chunk = buf_bytes - off;
         /* P0 修复: 此前误写 sizeof(stage)*2(8KB), 而 stage 仅 4096B,
@@ -671,6 +731,7 @@ esp_err_t audio_play_pcm(const int16_t *pcm_stereo, size_t frames)
      * 阻塞天然限速(约等于音频实时时长); 功放由会话空闲定时器在 400ms 无新段
      * 后关断, 既保证 DMA 尾部(~77ms)播完, 又不会切掉最后一段。 */
     audio_pcm_pa_session_end();
+    audio_out_give();
     return wr;
 }
 
@@ -763,13 +824,17 @@ static esp_err_t wav_parse(const uint8_t *buf, size_t len, wav_info_t *w)
     return ESP_OK;
 }
 
-/* TX 通道首次使用时使能 (audio_init 仅初始化未使能), 已使能直接返回 */
+/* TX 通道首次使用时使能 (audio_init 仅初始化未使能), 已使能直接返回。
+ * P2-33: 并发首次使能时后到者会收到 ESP_ERR_INVALID_STATE(IDF 的
+ * i2s_common.c 对非 READY 状态即报错), 语义就是"通道已在跑", 不能当失败
+ * ——旧实现据此返回 false, 让提示音在该轮并发里静默。 */
 static bool i2s_tx_ensure_started(void)
 {
     static bool tx_started = false;
     if (tx_started) return true;
-    if (i2s_channel_enable(s_i2s_tx_handle) != ESP_OK) {
-        ESP_LOGE(TAG, "I2S TX 使能失败");
+    esp_err_t r = i2s_channel_enable(s_i2s_tx_handle);
+    if (r != ESP_OK && r != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "I2S TX 使能失败: %s", esp_err_to_name(r));
         return false;
     }
     tx_started = true;
@@ -829,6 +894,13 @@ static esp_err_t audio_play_internal(const char *path)
     }
     if (path == NULL || path[0] == '\0') return ESP_ERR_INVALID_ARG;
 
+    /* P2-33: 整段文件播放独占音频输出(含解析/解码/写 I2S/关功放),
+     * 与 beep、TTS 片互斥, 不再出现两路采样流交织。本函数只跑在
+     * audio_playback_task 上, 永久等待不会拖住别的关键任务。 */
+    if (!audio_out_take(AUDIO_OUT_WAIT_FOREVER)) {
+        return ESP_ERR_TIMEOUT;
+    }
+
     /* 解析真实音频文件: 规则给的路径若不存在, 退而尝试同名的 .wav<->.mp3 互换。
      * 用户常把 mp3 拖进卡却用 .wav 命名(或反之), 此容错让他们不必纠结扩展名,
      * 且能用正确的译码器(WAV 解析器解不了 MP3, 反之亦然)。 */
@@ -841,8 +913,9 @@ static esp_err_t audio_play_internal(const char *path)
     esp_err_t ret = is_mp3 ? audio_play_mp3(rp) : audio_play_wav(rp);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "音频文件播放失败(%s): %s, 回退默认提示音", path, esp_err_to_name(ret));
-        audio_play_beep(880, 150, 70);
+        audio_play_beep(880, 150, 70);   /* 递归锁: 本任务已持锁, 重入成功 */
     }
+    audio_out_give();
     return ret;
 }
 
@@ -1237,8 +1310,14 @@ void audio_selftest(void)
         ESP_LOGE(TAG, "自检失败: I2S TX 未初始化");
         return;
     }
+    /* P2-33: 自检与其它播放串行, 避免自检音混进正在播的音频里 */
+    if (!audio_out_take(AUDIO_OUT_WAIT_FOREVER)) {
+        ESP_LOGW(TAG, "自检跳过: 音频输出忙");
+        return;
+    }
     if (!i2s_tx_ensure_started()) {
         ESP_LOGE(TAG, "自检失败: I2S TX 使能失败(通道状态异常)");
+        audio_out_give();
         return;
     }
 
@@ -1249,6 +1328,7 @@ void audio_selftest(void)
     int16_t *buf = (int16_t *)malloc(bytes);
     if (buf == NULL) {
         ESP_LOGE(TAG, "自检失败: 缓冲分配失败(%u 字节)", (unsigned)bytes);
+        audio_out_give();
         return;
     }
     for (uint32_t i = 0; i < frames; i++) {
@@ -1276,6 +1356,7 @@ void audio_selftest(void)
     vTaskDelay(pdMS_TO_TICKS(600));   /* 等 DMA 尾部送出 */
     audio_pa_enable(false);
     free(buf);
+    audio_out_give();
 }
 
 uint8_t audio_get_beep_volume(void)
