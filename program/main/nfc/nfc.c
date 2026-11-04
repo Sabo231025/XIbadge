@@ -499,6 +499,14 @@ esp_err_t nfc_read_passive_target(uint8_t *uid, uint8_t *uid_len)
             ESP_LOGW(TAG, "卡片响应异常 NbTg=%d NFCIDLen=%d", resp[0], nfcid_len);
             break;
         }
+        /* P2-20: UID 字段必须整段落在实际响应长度内。原来只判 n<6, 当
+         * n==6 而 NFCIDLen 声称 10 时, resp[6..] 是零填充/残留, 会把无效
+         * UID 上报出去(匹配错规则); 此处直接按长度拒绝, 避免误触发。 */
+        if (6 + (int)nfcid_len > n) {
+            ESP_LOGW(TAG, "卡片响应长度不足: n=%d NFCIDLen=%d, 丢弃本次读取",
+                     n, nfcid_len);
+            break;
+        }
 
         memcpy(uid, &resp[6], nfcid_len);
         *uid_len = nfcid_len;
