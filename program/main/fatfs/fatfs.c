@@ -951,12 +951,17 @@ esp_err_t DecodeImg(char *imgpath, uint8_t **imgData, esp_jpeg_image_output_t *o
     }
 
     *imgData = NULL;
-    fatfs_lock();
+    memset(outimage, 0, sizeof(*outimage));
 
     esp_err_t ret = ESP_FAIL;
     uint8_t *imgEncoderData = NULL;
     uint8_t *out_buf = NULL;
     size_t file_size = 0;
+
+    /* 锁内只做"读文件 + 探测尺寸 + 分配输出缓冲"; 真正耗时的 esp_jpeg_decode
+     * 放到锁外执行 —— 否则一张 1080p 图解码几百 ms 会把 MP3 流式读、BLE 写卡、
+     * SD 监控任务全部堵住(播放中会造成 I2S 欠载)。 */
+    fatfs_lock();
 
     ret = fatfs_read_file(imgpath, &imgEncoderData, &file_size);
     if (ret != ESP_OK) {
@@ -974,35 +979,62 @@ esp_err_t DecodeImg(char *imgpath, uint8_t **imgData, esp_jpeg_image_output_t *o
         goto done;
     }
 
-    out_buf = fatfs_alloc(360 * 360 * 2);
+    /* 按源图实际尺寸分配: esp_jpeg 的输出尺寸由 SOF0 决定的原始宽高(×scale),
+     * 不再是固定 360x360。SD 卡里若有 1080p/4K 照片, 原来的 259KB 固定缓冲
+     * 必然 ESP_ERR_NO_MEM(典型 1/8 缩略图就要 381KB)。 */
+    {
+        esp_jpeg_image_cfg_t probe = {
+            .indata = imgEncoderData,
+            .indata_size = (uint32_t)file_size,
+            .outbuf = NULL,
+            .outbuf_size = 0,
+            .out_format = JPEG_IMAGE_FORMAT_RGB565,
+            .out_scale = JPEG_IMAGE_SCALE_0,
+        };
+        if (esp_jpeg_get_image_info(&probe, outimage) != ESP_OK ||
+            outimage->width == 0 || outimage->height == 0 ||
+            outimage->output_len == 0) {
+            ESP_LOGE(TA, "无法解析 JPEG 尺寸(渐进式/损坏?): %s", imgpath);
+            memset(outimage, 0, sizeof(*outimage));
+            ret = ESP_FAIL;
+            goto done;
+        }
+    }
+
+    out_buf = fatfs_alloc(outimage->output_len);
     if (out_buf == NULL) {
-        ESP_LOGE(TA, "output buffer alloc failed");
+        ESP_LOGE(TA, "output buffer alloc failed (%u bytes)", (unsigned)outimage->output_len);
         ret = ESP_ERR_NO_MEM;
         goto done;
     }
-
-    esp_jpeg_image_cfg_t jpeg_cfg = {
-        .indata = imgEncoderData,
-        .indata_size = (uint32_t)file_size,
-        .outbuf = out_buf,
-        .outbuf_size = 360 * 360 * 2,
-        .out_format = JPEG_IMAGE_FORMAT_RGB565,
-    };
-
-    ret = esp_jpeg_decode(&jpeg_cfg, outimage);
-    if (ret == ESP_OK) {
-        *imgData = out_buf;
-        out_buf = NULL;
-    }
+    ret = ESP_OK;
 
 done:
+    fatfs_unlock();
+
+    if (ret == ESP_OK) {
+        esp_jpeg_image_cfg_t jpeg_cfg = {
+            .indata = imgEncoderData,
+            .indata_size = (uint32_t)file_size,
+            .outbuf = out_buf,
+            .outbuf_size = (uint32_t)outimage->output_len,
+            .out_format = JPEG_IMAGE_FORMAT_RGB565,
+            .out_scale = JPEG_IMAGE_SCALE_0,
+        };
+        ret = esp_jpeg_decode(&jpeg_cfg, outimage);   /* 锁外解码 */
+        if (ret == ESP_OK) {
+            *imgData = out_buf;
+            out_buf = NULL;
+        }
+    }
+
     free(imgEncoderData);
     free(out_buf);
-    fatfs_unlock();
     return ret;
 }
 
-/* 缩放解码: 1/2 时缓冲为 180*180*2=64.8KB, 1/4=16.2KB, 1/8=4.05KB
+/* 缩放解码: 输出缓冲按"源图尺寸 / scale"精确申请(1/2、1/4、1/8),
+ * 不再假设源图是 360x360 —— 1080p 的 1/8 缩略图也有 381KB。
  * scale 越界或非法时回落到 0(原尺寸) */
 esp_err_t DecodeImgScaled(char *imgpath, uint8_t scale, uint8_t **imgData, esp_jpeg_image_output_t *outimage)
 {
@@ -1014,12 +1046,15 @@ esp_err_t DecodeImgScaled(char *imgpath, uint8_t scale, uint8_t **imgData, esp_j
     }
 
     *imgData = NULL;
-    fatfs_lock();
+    memset(outimage, 0, sizeof(*outimage));
 
     esp_err_t ret = ESP_FAIL;
     uint8_t *imgEncoderData = NULL;
     uint8_t *out_buf = NULL;
     size_t file_size = 0;
+
+    /* 与 DecodeImg 相同: 锁内只读文件/探测/分配, 解码在锁外 */
+    fatfs_lock();
 
     ret = fatfs_read_file(imgpath, &imgEncoderData, &file_size);
     if (ret != ESP_OK) {
@@ -1032,36 +1067,55 @@ esp_err_t DecodeImgScaled(char *imgpath, uint8_t scale, uint8_t **imgData, esp_j
         goto done;
     }
 
-    /* 按 scale 估算最大缓冲: 1/8 -> 46*46*2, 1/4 -> 90*90*2, 1/2 -> 180*180*2
-     * 取上界 180*180*2=64.8KB 已覆盖 1/2; 缩小尺寸时浪费可忽略 */
-    uint32_t max_px = 360u >> scale;            /* 缩放后单边像素上界 */
-    if (max_px == 0) max_px = 360;
-    out_buf = fatfs_alloc(max_px * max_px * 2);
+    {
+        esp_jpeg_image_cfg_t probe = {
+            .indata = imgEncoderData,
+            .indata_size = (uint32_t)file_size,
+            .outbuf = NULL,
+            .outbuf_size = 0,
+            .out_format = JPEG_IMAGE_FORMAT_RGB565,
+            .out_scale = (esp_jpeg_image_scale_t)scale,
+        };
+        if (esp_jpeg_get_image_info(&probe, outimage) != ESP_OK ||
+            outimage->width == 0 || outimage->height == 0 ||
+            outimage->output_len == 0) {
+            ESP_LOGE(TA, "缩略图解码: 无法解析 JPEG 尺寸(渐进式/损坏?): %s", imgpath);
+            memset(outimage, 0, sizeof(*outimage));
+            ret = ESP_FAIL;
+            goto done;
+        }
+    }
+
+    out_buf = fatfs_alloc(outimage->output_len);
     if (out_buf == NULL) {
-        ESP_LOGE(TA, "缩略图 output buffer alloc failed");
+        ESP_LOGE(TA, "缩略图 output buffer alloc failed (%u bytes)",
+                 (unsigned)outimage->output_len);
         ret = ESP_ERR_NO_MEM;
         goto done;
     }
-
-    esp_jpeg_image_cfg_t jpeg_cfg = {
-        .indata = imgEncoderData,
-        .indata_size = (uint32_t)file_size,
-        .outbuf = out_buf,
-        .outbuf_size = max_px * max_px * 2,
-        .out_format = JPEG_IMAGE_FORMAT_RGB565,
-        .out_scale = (esp_jpeg_image_scale_t)scale,
-    };
-
-    ret = esp_jpeg_decode(&jpeg_cfg, outimage);
-    if (ret == ESP_OK) {
-        *imgData = out_buf;
-        out_buf = NULL;
-    }
+    ret = ESP_OK;
 
 done:
+    fatfs_unlock();
+
+    if (ret == ESP_OK) {
+        esp_jpeg_image_cfg_t jpeg_cfg = {
+            .indata = imgEncoderData,
+            .indata_size = (uint32_t)file_size,
+            .outbuf = out_buf,
+            .outbuf_size = (uint32_t)outimage->output_len,
+            .out_format = JPEG_IMAGE_FORMAT_RGB565,
+            .out_scale = (esp_jpeg_image_scale_t)scale,
+        };
+        ret = esp_jpeg_decode(&jpeg_cfg, outimage);   /* 锁外解码 */
+        if (ret == ESP_OK) {
+            *imgData = out_buf;
+            out_buf = NULL;
+        }
+    }
+
     free(imgEncoderData);
     free(out_buf);
-    fatfs_unlock();
     return ret;
 }
 
