@@ -15,6 +15,7 @@
 #include "battery.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -50,6 +51,26 @@ static bool s_manual_connect = false;
 static char s_connected_ssid[33] = {0};
 static char s_last_password[65] = {0};
 static wifi_store_t s_store = {0};
+
+/* 凭据表互斥: s_store/s_last_password 会被三处并发访问 ——
+ *   · WiFi 事件任务(IP_EVENT_STA_GOT_IP → wifi_store_credentials + 清密码)
+ *   · BLE GATTS 回调任务(ble.c:2929 wifi_store_credentials + wifi_connect_ap)
+ *   · LVGL 线程(WiFi 页 wifi_load_password/wifi_clear_credentials/wifi_connect_ap)
+ * 原实现完全无锁: 一个线程在改 entries 的同时另一个线程在序列化 blob,
+ * 会把"半新半旧"的凭据写进 NVS(下次开机 SSID 有、密码没有)。 */
+static SemaphoreHandle_t s_store_mutex = NULL;
+static void wifi_store_lock(void)
+{
+    if (s_store_mutex != NULL) {
+        xSemaphoreTake(s_store_mutex, portMAX_DELAY);
+    }
+}
+static void wifi_store_unlock(void)
+{
+    if (s_store_mutex != NULL) {
+        xSemaphoreGive(s_store_mutex);
+    }
+}
 
 /* ---------------- P1-14: WiFi 凭据加密存储 ----------------
  * 原实现把 SSID/密码明文 blob 写进 NVS, 拆机 dump NVS 即可直接读出.
@@ -214,9 +235,10 @@ static void notify_ui(wifi_ui_event_t event, void *data)
     }
 }
 
-static esp_err_t wifi_store_save(void);
+static esp_err_t wifi_store_save_locked(void);
 
-static esp_err_t wifi_store_load(void)
+/* 假定调用方已持 s_store_mutex: 互斥量非递归, load 内部的明文迁移不能再加锁 */
+static esp_err_t wifi_store_load_locked(void)
 {
     nvs_handle_t handle;
     esp_err_t err = nvs_open(NVS_NS, NVS_READONLY, &handle);
@@ -252,7 +274,7 @@ static esp_err_t wifi_store_load(void)
         }
         free(raw);
         ESP_LOGW(TAG, "检测到旧版明文 WiFi 凭据, 已迁移为加密存储");
-        return wifi_store_save();
+        return wifi_store_save_locked();
     }
 
     bool ok = wifi_store_decrypt(raw, size, &s_store);
@@ -269,7 +291,7 @@ static esp_err_t wifi_store_load(void)
     return ESP_OK;
 }
 
-static esp_err_t wifi_store_save(void)
+static esp_err_t wifi_store_save_locked(void)
 {
     size_t cap = sizeof(wifi_store_enc_hdr_t) + sizeof(wifi_store_t);
     uint8_t *raw = malloc(cap);
@@ -410,8 +432,9 @@ esp_err_t wifi_store_credentials(const char *ssid, const char *password)
     }
 
     const char *pwd = password ? password : "";
-    int found = -1;
+    wifi_store_lock();
 
+    int found = -1;
     for (int i = 0; i < s_store.count && i < WIFI_STORE_MAX; i++) {
         if (strcmp(s_store.entries[i].ssid, ssid) == 0) {
             found = i;
@@ -420,40 +443,57 @@ esp_err_t wifi_store_credentials(const char *ssid, const char *password)
     }
 
     wifi_store_entry_t *entry = NULL;
+    bool new_entry = false;
     if (found >= 0) {
         entry = &s_store.entries[found];
     } else if (s_store.count < WIFI_STORE_MAX) {
-        entry = &s_store.entries[s_store.count++];
+        entry = &s_store.entries[s_store.count];
+        new_entry = true;
     } else {
         entry = &s_store.entries[WIFI_STORE_MAX - 1];
     }
 
-    if (entry == NULL) {
-        return ESP_ERR_NO_MEM;
+    bool changed = new_entry;   /* 新条目必须落盘 */
+    if (new_entry) {
+        strncpy(entry->ssid, ssid, sizeof(entry->ssid) - 1);
+        entry->ssid[sizeof(entry->ssid) - 1] = '\0';
+        entry->password[0] = '\0';   /* 覆盖最旧条目时先清掉它的旧密码 */
+        s_store.count++;
     }
-
-    strncpy(entry->ssid, ssid, sizeof(entry->ssid) - 1);
-    entry->ssid[sizeof(entry->ssid) - 1] = '\0';
     /* 空密码不覆盖: GOT_IP 后 s_last_password 已被 memset 清零,
      * 若掉线自动重连再次 GOT_IP, 会把空密码写回 NVS 导致下次无法自动连接.
      * (开放网络 pwd 本为空, 首次存 ssid 时 entry->password 也是空, 不受影响) */
     if (pwd[0] != '\0' || entry->password[0] == '\0') {
+        if (strncmp(entry->password, pwd, sizeof(entry->password)) != 0) {
+            changed = true;
+        }
         strncpy(entry->password, pwd, sizeof(entry->password) - 1);
         entry->password[sizeof(entry->password) - 1] = '\0';
     }
 
-    esp_err_t err = wifi_store_save();
-    if (err == ESP_OK) {
-        ESP_LOGI(TAG, "Saved WiFi credentials: %s", ssid);
+    esp_err_t err = ESP_OK;
+    if (changed) {
+        err = wifi_store_save_locked();
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Saved WiFi credentials: %s", ssid);
+        } else {
+            ESP_LOGE(TAG, "WiFi 凭据写入 NVS 失败: %s", esp_err_to_name(err));
+        }
+    } else {
+        /* 原实现每次 GOT_IP 都 nvs_set_blob+nvs_commit, 凭据没变也磨损 flash */
+        ESP_LOGI(TAG, "WiFi 凭据未变化, 跳过 NVS 写入: %s", ssid);
     }
+    wifi_store_unlock();
     return err;
 }
 
 esp_err_t wifi_clear_credentials(void)
 {
+    wifi_store_lock();
     nvs_handle_t handle;
     esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &handle);
     if (err != ESP_OK) {
+        wifi_store_unlock();
         return err;
     }
     err = nvs_erase_key(handle, NVS_KEY);
@@ -463,6 +503,7 @@ esp_err_t wifi_clear_credentials(void)
     }
     memset(&s_store, 0, sizeof(s_store));
     nvs_close(handle);
+    wifi_store_unlock();
     ESP_LOGI(TAG, "Cleared saved WiFi credentials");
     return err;
 }
@@ -473,14 +514,18 @@ bool wifi_load_password(const char *ssid, char *password, size_t password_len)
         return false;
     }
 
+    bool found = false;
+    wifi_store_lock();
     for (int i = 0; i < s_store.count && i < WIFI_STORE_MAX; i++) {
         if (strcmp(s_store.entries[i].ssid, ssid) == 0) {
             strncpy(password, s_store.entries[i].password, password_len - 1);
             password[password_len - 1] = '\0';
-            return true;
+            found = true;
+            break;
         }
     }
-    return false;
+    wifi_store_unlock();
+    return found;
 }
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
@@ -553,12 +598,22 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         s_connecting = false;
         s_manual_connect = false;
-        if (s_connected_ssid[0] != '\0') {
-            wifi_store_credentials(s_connected_ssid, s_last_password);
+        char ssid_buf[33] = {0};
+        char pwd_buf[65] = {0};
+        /* 在锁内把"当前 SSID + 本次密码"快照出来, 并清掉内存明文;
+         * NVS 写入放在锁外, 避免在 WiFi 事件任务里长时间持有凭据锁 */
+        wifi_store_lock();
+        strlcpy(ssid_buf, s_connected_ssid, sizeof(ssid_buf));
+        strlcpy(pwd_buf, s_last_password, sizeof(pwd_buf));
+        memset(s_last_password, 0, sizeof(s_last_password));
+        wifi_store_unlock();
+
+        if (ssid_buf[0] != '\0') {
             /* P0 安全: 持久化完成后立即清除内存中的明文密码, 缩小暴露面
              * (重连失败/掉线时 esp_wifi 内部仍持有凭证, 无需本备份) */
-            memset(s_last_password, 0, sizeof(s_last_password));
+            wifi_store_credentials(ssid_buf, pwd_buf);
         }
+        memset(pwd_buf, 0, sizeof(pwd_buf));
         time_sync_start();
         notify_ui(WIFI_UI_EVENT_GOT_IP, event_data);
     }
@@ -612,8 +667,10 @@ esp_err_t wifi_connect_ap(const char *ssid, const char *password)
     wifi_config.sta.pmf_cfg.capable = false;
     wifi_config.sta.pmf_cfg.required = false;
 
+    wifi_store_lock();
     strncpy(s_last_password, password ? password : "", sizeof(s_last_password) - 1);
     s_last_password[sizeof(s_last_password) - 1] = '\0';
+    wifi_store_unlock();
 
     esp_wifi_scan_stop();   /* 扫描过程中不允许改配置; 不在扫描时返回错误可忽略 */
 
@@ -671,6 +728,10 @@ const char *wifi_get_connected_ssid(void)
 void wifi_init(void)
 {
     esp_err_t ret;
+    /* 凭据锁必须最先创建: wifi_store_load() 及后续自动连接都要用它 */
+    if (s_store_mutex == NULL) {
+        s_store_mutex = xSemaphoreCreateMutex();
+    }
     /* P3.2: 所有 ESP_ERROR_CHECK 改为日志+降级. WiFi 子系统失败时 BLE/LVGL 仍可运行.
      * esp_netif_init() 在系统已启动时可能返回 ESP_ERR_INVALID_STATE, 此处视为可接受继续 */
     ret = esp_netif_init();
@@ -751,15 +812,21 @@ void wifi_init(void)
         ESP_LOGI(TAG, "国家码已设为 CN (允许 1-13 信道主动发射)");
     }
 
-    wifi_store_load();
+    wifi_store_entry_t first = {0};
+    wifi_store_lock();
+    wifi_store_load_locked();
+    if (s_store.count > 0) {
+        memcpy(&first, &s_store.entries[0], sizeof(first));
+    }
+    wifi_store_unlock();
 
     /* P2③: 存量设备升级后的自愈清理 —— 加密 blob 就绪后擦掉 nvs.net80211 里的
      * 历史明文凭据键(详见 wifi_purge_legacy_plaintext_creds 注释)。 */
     wifi_purge_legacy_plaintext_creds();
     /* 开机自动连接: 如果之前保存过至少一个 SSID, 用第一条立即发起连接.
      * 后续失败由 WIFI_EVENT_STA_DISCONNECTED 驱动的指数退避重连接管 (最多 10 次). */
-    if (s_store.count > 0 && s_store.entries[0].ssid[0] != '\0') {
-        wifi_store_entry_t *e = &s_store.entries[0];
+    if (first.ssid[0] != '\0') {
+        wifi_store_entry_t *e = &first;
         wifi_config_t cfg = {0};
         strlcpy((char *)cfg.sta.ssid, e->ssid, sizeof(cfg.sta.ssid));
         strlcpy((char *)cfg.sta.password, e->password, sizeof(cfg.sta.password));
@@ -773,7 +840,9 @@ void wifi_init(void)
             err = esp_wifi_connect();
             if (err == ESP_OK) {
                 s_connecting = true;
+                wifi_store_lock();
                 strlcpy(s_last_password, e->password, sizeof(s_last_password));
+                wifi_store_unlock();
                 ESP_LOGI(TAG, "开机自动连接: %s", e->ssid);
             } else {
                 ESP_LOGW(TAG, "开机自动连接 set_config 成功但 connect 失败: %s", esp_err_to_name(err));
