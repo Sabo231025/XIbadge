@@ -555,13 +555,22 @@ static void sd_monitor_task(void *arg)
             }
             fatfs_unlock();
             if (!alive) {
-                /* 卡疑似拔出: 卸载 VFS 等待重插(尚有打开句柄时本轮可能失败, 下轮重试) */
+                /* 卡疑似拔出: 卸载 VFS 等待重插。只有卸载真正成功才能清状态:
+                 * 仍有打开句柄时 esp_vfs_fat_sdcard_unmount() 会失败而 VFS 保持注册,
+                 * 此时若把 s_sd_mounted 置 false, 下一轮 sd_try_mount() 会一直返回
+                 * ESP_ERR_INVALID_STATE, 热插拔后再也挂不上。失败时保留挂载状态,
+                 * 下一轮重试(通常只是有任务恰好还开着文件, 很快会关闭)。 */
                 fatfs_lock();
-                esp_vfs_fat_sdcard_unmount(IMG_BASE_PATH, s_sd_card);
+                esp_err_t uerr = esp_vfs_fat_sdcard_unmount(IMG_BASE_PATH, s_sd_card);
                 fatfs_unlock();
-                s_sd_card = NULL;
-                s_sd_mounted = false;
-                ESP_LOGW(TA, "SD 卡探测失败, 已卸载等待重新插入");
+                if (uerr == ESP_OK) {
+                    s_sd_card = NULL;
+                    s_sd_mounted = false;
+                    ESP_LOGW(TA, "SD 卡探测失败, 已卸载等待重新插入");
+                } else {
+                    ESP_LOGW(TA, "SD 卡探测失败, 但卸载未成功(%s), 保留挂载状态下轮重试",
+                             esp_err_to_name(uerr));
+                }
             }
         } else {
             if (sd_try_mount()) {
@@ -632,19 +641,25 @@ void fatfs_init(void) {
 }
 
 void read_img(uint8_t *img_p){
+    if (img_p == NULL) return;
+    fatfs_lock();
     FILE *f = fopen(IMG_BASE_PATH "/img.bin", "r");
     if(f == NULL){
         ESP_LOGE(TA, "OPEN ERROR");
+        fatfs_unlock();
         return;
     }
     size_t size = fread(img_p,sizeof(uint8_t),129600 * 2,f);
     fclose(f);
+    fatfs_unlock();
     if(size != 0){
         ESP_LOGI(TA, "read success!");
     }
 }
 
-void fatfs_list_all_filenames(const char *dir_path, bool recursive) {
+/* 递归遍历的持锁版本: 由 fatfs_list_all_filenames() 在入口取锁后调用,
+ * 递归调用自身以避开"对非递归互斥量重复加锁"造成的死锁。 */
+static void list_all_filenames_locked(const char *dir_path, bool recursive) {
     DIR *dir = opendir(dir_path);
     if (dir == NULL) {
         ESP_LOGE(TA, "无法打开目录: %s", dir_path);
@@ -660,7 +675,7 @@ void fatfs_list_all_filenames(const char *dir_path, bool recursive) {
         struct stat file_stat;
         if (stat(full_path, &file_stat) == 0 && S_ISDIR(file_stat.st_mode)) {
             if (recursive) {
-                fatfs_list_all_filenames(full_path, recursive);
+                list_all_filenames_locked(full_path, recursive);
             }
         }
         else if (stat(full_path, &file_stat) == 0 && S_ISREG(file_stat.st_mode)) {
@@ -670,6 +685,12 @@ void fatfs_list_all_filenames(const char *dir_path, bool recursive) {
     closedir(dir);
 }
 
+void fatfs_list_all_filenames(const char *dir_path, bool recursive) {
+    fatfs_lock();
+    list_all_filenames_locked(dir_path, recursive);
+    fatfs_unlock();
+}
+
 /* ---- 媒体资产清单 (排查"刷卡无声/换图失败"用) ----
  * 打印 /sdcard 根下所有 .wav / .gif / .jpg / .png 及其大小。
  * 目的: 一眼看出 nfc_map.txt 里引用的文件名到底在不在卡上 ——
@@ -677,9 +698,11 @@ void fatfs_list_all_filenames(const char *dir_path, bool recursive) {
  *       换图路径更是会直接静默失败, 不打印清单很难判断是"软件坏"还是"没拷文件"。 */
 void fatfs_list_media_assets(void)
 {
+    fatfs_lock();
     DIR *dir = opendir(IMG_BASE_PATH);
     if (dir == NULL) {
         ESP_LOGE(TA, "媒体清单: 无法打开目录 %s (SD 卡未挂载?)", IMG_BASE_PATH);
+        fatfs_unlock();
         return;
     }
     static const char *exts[] = { ".wav", ".gif", ".jpg", ".jpeg", ".png" };
@@ -705,14 +728,17 @@ void fatfs_list_media_assets(void)
         }
     }
     closedir(dir);
+    fatfs_unlock();
     ESP_LOGI(TA, "媒体清单统计: wav=%d gif=%d jpg/jpeg=%d png=%d",
              counts[0], counts[1], counts[2] + counts[3], counts[4]);
 }
 
 void fatfs_remove_nullData(const char *dir_path) {
+    fatfs_lock();
     DIR *dir = opendir(dir_path);
     if (dir == NULL) {
         ESP_LOGE(TA, "无法打开目录: %s", dir_path);
+        fatfs_unlock();
         return;
     }
     struct dirent *entry;
@@ -723,7 +749,11 @@ void fatfs_remove_nullData(const char *dir_path) {
         char full_path[512];
         snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, (char*)entry->d_name);
         struct stat file_stat;
-        stat(full_path, &file_stat);
+        /* 必须先判断 stat 成功: 失败时 file_stat 是未初始化栈内存, 其 st_size
+         * 可能是任意值, 会把非空文件误删(或漏删)。 */
+        if (stat(full_path, &file_stat) != 0) {
+            continue;
+        }
         if((int)file_stat.st_size == 0){
             remove(full_path);
             ESP_LOGE(TA, "删除文件: %s", full_path);
@@ -731,12 +761,15 @@ void fatfs_remove_nullData(const char *dir_path) {
         
     }
     closedir(dir);
+    fatfs_unlock();
 }
 
 void fatfs_remove_allData(const char *dir_path) {
+    fatfs_lock();
     DIR *dir = opendir(dir_path);
     if (dir == NULL) {
         ESP_LOGE(TA, "无法打开目录: %s", dir_path);
+        fatfs_unlock();
         return;
     }
     struct dirent *entry;
@@ -747,14 +780,19 @@ void fatfs_remove_allData(const char *dir_path) {
         char full_path[512];
         snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, (char*)entry->d_name);
         struct stat file_stat;
-        stat(full_path, &file_stat);
+        if (stat(full_path, &file_stat) != 0) {
+            continue;
+        }
         remove(full_path);
         ESP_LOGE(TA, "删除文件: %s", full_path);
     }
     closedir(dir);
+    fatfs_unlock();
 }
 
-bool fats_img_isOK(char *img_path)
+/* 假定调用方已持 s_fs_mutex 的版本: 供 fat_get_all_img_names() 在整段遍历
+ * 已持锁的情况下复用, 避免对非递归互斥量重复加锁。 */
+static bool fats_img_isOK_locked(const char *img_path)
 {
     struct stat file_stat;
     if (img_path == NULL || stat(img_path, &file_stat) != 0 ||
@@ -763,22 +801,27 @@ bool fats_img_isOK(char *img_path)
     }
 
     uint8_t hdr[2];
-    fatfs_lock();
     FILE *f = fopen(img_path, "rb");
     if (f == NULL) {
-        fatfs_unlock();
         return false;
     }
 
     errno = 0;
     size_t n = fread(hdr, 1, sizeof(hdr), f);
     fclose(f);
-    fatfs_unlock();
 
     if (n != sizeof(hdr)) {
         return false;
     }
     return hdr[0] == 0xFF && hdr[1] == 0xD8;
+}
+
+bool fats_img_isOK(char *img_path)
+{
+    fatfs_lock();
+    bool ok = fats_img_isOK_locked(img_path);
+    fatfs_unlock();
+    return ok;
 }
 
 esp_err_t fatfs_write_file(const char *path, const uint8_t *data, size_t len)
@@ -1023,23 +1066,43 @@ done:
 }
 
 void test_readimg(char *imgpath,uint16_t size){
+    if (imgpath == NULL || size == 0) {
+        return;
+    }
+    fatfs_lock();
     FILE *f = fopen(imgpath, "r");
     if(f == NULL){
-        ESP_LOGE(TA, "OPEN ERROR");
+        ESP_LOGE(TA, "OPEN ERROR: %s", imgpath);
+        fatfs_unlock();
+        return;
     }
     uint8_t *head = malloc(size);
-    fread(head,sizeof(uint8_t),size,f);
-    for(int i = 0;i<size;i++){
-        printf("%x ",*(head + i));
+    if (head == NULL) {
+        fclose(f);
+        fatfs_unlock();
+        return;
+    }
+    size_t n = fread(head,sizeof(uint8_t),size,f);
+    fclose(f);
+    fatfs_unlock();
+    /* 只打印真正读到的字节: 原实现按调用方给的 size 遍历, 短文件会读未初始化堆内存 */
+    for(size_t i = 0;i<n;i++){
+        printf("%x ",head[i]);
     }
     printf("\n");
+    free(head);
 }
 
 uint8_t fat_get_all_img_names(char names[][FAT_IMG_NAME_LEN], uint8_t max_count)
 {
     uint8_t count = 0;
+    /* 相册/壁纸热路径: 被 UI、BLE、壁纸等多个任务并发调用, 必须与图传/视频/GIF
+     * 的卷访问串行化, 否则会在挂载/卸载切换时踩到已释放的 VFS 状态。
+     * 整段遍历持锁, 内部改用 fats_img_isOK_locked() 避免重入死锁。 */
+    fatfs_lock();
     DIR *dir = opendir(IMG_BASE_PATH);
     if (dir == NULL) {
+        fatfs_unlock();
         return 0;
     }
 
@@ -1060,7 +1123,7 @@ uint8_t fat_get_all_img_names(char names[][FAT_IMG_NAME_LEN], uint8_t max_count)
 
         char full_path[512];
         snprintf(full_path, sizeof(full_path), IMG_BASE_PATH "/%s", entry->d_name);
-        if (!fats_img_isOK(full_path)) {
+        if (!fats_img_isOK_locked(full_path)) {
             continue;
         }
 
@@ -1068,6 +1131,7 @@ uint8_t fat_get_all_img_names(char names[][FAT_IMG_NAME_LEN], uint8_t max_count)
         count++;
     }
     closedir(dir);
+    fatfs_unlock();
     return count;
 }
 
