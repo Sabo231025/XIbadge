@@ -944,11 +944,16 @@ static esp_err_t ndef_read_locked(uint8_t *msg_buf, uint16_t *msg_len_out)
             if (tlv_idx >= 16) break;   /* 累加越页, 防回绕死循环 */
         }
     }
+    uint8_t next_page = 5;   /* NDEF 数据续读页: 页 4 分支从页 5 起, 页 5 回退分支从页 6 起 */
     if (tlv_idx >= 16) {
         /* 需要读更多页寻找 NDEF TLV, 简化处理: 读页 5 */
         if (ntag_read_page_locked(5, page_buf) != ESP_OK) return ESP_FAIL;
         if (page_buf[0] != 0x03) return ESP_ERR_NOT_FOUND;
-        tlv_idx = 0;
+        /* P2-18: 回退分支必须跳过本页第 0 字节的 0x03 标签, 否则会把标签值
+         * 当成长度(得到 3), 且从 start=1 起收集, 交给 ndef_parse_message 必然
+         * 解析失败; 同时续读页应顺延到页 6, 原硬编码 5 会重复读本页。 */
+        tlv_idx = 1;
+        next_page = 6;
     } else {
         tlv_idx++;  /* 跳过 0x03 标签 */
         if (tlv_idx >= 16) {
@@ -985,8 +990,7 @@ static esp_err_t ndef_read_locked(uint8_t *msg_buf, uint16_t *msg_len_out)
         memcpy(msg_buf, &page_buf[start], copy);
         collected = copy;
     }
-    /* 如果不够, 继续读后续页 */
-    uint8_t next_page = 5;
+    /* 如果不够, 继续读后续页 (起始页见上方 next_page) */
     while (collected < ndef_len && next_page < 40) {
         uint8_t pbuf[16] = {0};
         if (ntag_read_page_locked(next_page, pbuf) != ESP_OK) break;
