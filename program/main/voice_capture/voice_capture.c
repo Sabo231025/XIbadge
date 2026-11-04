@@ -329,6 +329,63 @@ static void voice_playback_task(void *arg)
     }
 }
 
+/* ---------------- 下行首包解析 (调用方需持 s_rx_asm_mux) ---------------- */
+
+/* 判断一段数据是否“像”新 VA 首包。
+ * P2-32: 重组进行中要靠它区分“续传 PCM”与“新一轮 TTS 首包”; 三重校验
+ * (帧头 + 总长范围 + 4 字节对齐)把 PCM 中恰好出现 0x56 0x41 的误判概率降到极低。 */
+static bool va_header_plausible(const uint8_t *data, size_t len)
+{
+    if (len < VOICE_HDR_SIZE || data[0] != 'V' || data[1] != 'A') {
+        return false;
+    }
+    const voice_hdr_t *h = (const voice_hdr_t *)data;
+    return h->total_len > 0 && h->total_len <= VOICE_RX_BUF_CAP && (h->total_len % 4) == 0;
+}
+
+/* 开启(或重启)一轮下行重组: 校验头 -> 释放旧缓冲 -> 分配 -> 拷首包 PCM ->
+ * 启动超时定时器。返回 false 表示本包不可用, 调用方直接放弃。 */
+static bool voice_downlink_begin(const uint8_t *data, size_t len)
+{
+    if (len < VOICE_HDR_SIZE) {
+        ESP_LOGE(TAG, "下行首包过短(%u)", (unsigned)len);
+        return false;
+    }
+    if (data[0] != 'V' || data[1] != 'A') {
+        ESP_LOGE(TAG, "下行非 VA 帧头");
+        return false;
+    }
+    const voice_hdr_t *h = (const voice_hdr_t *)data;
+    if (h->total_len == 0 || h->total_len > VOICE_RX_BUF_CAP) {
+        ESP_LOGE(TAG, "下行长度异常 %u", (unsigned)h->total_len);
+        return false;
+    }
+
+    if (s_rx_asm.buf) free(s_rx_asm.buf);
+    s_rx_asm.buf = NULL;
+    s_rx_asm.active = false;
+    s_rx_asm.total = 0;
+    s_rx_asm.got = 0;
+
+    uint8_t *nb = (uint8_t *)vc_malloc(h->total_len);
+    if (!nb) {
+        ESP_LOGE(TAG, "下行缓冲分配失败");
+        return false;
+    }
+    s_rx_asm.buf    = nb;
+    s_rx_asm.total  = h->total_len;
+    s_rx_asm.got    = 0;
+    s_rx_asm.active = true;
+    rx_asm_timer_start();   /* P3.2: 首包启动重组超时 */
+
+    size_t pcm_in_first = len - VOICE_HDR_SIZE;
+    if (pcm_in_first > s_rx_asm.total) pcm_in_first = s_rx_asm.total;
+    memcpy(s_rx_asm.buf, data + VOICE_HDR_SIZE, pcm_in_first);
+    s_rx_asm.got = (uint32_t)pcm_in_first;
+    ESP_LOGI(TAG, "下行开始: 总 %u 字节, 首包 PCM %u", (unsigned)s_rx_asm.total, (unsigned)pcm_in_first);
+    return true;
+}
+
 /* BLE 写回调: 重组 VA 帧, 满帧后投递播放队列。
  * 全程持有 s_rx_asm_mux, 与 10s 超时回调互斥(详见锁定义处注释)。 */
 static void voice_downlink_rx(const uint8_t *data, size_t len)
@@ -337,41 +394,28 @@ static void voice_downlink_rx(const uint8_t *data, size_t len)
     rx_asm_lock();
 
     if (!s_rx_asm.active) {
-        if (len < VOICE_HDR_SIZE) {
-            ESP_LOGE(TAG, "下行首包过短(%u)", (unsigned)len);
+        if (!voice_downlink_begin(data, len)) {
             rx_asm_unlock();
             return;
         }
-        if (data[0] != 'V' || data[1] != 'A') {
-            ESP_LOGE(TAG, "下行非 VA 帧头");
+    } else if (va_header_plausible(data, len)) {
+        /* P2-32: 重组进行中又收到合法 VA 首包 —— 多轮 TTS 时新一段的开始。
+         * 旧实现把它当成上一轮续传: 10 字节头混进 PCM 播成杂音, 旧段未满时
+         * 新音频被静默丢弃。这里丢弃旧残包并重开一轮。 */
+        ESP_LOGW(TAG, "下行重组中收到新 VA 首包, 丢弃旧缓冲(已收 %u/%u)",
+                 (unsigned)s_rx_asm.got, (unsigned)s_rx_asm.total);
+        if (!voice_downlink_begin(data, len)) {
             rx_asm_unlock();
             return;
         }
-        const voice_hdr_t *h = (const voice_hdr_t *)data;
-        if (h->total_len == 0 || h->total_len > VOICE_RX_BUF_CAP) {
-            ESP_LOGE(TAG, "下行长度异常 %u", (unsigned)h->total_len);
-            rx_asm_unlock();
-            return;
-        }
-        if (s_rx_asm.buf) free(s_rx_asm.buf);
-        s_rx_asm.buf = (uint8_t *)vc_malloc(h->total_len);
-        if (!s_rx_asm.buf) {
-            ESP_LOGE(TAG, "下行缓冲分配失败");
-            memset(&s_rx_asm, 0, sizeof(s_rx_asm));
-            rx_asm_unlock();
-            return;
-        }
-        s_rx_asm.total  = h->total_len;
-        s_rx_asm.got    = 0;
-        s_rx_asm.active = true;
-        rx_asm_timer_start();   /* P3.2: 首包启动重组超时 */
-        size_t pcm_in_first = len - VOICE_HDR_SIZE;
-        if (pcm_in_first > s_rx_asm.total) pcm_in_first = s_rx_asm.total;
-        memcpy(s_rx_asm.buf, data + VOICE_HDR_SIZE, pcm_in_first);
-        s_rx_asm.got = (uint32_t)pcm_in_first;
-        ESP_LOGI(TAG, "下行开始: 总 %u 字节, 首包 PCM %u", (unsigned)s_rx_asm.total, (unsigned)pcm_in_first);
     } else {
         size_t remain = s_rx_asm.total - s_rx_asm.got;
+        if (len > remain) {
+            /* 超出声明总长: 不静默截断, 打日志便于定位 APP 分片错误;
+             * 已收前缀仍保留, 让本段照常完成, 避免整段音频因尾部越界被丢。 */
+            ESP_LOGW(TAG, "下行续传超出总长 %u 字节, 已截断(已收 %u/%u)",
+                     (unsigned)(len - remain), (unsigned)s_rx_asm.got, (unsigned)s_rx_asm.total);
+        }
         size_t copy = (len > remain) ? remain : len;
         memcpy(s_rx_asm.buf + s_rx_asm.got, data, copy);
         s_rx_asm.got += (uint32_t)copy;
