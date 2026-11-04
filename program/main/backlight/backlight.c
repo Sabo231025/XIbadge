@@ -161,6 +161,22 @@ void backlight_set_percent(uint8_t percent)
     backlight_mark_activity();
 }
 
+/* P2-30: 只改运行态并立即应用, 不写 NVS —— 供设置页滑块拖动过程使用,
+ * 避免一次拖动产生几十上百次 flash 写。松手后由调用方调 backlight_set_percent()
+ * 持久化一次。 */
+void backlight_apply_percent(uint8_t percent)
+{
+    if (percent < 1)   percent = 1;
+    if (percent > 100) percent = 100;
+    s_active_pct = percent;
+    if (s_forced_off) {
+        return;   /* 关机序列已锁存熄灭, 拖动不得重新点亮 */
+    }
+    s_cur_state = 2;
+    bl_apply(s_active_pct);
+    backlight_mark_activity();   /* 刷新活动时间戳, 重置空闲计时 */
+}
+
 uint8_t backlight_get_percent(void)
 {
     return s_active_pct;
@@ -178,7 +194,9 @@ void backlight_off_for_sleep(void)
     ledc_stop(BL_LEDC_MODE, BL_LEDC_CH, 0);
 }
 
-void backlight_set_idle_thresholds(uint32_t dim_ms, uint32_t off_ms, uint8_t dim_pct)
+/* P2-30: 只更新运行态阈值, 不写 NVS(滑块拖动过程用); 松手后由
+ * backlight_set_idle_thresholds() 持久化一次。 */
+void backlight_apply_idle_thresholds(uint32_t dim_ms, uint32_t off_ms, uint8_t dim_pct)
 {
     if (dim_ms < 1000) dim_ms = 1000;
     if (off_ms <= dim_ms) off_ms = dim_ms + 1000;
@@ -187,12 +205,17 @@ void backlight_set_idle_thresholds(uint32_t dim_ms, uint32_t off_ms, uint8_t dim
     s_dim_after_ms = dim_ms;
     s_off_after_ms = off_ms;
     s_dim_pct = dim_pct;
+}
+
+void backlight_set_idle_thresholds(uint32_t dim_ms, uint32_t off_ms, uint8_t dim_pct)
+{
+    backlight_apply_idle_thresholds(dim_ms, off_ms, dim_pct);
     /* 阈值持久化(秒), 重启后 bl_load_prefs 恢复 */
     nvs_handle_t h;
     if (nvs_open("config", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_i32(h, "bl_dim_s", (int32_t)(dim_ms / 1000));
-        nvs_set_i32(h, "bl_off_s", (int32_t)(off_ms / 1000));
-        nvs_set_i32(h, "bl_dim_pct", (int32_t)dim_pct);
+        nvs_set_i32(h, "bl_dim_s", (int32_t)(s_dim_after_ms / 1000));
+        nvs_set_i32(h, "bl_off_s", (int32_t)(s_off_after_ms / 1000));
+        nvs_set_i32(h, "bl_dim_pct", (int32_t)s_dim_pct);
         nvs_commit(h);
         nvs_close(h);
     }

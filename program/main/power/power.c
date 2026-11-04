@@ -186,15 +186,22 @@ esp_sleep_wakeup_cause_t power_get_wakeup_cause(void)
     return esp_sleep_get_wakeup_cause();
 }
 
-void power_set_idle_sleep(uint32_t minutes)
+/* P2-30: 只更新运行态, 不写 NVS(设置页滑块拖动过程用);
+ * 松手后由 power_set_idle_sleep() 持久化一次。 */
+void power_apply_idle_sleep(uint32_t minutes)
 {
     if (minutes < 1) minutes = 1;
     if (minutes > 720) minutes = 720;
     s_idle_sleep_ms = minutes * 60 * 1000;
+}
+
+void power_set_idle_sleep(uint32_t minutes)
+{
+    power_apply_idle_sleep(minutes);
     /* 持久化: APP 配置服务 cmd 12 下发后重启恢复 */
     nvs_handle_t h;
     if (nvs_open("config", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_i32(h, "sleep_min", (int32_t)minutes);
+        nvs_set_i32(h, "sleep_min", (int32_t)(s_idle_sleep_ms / 60000));
         nvs_commit(h);
         nvs_close(h);
     }

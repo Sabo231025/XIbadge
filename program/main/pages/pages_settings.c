@@ -74,39 +74,53 @@ static void settings_apply_defaults(void)
     settings_nvs_set_u16("beep_vol", 50);
 }
 
+/* P2-30: 滑块拖动中每档都触发 VALUE_CHANGED, 松手时再发 RELEASED/PRESS_LOST。
+ * 拖动过程只实时应用(不写 NVS), 松手才持久化一次, 避免一次拖动几十上百次 flash 写。 */
 static void settings_bright_cb(lv_event_t *e)
 {
-    LV_UNUSED(e);
     int v = lv_slider_get_value(settings_bright_slider);
-    backlight_set_percent((uint8_t)v);
     lv_label_set_text_fmt(settings_bright_val, "%d%%", v);
+    if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) {
+        backlight_apply_percent((uint8_t)v);
+    } else {
+        backlight_set_percent((uint8_t)v);   /* 松开: 应用并持久化一次 */
+    }
 }
 
 static void settings_idle_cb(lv_event_t *e)
 {
-    LV_UNUSED(e);
     int v = lv_slider_get_value(settings_idle_slider);
-    backlight_set_idle_thresholds((uint32_t)v * 1000 / 2, (uint32_t)v * 1000, 20);
-    settings_nvs_set_u16("idle_off", (uint16_t)v);
+    uint32_t dim_ms = (uint32_t)v * 1000 / 2;
+    uint32_t off_ms = (uint32_t)v * 1000;
     lv_label_set_text_fmt(settings_idle_val, "%d 秒", v);
+    if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) {
+        backlight_apply_idle_thresholds(dim_ms, off_ms, 20);
+    } else {
+        backlight_set_idle_thresholds(dim_ms, off_ms, 20);   /* 松开: 持久化一次 */
+        settings_nvs_set_u16("idle_off", (uint16_t)v);
+    }
 }
 
 static void settings_sleep_cb(lv_event_t *e)
 {
-    LV_UNUSED(e);
     int v = lv_slider_get_value(settings_sleep_slider);
-    power_set_idle_sleep((uint32_t)v);
-    settings_nvs_set_u16("sleep_min", (uint16_t)v);
     lv_label_set_text_fmt(settings_sleep_val, "%d 分钟", v);
+    if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) {
+        power_apply_idle_sleep((uint32_t)v);
+    } else {
+        power_set_idle_sleep((uint32_t)v);   /* 松开: 持久化一次(config 命名空间) */
+        settings_nvs_set_u16("sleep_min", (uint16_t)v);
+    }
 }
 
 static void settings_vol_cb(lv_event_t *e)
 {
-    LV_UNUSED(e);
     int v = lv_slider_get_value(settings_vol_slider);
-    settings_nvs_set_u16("beep_vol", (uint16_t)v);
-    audio_set_beep_volume((uint8_t)v);   /* 同步 audio.c 音量缓存, 播放路径不再读 NVS */
     lv_label_set_text_fmt(settings_vol_val, "%d%%", v);
+    audio_set_beep_volume((uint8_t)v);   /* 内存缓存, 拖动中即时生效 */
+    if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) {
+        settings_nvs_set_u16("beep_vol", (uint16_t)v);   /* 松开: 持久化一次 */
+    }
 }
 
 static void settings_beep_test_cb(lv_event_t *e)
@@ -199,7 +213,9 @@ static void settings_row(lv_obj_t *parent, const char *label,
     lv_obj_set_flex_grow(slider, 1);
     lv_slider_set_range(slider, min, max);
     lv_slider_set_value(slider, val, LV_ANIM_OFF);
-    lv_obj_add_event_cb(slider, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    /* P2-30: VALUE_CHANGED=拖动中实时应用; RELEASED/PRESS_LOST=松手后持久化 */
+    lv_obj_add_event_cb(slider, cb,
+                        LV_EVENT_VALUE_CHANGED | LV_EVENT_RELEASED | LV_EVENT_PRESS_LOST, NULL);
 
     lv_obj_t *val_w = lv_label_create(row);
     lv_label_set_text(val_w, "");

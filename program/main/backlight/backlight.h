@@ -20,6 +20,14 @@ void backlight_init(void);
  */
 void backlight_set_percent(uint8_t percent);
 
+/**
+ * @brief 只应用激活亮度, 不写 NVS (P2-30: 设置页滑块拖动过程用)
+ * @param percent 1..100（0 视为 1）
+ *
+ * 拖动中每档调用一次仅改 LEDC 占空比; 松手后再调 backlight_set_percent() 持久化一次。
+ */
+void backlight_apply_percent(uint8_t percent);
+
 /** @brief 读取当前激活亮度 (1..100) */
 uint8_t backlight_get_percent(void);
 
@@ -45,6 +53,13 @@ int64_t backlight_get_last_activity_us(void);
  * @param dim_pct  调光时的亮度百分比 (1..100)
  */
 void backlight_set_idle_thresholds(uint32_t dim_ms, uint32_t off_ms, uint8_t dim_pct);
+
+/**
+ * @brief 只更新运行态空闲策略, 不写 NVS (P2-30: 滑块拖动过程用)
+ *
+ * 松手后由调用方调 backlight_set_idle_thresholds() 持久化一次。
+ */
+void backlight_apply_idle_thresholds(uint32_t dim_ms, uint32_t off_ms, uint8_t dim_pct);
 
 /**
  * @brief 关机/深睡前强制关闭背光（不持久化亮度，不可被空闲定时器/活动回调重新点亮）

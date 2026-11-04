@@ -24,6 +24,13 @@ void power_enter_deep_sleep(void);
 /** @brief 配置闲置多少分钟后自动深度睡眠(默认 5, 最少 1) */
 void power_set_idle_sleep(uint32_t minutes);
 
+/**
+ * @brief 只更新运行态闲置睡眠时长, 不写 NVS (P2-30: 滑块拖动过程用)
+ *
+ * 松手后由调用方调 power_set_idle_sleep() 持久化一次。
+ */
+void power_apply_idle_sleep(uint32_t minutes);
+
 /** @brief 开关"长按 KEY 睡眠"功能 */
 void power_set_long_press_enabled(bool en);
 
