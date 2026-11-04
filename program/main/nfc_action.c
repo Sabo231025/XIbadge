@@ -66,7 +66,7 @@ typedef enum {
 
 /* ---------- 快照缓冲区尺寸 ---------- */
 #define SNAPSHOT_IMG_LEN     48
-#define SNAPSHOT_CAROUSEL_LEN 320   /* 与解析侧 pipebuf[320] 对齐, 长轮播不再截断 */
+#define SNAPSHOT_CAROUSEL_LEN 512   /* P2-34: 与解析侧 pipebuf/保存行统一为 512, 长轮播不再被 255/320 截断 */
 #define SNAPSHOT_VIDEO_LEN   96
 #define SNAPSHOT_CHAIN_LEN   512   /* 与解析侧 line[512] 对齐, 长 CHAIN 不再截断 */
 #define SNAPSHOT_AUDIO_LEN   48
@@ -931,7 +931,7 @@ static esp_err_t parse_map_file(void)
             char *rest = comma1 + 1;
             *comma1 = ',';
             char *comma2 = strchr(rest, ',');
-            char pipebuf[320];
+            char pipebuf[SNAPSHOT_CAROUSEL_LEN];   /* P2-34: 与快照/保存统一 512 */
             if (comma2) {
                 size_t pplen = (size_t)(comma2 - rest);
                 if (pplen >= sizeof(pipebuf)) pplen = sizeof(pipebuf) - 1;
@@ -1235,9 +1235,11 @@ static void execute_action(const nfc_action_t *a)
 static void execute_carousel(const nfc_action_t *a, const char *hex)
 {
     if (!a || !a->carousel_images) return;
-    char buf[256];
-    strncpy(buf, a->carousel_images, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
+    /* P2-34: 快照上游上限已统一到 512; 本地拷贝必须同宽, 否则超过 255 的
+     * 后续图片会被静默丢弃(表现为轮播只在前几张之间切换)。 */
+    char buf[SNAPSHOT_CAROUSEL_LEN + 1];
+    strncpy(buf, a->carousel_images, SNAPSHOT_CAROUSEL_LEN);
+    buf[SNAPSHOT_CAROUSEL_LEN] = '\0';
     char *parts[32];
     int n = split_pipe(buf, parts, 32);
     if (n == 0) return;
@@ -1267,9 +1269,9 @@ static void execute_random(const nfc_action_t *a, const char *hex)
 {
     (void)hex;
     if (!a || !a->carousel_images) return;
-    char buf[256];
-    strncpy(buf, a->carousel_images, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
+    char buf[SNAPSHOT_CAROUSEL_LEN + 1];   /* P2-34: 同 CAROUSEL, 不再 255 截断 */
+    strncpy(buf, a->carousel_images, SNAPSHOT_CAROUSEL_LEN);
+    buf[SNAPSHOT_CAROUSEL_LEN] = '\0';
     char *parts[32];
     int nparts = split_pipe(buf, parts, 32);
     if (nparts == 0) return;
@@ -2062,8 +2064,10 @@ static const char *out_num(int v, char *buf, size_t buf_size)
 }
 
 /* 将一条规则序列化为一行文本 — N2 扩展: 支持 7 规则 + 10 字段 (含 AUDIO/BRIGHT/STAY/JUMP)
- * 注意: WH 规则 WHEN 的 img_night / hh1-hh2 与 WHEN/RANDOM/CHAIN 头部单独拼接 */
-static void serialize_rule(const nfc_action_t *a, char *out, size_t out_size)
+ * 注意: WH 规则 WHEN 的 img_night / hh1-hh2 与 WHEN/RANDOM/CHAIN 头部单独拼接
+ * P2-34: 返回 false 表示该行超出 out_size(会被 snprintf 截断)。调用方必须据此
+ * 拒绝落盘 —— 旧实现静默写半行, 重新加载时整条规则损坏或丢字段。 */
+static bool serialize_rule(const nfc_action_t *a, char *out, size_t out_size)
 {
     /* 公共尾部字段 7-10 (第 6 字段是 video_file), 缺省为空字符串或 -1 输出 "" */
     const char *aud  = a->audio_file ? a->audio_file : "";
@@ -2071,9 +2075,10 @@ static void serialize_rule(const nfc_action_t *a, char *out, size_t out_size)
     char nb1[16], nb2[16];
     const char *br_str   = (a->brightness >= 0) ? out_num(a->brightness, nb1, sizeof(nb1)) : "";
     const char *stay_str = (a->stay_ms    >= 0) ? out_num(a->stay_ms,    nb2, sizeof(nb2)) : "";
+    int n = -1;
 
     if (a->type == RULE_NORMAL) {
-        snprintf(out, out_size, "%s,%s,%d,%s,%d,%s,%s,%s,%s,%s",
+        n = snprintf(out, out_size, "%s,%s,%d,%s,%d,%s,%s,%s,%s,%s",
                  a->uid_hex ? a->uid_hex : "",
                  a->image ? a->image : "",
                  a->sound ? 1 : 0,
@@ -2082,7 +2087,7 @@ static void serialize_rule(const nfc_action_t *a, char *out, size_t out_size)
                  a->video_file ? a->video_file : "",
                  aud, br_str, stay_str, jump);
     } else if (a->type == RULE_COUNT) {
-        snprintf(out, out_size, "COUNT:%s:%d,%s,%d,%s,%d,%s,%s,%s,%s,%s",
+        n = snprintf(out, out_size, "COUNT:%s:%d,%s,%d,%s,%d,%s,%s,%s,%s,%s",
                  a->uid_hex ? a->uid_hex : "",
                  a->count_target,
                  a->image ? a->image : "",
@@ -2092,7 +2097,7 @@ static void serialize_rule(const nfc_action_t *a, char *out, size_t out_size)
                  a->video_file ? a->video_file : "",
                  aud, br_str, stay_str, jump);
     } else if (a->type == RULE_COMBO) {
-        snprintf(out, out_size, "COMBO:%s+%s,%s,%d,%s,%d,%s,%s,%s,%s,%s",
+        n = snprintf(out, out_size, "COMBO:%s+%s,%s,%d,%s,%d,%s,%s,%s,%s,%s",
                  a->uid_hex ? a->uid_hex : "",
                  a->uid_hex2 ? a->uid_hex2 : "",
                  a->image ? a->image : "",
@@ -2102,7 +2107,7 @@ static void serialize_rule(const nfc_action_t *a, char *out, size_t out_size)
                  a->video_file ? a->video_file : "",
                  aud, br_str, stay_str, jump);
     } else if (a->type == RULE_CAROUSEL) {
-        snprintf(out, out_size, "CAROUSEL:%s,%s,%d,%s,%d,%s,%s,%s,%s,%s",
+        n = snprintf(out, out_size, "CAROUSEL:%s,%s,%d,%s,%d,%s,%s,%s,%s,%s",
                  a->uid_hex ? a->uid_hex : "",
                  a->carousel_images ? a->carousel_images : "",
                  a->sound ? 1 : 0,
@@ -2111,7 +2116,7 @@ static void serialize_rule(const nfc_action_t *a, char *out, size_t out_size)
                  a->video_file ? a->video_file : "",
                  aud, br_str, stay_str, jump);
     } else if (a->type == RULE_RANDOM) {
-        snprintf(out, out_size, "RANDOM:%s,%s,%d,%s,%d,%s,%s,%s,%s,%s",
+        n = snprintf(out, out_size, "RANDOM:%s,%s,%d,%s,%d,%s,%s,%s,%s,%s",
                  a->uid_hex ? a->uid_hex : "",
                  a->carousel_images ? a->carousel_images : "",
                  a->sound ? 1 : 0,
@@ -2128,7 +2133,7 @@ static void serialize_rule(const nfc_action_t *a, char *out, size_t out_size)
         } else {
             hh[0] = '\0';
         }
-        snprintf(out, out_size, "WHEN:%s,%s,%s,%s,%d,%s,%d,%s,%s,%s,%s,%s",
+        n = snprintf(out, out_size, "WHEN:%s,%s,%s,%s,%d,%s,%d,%s,%s,%s,%s,%s",
                  a->uid_hex ? a->uid_hex : "",
                  hh,
                  a->image ? a->image : "",
@@ -2140,15 +2145,37 @@ static void serialize_rule(const nfc_action_t *a, char *out, size_t out_size)
                  aud, br_str, stay_str, jump);
     } else if (a->type == RULE_CHAIN) {
         /* CHAIN 只有 2 个头部: UID,chain_seq; 扩展字段无法使用, 仍输出 9 字段占位 */
-        snprintf(out, out_size, "CHAIN:%s,%s",
+        n = snprintf(out, out_size, "CHAIN:%s,%s",
                  a->uid_hex ? a->uid_hex : "",
                  a->chain_seq ? a->chain_seq : "");
     }
+    return (n >= 0 && (size_t)n < out_size);
 }
 
 /* 将整个映射表写回文件 */
 static esp_err_t save_map_file(void)
 {
+    /* P2-34: 落盘前先预检。解析侧用 fgets(line[512]), 任何序列化后 ≥512B 的行
+     * 都会在下一次加载时被截成两行/丢字段; 旧实现用 384B 缓冲直接 snprintf,
+     * 更早就会静默写半行。这里在打开文件(会 truncate)之前就拒绝, 原文件不动。 */
+    {
+        char probe[512];
+        int too_long = -1;
+        action_lock();
+        for (int i = 0; i < s_nactions; i++) {
+            if (!serialize_rule(&s_actions[i], probe, sizeof(probe))) {
+                too_long = i;
+                break;
+            }
+        }
+        action_unlock();
+        if (too_long >= 0) {
+            ESP_LOGE(TAG, "第 %d 条规则序列化超过 %u 字节(解析侧行上限), 本次未写 %s",
+                     too_long, (unsigned)sizeof(probe), NFC_MAP_PATH);
+            return ESP_ERR_INVALID_SIZE;
+        }
+    }
+
     /* P1-13: 写映射文件必须持 fatfs_lock。锁顺序固定为 fatfs → action:
      * 先拿 fatfs, 再在序列化循环里短暂持 action 读快照(只 snprintf/fputs, 无 LVGL/NVS),
      * 循环结束后立刻放 action, 真正的落盘(fclose)只占 fatfs 锁。
@@ -2170,8 +2197,8 @@ static esp_err_t save_map_file(void)
     }
     action_lock();
     for (int i = 0; ok && i < s_nactions; i++) {
-        char line[384];
-        serialize_rule(&s_actions[i], line, sizeof(line));
+        char line[512];   /* P2-34: 与解析侧 line[512] 同一上限(预检已保证不会截断) */
+        (void)serialize_rule(&s_actions[i], line, sizeof(line));
         if (fputs(line, f) == EOF || fputc('\n', f) == EOF) {
             ok = false;
         }
