@@ -69,7 +69,8 @@ esp_err_t voice_capture_start_ptt_task(void);
  * @brief 触发一次 PTT 录音上行（供 UI 麦克风按钮调用，不阻塞 LVGL 线程）。
  *        内部创建任务执行 ptt_run_once：录制固定时长 -> BLE 上行至手机。
  *        录音/思考/播报状态通过 voice_capture_set_state_cb 注册的回调驱动 UI 浮层。
- * @return ESP_OK 成功发起; 任务创建失败返回 ESP_FAIL
+ * @return ESP_OK 成功发起; 上一轮 PTT 仍在进行返回 ESP_ERR_INVALID_STATE
+ *         (P2-31 在途门闩); 任务创建失败返回 ESP_FAIL
  */
 esp_err_t voice_capture_trigger_ptt(void);
 

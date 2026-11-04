@@ -1854,7 +1854,11 @@ static void ui_home_mic_cb(lv_event_t *e)
     }
     ui_voice_show();
     ui_voice_set_state(VC_STATE_LISTENING, NULL);
-    voice_capture_trigger_ptt();
+    if (voice_capture_trigger_ptt() != ESP_OK) {
+        /* P2-31: 上一轮 PTT 仍在进行, 本次被门闩拒绝 —— 收起浮层,
+         * 避免显示一个没有实际录音的“聆听中”状态 */
+        ui_voice_hide();
+    }
 }
 
 /* ---------- 首页手势: 上/下滑切换壁纸, 左滑进入功能列表 ---------- */

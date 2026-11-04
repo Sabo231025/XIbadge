@@ -38,6 +38,32 @@ static uint32_t s_play_drop_cnt = 0;
 static vc_rx_asm_t   s_rx_asm = {false, 0, 0, NULL};
 static voice_state_cb_t s_state_cb = NULL;   /* 语音状态回调(UI 经 voice_capture_set_state_cb 订阅) */
 
+/* P2-31: PTT 在途门闩。物理按键与 UI 悬浮按钮都会调用
+ * voice_capture_trigger_ptt(); 无门闩时并发触发会创建多个任务, 每个都申请
+ * ~441KB 采集缓冲 + 80KB 重采样缓冲并争抢 I2S RX, 内存峰值翻倍且录音串音。
+ * 用 portMUX 做原子 test-and-set, 任务结束(含失败路径)统一释放。 */
+static portMUX_TYPE s_ptt_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool s_ptt_busy = false;
+
+static bool ptt_latch_claim(void)
+{
+    bool ok = false;
+    taskENTER_CRITICAL(&s_ptt_mux);
+    if (!s_ptt_busy) {
+        s_ptt_busy = true;
+        ok = true;
+    }
+    taskEXIT_CRITICAL(&s_ptt_mux);
+    return ok;
+}
+
+static void ptt_latch_release(void)
+{
+    taskENTER_CRITICAL(&s_ptt_mux);
+    s_ptt_busy = false;
+    taskEXIT_CRITICAL(&s_ptt_mux);
+}
+
 /* P3.2: 下行重组超时 10s: TTS 中途断连或丢帧导致重组缓冲永久滞留, 最大 1MB.
  * 在首包到达时启动一次性定时器, 超时回调重置 s_rx_asm 并 free 缓冲. */
 #define VC_RX_ASM_TIMEOUT_US   (10LL * 1000 * 1000)
@@ -208,6 +234,14 @@ esp_err_t voice_capture_record(uint32_t duration_ms, int16_t **out_pcm, size_t *
     }
     free(chunk);
 
+    /* P2-31: 一个样本都没采到(采集超时/ADC 未启动)视为失败, 不再返回 ESP_OK,
+     * 避免上层拿 n=0 的音频继续走 BLE 上行/写 WAV 的无效路径。 */
+    if (got == 0) {
+        ESP_LOGE(TAG, "录音未采集到任何样本(采集超时或 ADC 未就绪)");
+        free(src);
+        return ESP_ERR_INVALID_STATE;
+    }
+
     if (got < src_n) {
         ESP_LOGW(TAG, "实际采集 %u/%u 帧（不足或超时）", (unsigned)got, (unsigned)src_n);
     }
@@ -376,15 +410,16 @@ void voice_capture_set_state_cb(voice_state_cb_t cb)
     s_state_cb = cb;
 }
 
-/* 单次 PTT 流程: 录音固定时长 -> BLE 上行至手机(失败回退 WAV) */
+/* 单次 PTT 流程: 录音固定时长 -> BLE 上行至手机(失败回退 WAV)
+ * P2-31: 所有退出路径统一发 VC_STATE_IDLE, 避免 UI 浮层永久停在“思考中” */
 static void ptt_run_once(void)
 {
     int16_t *pcm = NULL;
     size_t n = 0;
     if (s_state_cb) s_state_cb(VC_STATE_LISTENING, NULL);
     esp_err_t r = voice_capture_record(VC_REC_DURATION_MS, &pcm, &n);
-    if (s_state_cb) s_state_cb(VC_STATE_THINKING, NULL);
     if (r == ESP_OK && pcm && n > 0) {
+        if (s_state_cb) s_state_cb(VC_STATE_THINKING, NULL);
         r = voice_send_audio((const uint8_t *)pcm, n * sizeof(int16_t));
         if (r != ESP_OK) {
             ESP_LOGE(TAG, "BLE 上行失败: %s (回退存 WAV)", esp_err_to_name(r));
@@ -392,7 +427,6 @@ static void ptt_run_once(void)
         } else {
             ESP_LOGI(TAG, "语音已 BLE 上行至手机 (%u 字节)", (unsigned)(n * sizeof(int16_t)));
         }
-        free(pcm);
     } else {
         /* 带上内存水位: 5s@44.1k 的采集缓冲要 441KB, 分配失败时能直接看出
          * 是 PSRAM 被吃光(泄漏)还是碎片化(总空闲够但没有连续块)。 */
@@ -402,6 +436,8 @@ static void ptt_run_once(void)
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     }
+    free(pcm);   /* 成功/失败路径统一释放, 避免失败时泄漏 pcm */
+    if (s_state_cb) s_state_cb(VC_STATE_IDLE, NULL);
 }
 
 /* 供 UI 按钮异步触发一次 PTT(不阻塞调用线程) */
@@ -409,13 +445,19 @@ static void ptt_trigger_task(void *arg)
 {
     (void)arg;
     ptt_run_once();
+    ptt_latch_release();   /* 无论成功失败都释放门闩, 防 PTT 永久不可用 */
     vTaskDelete(NULL);
 }
 
 esp_err_t voice_capture_trigger_ptt(void)
 {
+    if (!ptt_latch_claim()) {
+        ESP_LOGW(TAG, "上一轮 PTT 仍在进行, 忽略本次触发");
+        return ESP_ERR_INVALID_STATE;
+    }
     BaseType_t r = xTaskCreate(ptt_trigger_task, "ptt_trig", 4096, NULL, 5, NULL);
     if (r != pdPASS) {
+        ptt_latch_release();
         ESP_LOGE(TAG, "PTT 触发任务创建失败");
         return ESP_FAIL;
     }
