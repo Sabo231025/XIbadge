@@ -174,9 +174,7 @@ static StaticTimer_t s_stay_timer_buf;
 static char          s_stay_watch_uid[24] = {0}; /* 长贴计时观察的 UID (匹配到才触发) */
 static bool          s_stay_long_fired = false;   /* 本轮卡已触发过长贴彩蛋, 避免重复 */
 
-/* N1: 卡片移除回调(驱动端)注册后可用来关闭停留计时 */
-typedef void (*card_leave_cb_t)(void);
-__attribute__((unused)) static card_leave_cb_t s_card_leave_cb = NULL;
+/* N1: 离场由 nfc 轮询任务的 nfc_set_card_leave_callback 通知(见 nfc_action_on_card_leave) */
 
 /* ---- P1-03: CHAIN 执行状态 ----
  * 原实现为每个非 delay 步骤创建一个 esp_timer 一次性定时器, 回调直接在
@@ -1756,16 +1754,6 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
     s_stay_watch_uid[sizeof(s_stay_watch_uid) - 1] = '\0';
     if (s_stay_timer) {
         if (xTimerIsTimerActive(s_stay_timer)) xTimerStop(s_stay_timer, 0);
-        /* 先找到该 UID 规则的 stay_ms, 默认 1500ms */
-        int stay_ms = STAY_LONG_PRESS_MS_DEFAULT;
-        for (int i = 0; i < s_nactions; i++) {
-            if (s_actions[i].uid_hex && strcmp(s_actions[i].uid_hex, hex) == 0) {
-                if (s_actions[i].stay_ms > 0) {
-                    stay_ms = s_actions[i].stay_ms;
-                    break;
-                }
-            }
-        }
         /* 不再设置周期/启动定时器。注意: FreeRTOS 的 xTimerChangePeriod() 对
          * 休眠定时器会隐式启动它 —— 此前每次刷卡都会把长贴定时器启动,
          * 1.5s 后误触"长贴彩蛋"蜂鸣(用户听到的刷卡"滴")。 */
@@ -1952,6 +1940,24 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
     }
 }
 
+/* P2-37: 卡片离场回调 —— 由 nfc 轮询任务在"连续丢帧判定真离场"时调用。
+ * 1) 冻结 N1 的在场时长: 离场后 s_last_card_in_ms 归零, 避免
+ *    nfc_action_last_stay_ms() 在无卡状态下继续无限增长;
+ * 2) 停掉本次刷卡触发的视频/GIF/音频, 实现"卡拿开就停"。
+ * 运行在 NFC 检测任务上下文: 三个停止函数均幂等, 最长一处等视频任务退出(≤1s),
+ * 期间暂停轮询是可接受的(卡已不在场)。 */
+static void nfc_action_on_card_leave(void)
+{
+    uint32_t now = (uint32_t)esp_log_timestamp();
+    action_lock();
+    if (s_last_card_in_ms != 0) {
+        s_last_stay_accum_ms = (now - s_last_card_in_ms) + s_last_stay_accum_ms;
+        s_last_card_in_ms = 0;
+    }
+    action_unlock();
+    nfc_action_cancel_current();
+}
+
 /* ---------------- 对外 API ---------------- */
 
 void nfc_action_init(void)
@@ -1995,6 +2001,7 @@ void nfc_action_init(void)
     }
 
     nfc_set_card_callback(nfc_card_handler);
+    nfc_set_card_leave_callback(nfc_action_on_card_leave);   /* P2-37: 卡移走即停止 */
     nfc_start_task();
 }
 

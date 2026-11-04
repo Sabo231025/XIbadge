@@ -409,10 +409,16 @@ esp_err_t nfc_init(void)
 /* ---------------- 卡片检测 ---------------- */
 
 static void (*s_card_cb)(const uint8_t *uid, uint8_t uid_len) = NULL;
+static void (*s_leave_cb)(void) = NULL;   /* P2-37: 真离场回调(在检测任务上下文调用) */
 
 void nfc_set_card_callback(void (*cb)(const uint8_t *uid, uint8_t uid_len))
 {
     s_card_cb = cb;
+}
+
+void nfc_set_card_leave_callback(void (*cb)(void))
+{
+    s_leave_cb = cb;
 }
 
 /* ---------------- 卡片回调派发 ----------------
@@ -531,6 +537,10 @@ esp_err_t nfc_read_passive_target(uint8_t *uid, uint8_t *uid_len)
  * 正常"拿开再刷"的间隔远大于此, 不受影响。 */
 #define NFC_RETRIG_GUARD_MS 1200
 
+/* P2-37: 真离场判定阈值。30ms 空轮询下 10 次 ≈ 300ms 未读到才算卡已拿开;
+ * 仅 2 次(60ms)就发离场事件会让 PN532 偶发丢帧把正在播的视频/音频误停。 */
+#define NFC_LEAVE_FAIL_STREAK 10
+
 static void nfc_task(void *arg)
 {
     (void)arg;
@@ -540,6 +550,7 @@ static void nfc_task(void *arg)
     uint8_t last_uid[10] = {0};
     uint8_t last_len = 0;
     bool card_present = false;
+    bool card_seen = false;     /* P2-37: 本轮是否真的读到过卡(离场事件只在"见→无"发一次) */
     int fail_streak = 0;
     uint32_t absent_since_ms = 0;   /* 判定离场的时刻, 用于区分毛刺与真实移走 */
     /* 守护窗状态: 最近一次真正上报的 UID + 时间戳 */
@@ -585,6 +596,7 @@ static void nfc_task(void *arg)
                     memcpy(last_uid, uid, uid_len);
                     last_len = uid_len;
                     card_present = true;
+                    card_seen = true;
                     fail_streak = 0;
                     evt_last_ms = now_ms;
                     vTaskDelay(pdMS_TO_TICKS(120));
@@ -607,6 +619,7 @@ static void nfc_task(void *arg)
                 memcpy(last_uid, uid, uid_len);
                 last_len = uid_len;
                 card_present = true;
+                card_seen = true;
             }
             vTaskDelay(pdMS_TO_TICKS(120)); /* 卡片在场: 原 400ms 太慢, 短贴期间几乎采不到样 */
         } else if (ret == ESP_ERR_TIMEOUT) {
@@ -620,6 +633,12 @@ static void nfc_task(void *arg)
                 if (card_present) absent_since_ms = (uint32_t)esp_log_timestamp();
                 card_present = false;
                 last_len = 0;
+            }
+            /* P2-37: 真离场事件(见→无 只发一次)。放在 >=2 的毛刺判定之后、用独立的
+             * 更长阈值, 这样 60~300ms 的偶发丢帧不会停播, 真拿开约 300ms 后停止。 */
+            if (fail_streak == NFC_LEAVE_FAIL_STREAK && card_seen) {
+                card_seen = false;
+                if (s_leave_cb) s_leave_cb();
             }
             vTaskDelay(pdMS_TO_TICKS(30));  /* 空轮询: 原 150ms。
                                              * 短贴之所以抓不到, 就因为卡只在

@@ -60,6 +60,15 @@ esp_err_t nfc_read_passive_target(uint8_t *uid, uint8_t *uid_len);
 void nfc_set_card_callback(void (*cb)(const uint8_t *uid, uint8_t uid_len));
 
 /**
+ * @brief 设置卡片离场回调 (须在 nfc_start_task 之前调用)
+ *
+ * 轮询任务在“曾经在场”的卡连续多次读不到(≈300ms)后判定为真实移走,
+ * 并调用一次回调; 仅 PN532 偶发丢帧(同一张静置卡)不会触发。
+ * 回调运行在 NFC 检测任务上下文, 应尽量短(停止媒体可接受 ≤1s)。
+ */
+void nfc_set_card_leave_callback(void (*cb)(void));
+
+/**
  * @brief 启动 NFC 轮询任务
  *
  * 任务持续轮询卡片; 检测到新卡片 (含去抖, 同一张卡在停留期间只触发一次)
