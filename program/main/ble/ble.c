@@ -38,6 +38,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"   /* P1-04: 分片重组会话互斥 */
+#include "freertos/queue.h"    /* P2-26: BLE 后台动作队列 */
 
 
 #define APP_ID_PLACEHOLDER 0
@@ -1685,18 +1686,113 @@ static bool media_audio_job_submit(const char *path)
     return true;
 }
 
+/* ---------------- P2-26: BLE 后台动作队列 ----------------
+ * GATTS 写回调运行在 BTC 协议栈任务上, 在回调里直接做阻塞动作会卡住 BT 栈
+ * (表现: 写响应延迟、连接超时/断开)。以下动作统一投递到独立 worker, 回调只入队:
+ *   · 蜂鸣: audio_play_beep 最长 500ms 的 I2S 写 + 延时
+ *   · 停止视频: video_play_stop 最多忙等 1s 等播放任务退出
+ *   · WiFi 连接: wifi_connect_ap 内含 50ms vTaskDelay 且会触发扫描/连接
+ * 每个 job 自带数据副本, 队列深度 6; 队列/任务在 ble_init() 里创建, 未就绪时
+ * 记录日志并丢弃(此时 BLE 本身也没有在跑)。 */
+typedef enum {
+    BLE_BG_BEEP = 0,
+    BLE_BG_VIDEO_STOP,
+    BLE_BG_WIFI_CONNECT,
+} ble_bg_kind_t;
+
+typedef struct {
+    ble_bg_kind_t kind;
+    uint32_t      beep_ms;
+    char          ssid[33];
+    char          password[65];
+} ble_bg_job_t;
+
+#define BLE_BG_QUEUE_DEPTH 6
+static QueueHandle_t s_bg_queue = NULL;
+
+static void ble_bg_worker(void *arg)
+{
+    (void)arg;
+    ble_bg_job_t job;
+    for (;;) {
+        if (xQueueReceive(s_bg_queue, &job, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        switch (job.kind) {
+        case BLE_BG_BEEP:
+            audio_play_beep(880, job.beep_ms, 70);
+            break;
+        case BLE_BG_VIDEO_STOP:
+            if (video_play_stop() != ESP_OK) {
+                ESP_LOGW(CONN_TAG, "视频停止超时: 任务未在 1s 内退出");
+            }
+            break;
+        case BLE_BG_WIFI_CONNECT: {
+            extern esp_err_t wifi_connect_ap(const char *ssid, const char *password);
+            extern esp_err_t wifi_store_credentials(const char *ssid, const char *password);
+            wifi_store_credentials(job.ssid, job.password);
+            wifi_connect_ap(job.ssid, job.password);
+            memset(&job, 0, sizeof(job));   /* 明文只在本任务栈上短暂存在 */
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+static bool ble_bg_submit(const ble_bg_job_t *job)
+{
+    if (s_bg_queue == NULL) {
+        ESP_LOGW(CONN_TAG, "后台动作队列未就绪, 丢弃 kind=%d", (int)job->kind);
+        return false;
+    }
+    if (xQueueSend(s_bg_queue, job, 0) != pdTRUE) {
+        ESP_LOGW(CONN_TAG, "后台动作队列已满, 丢弃 kind=%d", (int)job->kind);
+        return false;
+    }
+    return true;
+}
+
+/* 在 ble_init() 中调用: 创建队列与单实例 worker */
+static bool ble_bg_start(void)
+{
+    if (s_bg_queue != NULL) {
+        return true;
+    }
+    s_bg_queue = xQueueCreate(BLE_BG_QUEUE_DEPTH, sizeof(ble_bg_job_t));
+    if (s_bg_queue == NULL) {
+        ESP_LOGE(CONN_TAG, "后台动作队列创建失败");
+        return false;
+    }
+    if (xTaskCreate(ble_bg_worker, "ble_bg", 4096, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGE(CONN_TAG, "后台动作任务创建失败");
+        vQueueDelete(s_bg_queue);
+        s_bg_queue = NULL;
+        return false;
+    }
+    return true;
+}
+
 /* MTU 协商事件记录: 用于调整 file_read 分片大小 */
 static void nfc_edit_update_mtu(uint16_t mtu)
 {
     if (mtu > s_biggest_ble_mtu) s_biggest_ble_mtu = mtu;
 }
 
-/* ---------------- 设备配置服务 0x1400 (APP 下发亮度/蜂鸣/重启/关机等) ----------------
+/* 时间制式切换的 UI 侧回调: custom_set_time_format 内部会写 NVS 并直接改 LVGL
+ * 标签, 必须在 LVGL 线程执行(BLE GATTS 回调线程禁止直接碰 LVGL) */
+static void time_format_async_cb(void *arg)
+{
+    custom_set_time_format((uintptr_t)arg != 0);
+}
+
+/* ---------------- 设备配置服务 0x1400 (APP 下发亮度/蜂鸣/重启/关机等) ------------------------
  * 写特征 0x1401: [cmd 1B][len 1B][payload len B][crc32 4B LE]
  *   CRC 覆盖 cmd+len+payload (多项式 0xEDB88320, 复用 img_crc32);
  *   整包上限 CFG_MAX_SIZE(64B), payload 上限 CFG_PAYLOAD_MAX(58B)。
  * 命令实现情况:
- *   亮度[1B 0..100] → backlight_set_percent; 蜂鸣[ms 2B LE] → audio_play_beep(阻塞式, 限幅 500ms);
+ *   亮度[1B 0..100] → backlight_set_percent; 蜂鸣[ms 2B LE] → 投递 ble_bg 队列异步 audio_play_beep(限幅 500ms);
  *   重启/关机[len=0] → esp_timer 延迟 500ms 执行(让 write response 先发出), 关机=深度睡眠(无 PMIC, KEY/触摸可唤醒);
  *   读版本[len=0] → 日志(版本可经 0x1001 dev_info JSON 获取);
  *   旋转/主题/刷新 → 帧校验通过但设备端暂无对应实现(已知限制, 仅日志) */
@@ -1805,7 +1901,8 @@ static void config_handle_write(const uint8_t *data, size_t len)
                 ESP_LOGW(CONN_TAG, "config: 蜂鸣 %lu ms 超限, 限幅为 %d ms", (unsigned long)ms, CFG_BEEP_MAX_MS);
                 ms = CFG_BEEP_MAX_MS;
             }
-            audio_play_beep(880, ms, 70);
+            ble_bg_job_t job = { .kind = BLE_BG_BEEP, .beep_ms = ms };
+            ble_bg_submit(&job);   /* 不在 BTC 任务里阻塞 500ms 写 I2S */
             ESP_LOGI(CONN_TAG, "config: 蜂鸣 %lu ms", (unsigned long)ms);
             break;
         }
@@ -1858,7 +1955,10 @@ static void config_handle_write(const uint8_t *data, size_t len)
                 ESP_LOGW(CONN_TAG, "config: 时间制式 payload 非法(plen=%u)", plen);
                 return;
             }
-            custom_set_time_format(pl[0] != 0);
+            /* custom_set_time_format 会写 NVS 并直接改 LVGL 标签, 必须转回 LVGL 线程 */
+            if (!ui_async_call(time_format_async_cb, (void *)(uintptr_t)(pl[0] ? 1u : 0u))) {
+                ESP_LOGW(CONN_TAG, "config: 时间制式 UI 派发失败(UI 忙)");
+            }
             ESP_LOGI(CONN_TAG, "config: 时间制式 → %s", pl[0] ? "24h" : "12h");
             break;
         case CFG_CMD_SLEEP_TIMEOUT: {
@@ -2086,6 +2186,9 @@ void ble_init(void)
                  "需启用 PSRAM 或降低 BLE/WiFi 内存占用后重试", (unsigned)free_heap);
         return;
     }
+    /* P2-26: 建后台动作队列(蜂鸣/停止视频/WiFi 连接), 失败只降级为"回调内直接丢弃",
+     * 不影响 BLE 本体启动 */
+    ble_bg_start();
     /* P3.2: 释放经典 BT 内存失败不再 abort.
      * mem_release 仅当双模式控制器已启用时才可能返回错误; 单 BLE 模式忽略不影响后续 */
     ret = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
@@ -2899,9 +3002,10 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                         power_busy_unlock();
                         s_media_playing = false;
                     }
-                    if (video_play_stop() != ESP_OK) {
-                        ESP_LOGW(CONN_TAG, "视频停止超时: 任务未在 1s 内退出");
-                    }
+                    /* video_play_stop 会忙等播放任务退出(最多 1s), 转后台执行,
+                     * 避免 GATTS 回调阻塞导致写响应超时/断链 */
+                    ble_bg_job_t stop_job = { .kind = BLE_BG_VIDEO_STOP };
+                    ble_bg_submit(&stop_job);
                 }
             } else if (param->write.handle == wifi_cfg_write_handle) {
                 /* WiFi 配置: [ssid_len:1B][ssid:33B][password:65B] */
@@ -2924,10 +3028,12 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 password[pwd_len] = '\0';
                 /* P0 安全: 日志不再输出 SSID 明文, 只输出长度 */
                 ESP_LOGI(CONN_TAG, "BLE 下发 WiFi: ssid_len=%u, pwd_len=%u", ssid_len, pwd_len);
-                extern esp_err_t wifi_connect_ap(const char *ssid, const char *password);
-                extern esp_err_t wifi_store_credentials(const char *ssid, const char *password);
-                wifi_store_credentials(ssid, password);
-                wifi_connect_ap(ssid, password);
+                /* 存凭据 + 发起连接都放后台: wifi_connect_ap 内含 50ms vTaskDelay
+                 * 且会触发扫描/连接, 在 GATTS 回调里执行会卡住 BT 栈 */
+                ble_bg_job_t wifi_job = { .kind = BLE_BG_WIFI_CONNECT };
+                strlcpy(wifi_job.ssid, ssid, sizeof(wifi_job.ssid));
+                strlcpy(wifi_job.password, password, sizeof(wifi_job.password));
+                ble_bg_submit(&wifi_job);
             } else if (param->write.handle == time_sync_write_handle) {
                 /* 时间同步: [timestamp:8B LE] (Unix 秒数) */
                 if (param->write.len < 8) {
