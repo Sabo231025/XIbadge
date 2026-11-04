@@ -57,6 +57,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -65,6 +66,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -112,6 +114,12 @@ fun SettingsPageScreen(
     val scope = rememberCoroutineScope()
     val extended = extendedColors()
     val ble by vm.bleService.collectAsState()
+    /* 离开设置页（切 Tab/返回）时主动中止 NFC 分片会话：
+     * 发送协程会在下一检查点退出并向固件补发 ABORT(flags bit1)，避免固件侧残留半帧会话。 */
+    val bleRef = rememberUpdatedState(ble)
+    DisposableEffect(Unit) {
+        onDispose { bleRef.value?.cancelNfcFileWrite() }
+    }
     val bleState by (ble?.state ?: remember {
         MutableStateFlow(BleState.Idle)
     }).collectAsState()
@@ -750,6 +758,18 @@ fun SettingsPageScreen(
                 },
                 modifier = Modifier.fillMaxWidth()
             )
+
+            // 分片写入耗时会随映射文件增大而变长；提供主动取消入口，向固件补发 ABORT 释放会话
+            if (writeBusy) {
+                TextButton(
+                    onClick = {
+                        ble?.cancelNfcFileWrite()
+                        writeBusy = false
+                        lastStatus = "⏹ 已取消写入（固件会释放未完成的分片会话）"
+                    },
+                    modifier = Modifier.height(36.dp)
+                ) { Text("取消写入", fontSize = 12.sp) }
+            }
 
             // UID 显示（抓卡结果）
             val uidNow: String? = capturedUid  // 用 val 拷贝, 绕开 delegated property smart cast 限制

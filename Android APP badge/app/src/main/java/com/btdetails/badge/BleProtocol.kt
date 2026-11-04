@@ -470,4 +470,130 @@ object BleProtocol {
     }
 
     // OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），START/DATA/END/ABORT 帧构建已删除。
+
+    // ================== NFC 0x1202 分片写入 (v1.4) ==================
+    /* 契约真源: tools/ble_protocol.json → nfc_chunk → BleProtocolGen。
+     * 逻辑整帧: [4B namelen][name][4B content_len][content]（最大 NFC_CHUNK_MAX_TOTAL）
+     * 分片: 每片前置 14B 帧头, 片上限 = MTU - ATT3B - HDR14B = mtu - 17。
+     * 14B 帧头: magic0=0x42 'B' | magic1=0x31 '1' | ver(1) | flags(1)
+     *            | session_id(u16 LE) | seq(u16 LE) | total_len(u32 LE) | chunk_len(u16 LE) */
+
+    /** 单片 payload 上限（mtu - 17）。MTU 未协商时 negotiatedMtu=23 → 6B（BLE 默认 ATT MTU 的保守值） */
+    fun nfcChunkMaxPayload(mtu: Int): Int =
+        (mtu - 3 - BleProtocolGen.NFC_CHUNK_HDR_SIZE).coerceAtLeast(1)
+
+    /** 构建 NFC 写入逻辑整帧 [namelen 4B LE][name][content_len 4B LE][content] */
+    fun buildNfcFileFrame(nameBytes: ByteArray, content: ByteArray): ByteArray {
+        require(nameBytes.isNotEmpty() && nameBytes.size <= 22) {
+            "NFC 文件名长度 ${nameBytes.size} 超出 [1,22]"
+        }
+        val total = 4 + nameBytes.size + 4 + content.size
+        require(total <= BleProtocolGen.NFC_CHUNK_MAX_TOTAL) {
+            "NFC 帧 ${total}B 超过上限 ${BleProtocolGen.NFC_CHUNK_MAX_TOTAL}"
+        }
+        val frame = ByteArray(total)
+        var p = 0
+        frame[p++] = (nameBytes.size and 0xFF).toByte()
+        frame[p++] = ((nameBytes.size shr 8) and 0xFF).toByte()
+        frame[p++] = ((nameBytes.size shr 16) and 0xFF).toByte()
+        frame[p++] = ((nameBytes.size shr 24) and 0xFF).toByte()
+        nameBytes.copyInto(frame, destinationOffset = p)
+        p += nameBytes.size
+        frame[p++] = (content.size and 0xFF).toByte()
+        frame[p++] = ((content.size shr 8) and 0xFF).toByte()
+        frame[p++] = ((content.size shr 16) and 0xFF).toByte()
+        frame[p++] = ((content.size shr 24) and 0xFF).toByte()
+        content.copyInto(frame, destinationOffset = p)
+        return frame
+    }
+
+    /**
+     * 构建单个分片：[14B 帧头][payload 连续切片]。
+     * @param totalLen 逻辑整帧长度，每片都必须携带同一个值
+     * @param last true 时置 flags bit0=LAST
+     * @param abort true 时置 flags bit1=ABORT（此时 payloadLen 应为 0）
+     */
+    fun buildNfcChunkFrame(
+        sessionId: Int,
+        seq: Int,
+        totalLen: Int,
+        payload: ByteArray,
+        payloadOffset: Int,
+        payloadLen: Int,
+        last: Boolean = false,
+        abort: Boolean = false
+    ): ByteArray {
+        require(totalLen in 8..BleProtocolGen.NFC_CHUNK_MAX_TOTAL) {
+            "NFC 分片 total_len=$totalLen 超出 [8,${BleProtocolGen.NFC_CHUNK_MAX_TOTAL}]"
+        }
+        require(payloadLen >= 0 && payloadOffset >= 0 &&
+                payloadOffset + payloadLen <= payload.size) {
+            "NFC 分片切片越界 offset=$payloadOffset len=$payloadLen size=${payload.size}"
+        }
+        require(payloadLen <= 0xFFFF) { "NFC 分片 chunk_len=$payloadLen 超过 u16" }
+        val flags = (if (last) BleProtocolGen.NFC_CHUNK_FLAG_LAST else 0) or
+                (if (abort) BleProtocolGen.NFC_CHUNK_FLAG_ABORT else 0)
+        val out = ByteArray(BleProtocolGen.NFC_CHUNK_HDR_SIZE + payloadLen)
+        out[0] = BleProtocolGen.NFC_CHUNK_MAGIC0.toByte()   // 'B'
+        out[1] = BleProtocolGen.NFC_CHUNK_MAGIC1.toByte()   // '1'
+        out[2] = BleProtocolGen.NFC_CHUNK_VER.toByte()
+        out[3] = flags.toByte()
+        out[4] = (sessionId and 0xFF).toByte()
+        out[5] = ((sessionId shr 8) and 0xFF).toByte()
+        out[6] = (seq and 0xFF).toByte()
+        out[7] = ((seq shr 8) and 0xFF).toByte()
+        out[8] = (totalLen and 0xFF).toByte()
+        out[9] = ((totalLen shr 8) and 0xFF).toByte()
+        out[10] = ((totalLen shr 16) and 0xFF).toByte()
+        out[11] = ((totalLen shr 24) and 0xFF).toByte()
+        out[12] = (payloadLen and 0xFF).toByte()
+        out[13] = ((payloadLen shr 8) and 0xFF).toByte()
+        if (payloadLen > 0) payload.copyInto(out, destinationOffset = 14, startIndex = payloadOffset,
+            endIndex = payloadOffset + payloadLen)
+        return out
+    }
+
+    /** 构建 ABORT 分片（14B，flags bit1，chunk_len=0），固件收到后静默释放会话且不回包 */
+    fun buildNfcChunkAbort(sessionId: Int): ByteArray =
+        buildNfcChunkFrame(sessionId, 0, 8, ByteArray(0), 0, 0, last = false, abort = true)
+
+    /** 分片错误后的重发策略：立即重发 / 退避 1s 后重发 / 不重发（终态） */
+    enum class NfcChunkRetry { NONE, IMMEDIATE, AFTER_BUSY_BACKOFF }
+
+    /**
+     * 依据固件错误码决定是否从 seq=0 整帧重发。
+     * - err_busy(6): 退避 1s（上一次落盘任务未结束）
+     * - err_frame(5)/timeout(7)/seq(8)/no_session(9)/overflow(11): 会话状态可重建，立即重发
+     * - err_path(1)/too_big(2)/sd(3)/reload(4)/ver(10): 终态，重发无意义
+     * @param attemptsSoFar 已重发次数（0 表示首次失败）
+     */
+    fun nfcChunkRetryDecision(
+        errorCode: Int,
+        attemptsSoFar: Int,
+        maxAttempts: Int = 2
+    ): NfcChunkRetry {
+        if (attemptsSoFar >= maxAttempts) return NfcChunkRetry.NONE
+        return when (errorCode) {
+            BleProtocolGen.NFCEDIT_ERR_BUSY -> NfcChunkRetry.AFTER_BUSY_BACKOFF
+            BleProtocolGen.NFCEDIT_ERR_FRAME,
+            BleProtocolGen.NFCEDIT_ERR_TIMEOUT,
+            BleProtocolGen.NFCEDIT_ERR_SEQ,
+            BleProtocolGen.NFCEDIT_ERR_NO_SESSION,
+            BleProtocolGen.NFCEDIT_ERR_OVERFLOW -> NfcChunkRetry.IMMEDIATE
+            else -> NfcChunkRetry.NONE
+        }
+    }
+
+    private val BLE_CAPS_REGEX = Regex("\"ble_caps\"\\s*:\\s*(\\d+)")
+
+    /**
+     * 解析 0x1001 设备信息 JSON 的 ble_caps。
+     * @return 能力位；字段缺失/非法返回 -1（调用方必须按"未知"处理，不得启用分片）
+     */
+    fun parseBleCaps(devInfoJson: String?): Int {
+        if (devInfoJson.isNullOrBlank()) return -1
+        val v = BLE_CAPS_REGEX.find(devInfoJson)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: return -1
+        return if (v in 0..0xFFFF) v else -1
+    }
 }

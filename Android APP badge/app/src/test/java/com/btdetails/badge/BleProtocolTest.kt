@@ -123,4 +123,133 @@ class BleProtocolTest {
         assertEquals(255, p255[0].toInt() and 0xFF)
         assertEquals(0, p0[0].toInt() and 0xFF)
     }
+
+    // ==================== v1.4 NFC 0x1202 分片写入 ====================
+
+    @Test
+    fun nfcChunkFrame_littleEndianHeaderLayout() {
+        // 帧头: 'B' '1' ver flags | session(u16 LE) | seq(u16 LE) | total(u32 LE) | chunk_len(u16 LE)
+        val payload = byteArrayOf(0x11, 0x22, 0x33, 0x44)
+        val pkt = BleProtocol.buildNfcChunkFrame(
+            sessionId = 0x1234,
+            seq = 0x0007,
+            totalLen = 1000,          // 0x000003E8
+            payload = payload,
+            payloadOffset = 0,
+            payloadLen = payload.size,
+            last = true
+        )
+        assertEquals(14 + 4, pkt.size)
+        assertEquals(0x42, pkt[0].toInt())                  // 'B'
+        assertEquals(0x31, pkt[1].toInt())                  // '1'
+        assertEquals(1, pkt[2].toInt())                     // ver
+        assertEquals(1, pkt[3].toInt())                     // LAST
+        assertEquals(0x34, pkt[4].toInt() and 0xFF)         // session 低字节在前
+        assertEquals(0x12, pkt[5].toInt() and 0xFF)
+        assertEquals(0x07, pkt[6].toInt() and 0xFF)         // seq 低字节在前
+        assertEquals(0x00, pkt[7].toInt() and 0xFF)
+        assertEquals(0xE8.toInt() and 0xFF, pkt[8].toInt() and 0xFF)   // total 低字节在前
+        assertEquals(0x03, pkt[9].toInt() and 0xFF)
+        assertEquals(0x00, pkt[10].toInt() and 0xFF)
+        assertEquals(0x00, pkt[11].toInt() and 0xFF)
+        assertEquals(0x04, pkt[12].toInt() and 0xFF)        // chunk_len = 4
+        assertEquals(0x00, pkt[13].toInt() and 0xFF)
+        assertArrayEquals(payload, pkt.copyOfRange(14, 18))
+    }
+
+    @Test
+    fun nfcChunkMaxPayload_isMtuMinus17() {
+        // MTU512 → 495B; MTU247 → 230B; 未协商(23) → 6B（BLE 默认 ATT MTU，保守值）
+        assertEquals(495, BleProtocol.nfcChunkMaxPayload(512))
+        assertEquals(230, BleProtocol.nfcChunkMaxPayload(247))
+        assertEquals(6, BleProtocol.nfcChunkMaxPayload(23))
+    }
+
+    @Test
+    fun nfcChunk_lastFlagOnlyOnFinalSlice() {
+        val frame = BleProtocol.buildNfcFileFrame(
+            "nfc_map.txt".toByteArray(Charsets.UTF_8),
+            ByteArray(10) { it.toByte() }
+        )
+        val chunkMax = 3
+        val packets = mutableListOf<ByteArray>()
+        var offset = 0
+        var seq = 0
+        while (offset < frame.size) {
+            val n = minOf(chunkMax, frame.size - offset)
+            packets.add(
+                BleProtocol.buildNfcChunkFrame(
+                    sessionId = 1,
+                    seq = seq,
+                    totalLen = frame.size,
+                    payload = frame,
+                    payloadOffset = offset,
+                    payloadLen = n,
+                    last = offset + n >= frame.size
+                )
+            )
+            offset += n
+            seq++
+        }
+        assertTrue(packets.size > 1)
+        packets.dropLast(1).forEach { assertEquals(0, it[3].toInt() and 0xFF) }
+        assertEquals(1, packets.last()[3].toInt() and BleProtocolGen.NFC_CHUNK_FLAG_LAST)
+        // 每片 chunk_len 必须等于实际 payload 长度
+        val lastLen = packets.last().size - BleProtocolGen.NFC_CHUNK_HDR_SIZE
+        assertEquals(lastLen, packets.last()[12].toInt() and 0xFF)
+    }
+
+    @Test
+    fun nfcChunkAbortFrame_flagsAndSession() {
+        val pkt = BleProtocol.buildNfcChunkAbort(0xABCD)
+        assertEquals(14, pkt.size)
+        assertEquals(0x42, pkt[0].toInt())
+        assertEquals(0x31, pkt[1].toInt())
+        assertEquals(1, pkt[2].toInt())
+        assertEquals(BleProtocolGen.NFC_CHUNK_FLAG_ABORT, pkt[3].toInt() and 0xFF)
+        assertEquals(0xCD, pkt[4].toInt() and 0xFF)
+        assertEquals(0xAB, pkt[5].toInt() and 0xFF)
+        assertEquals(0, pkt[12].toInt() and 0xFF)
+        assertEquals(0, pkt[13].toInt() and 0xFF)
+    }
+
+    @Test
+    fun nfcChunkRetryPolicy_seqBusyAndTerminal() {
+        assertEquals(BleProtocol.NfcChunkRetry.IMMEDIATE,
+            BleProtocol.nfcChunkRetryDecision(BleProtocolGen.NFCEDIT_ERR_SEQ, attemptsSoFar = 0))
+        assertEquals(BleProtocol.NfcChunkRetry.AFTER_BUSY_BACKOFF,
+            BleProtocol.nfcChunkRetryDecision(BleProtocolGen.NFCEDIT_ERR_BUSY, attemptsSoFar = 1))
+        assertEquals(BleProtocol.NfcChunkRetry.IMMEDIATE,
+            BleProtocol.nfcChunkRetryDecision(BleProtocolGen.NFCEDIT_ERR_TIMEOUT, attemptsSoFar = 0))
+        // 版本不支持 / 路径非法：重发无意义
+        assertEquals(BleProtocol.NfcChunkRetry.NONE,
+            BleProtocol.nfcChunkRetryDecision(BleProtocolGen.NFCEDIT_ERR_VER, attemptsSoFar = 0))
+        assertEquals(BleProtocol.NfcChunkRetry.NONE,
+            BleProtocol.nfcChunkRetryDecision(BleProtocolGen.NFCEDIT_ERR_PATH, attemptsSoFar = 0))
+        // 累计 2 次重发后必须终止
+        assertEquals(BleProtocol.NfcChunkRetry.NONE,
+            BleProtocol.nfcChunkRetryDecision(BleProtocolGen.NFCEDIT_ERR_SEQ, attemptsSoFar = 2))
+    }
+
+    @Test
+    fun bleCaps_parseMissingAsUnknown() {
+        val json = """{"fw":"1.4","ver":"v1.4.0","ble_caps":1,"nfc":true}"""
+        assertEquals(1, BleProtocol.parseBleCaps(json))
+        assertEquals(3, BleProtocol.parseBleCaps("""{"ble_caps": 3}"""))
+        assertEquals(0, BleProtocol.parseBleCaps("""{"ble_caps":0}"""))
+        // 缺失/非法必须返回 -1（未知），调用方不得据此启用分片
+        assertEquals(-1, BleProtocol.parseBleCaps("""{"fw":"1.3"}"""))
+        assertEquals(-1, BleProtocol.parseBleCaps(null))
+        assertEquals(-1, BleProtocol.parseBleCaps(""))
+    }
+
+    @Test
+    fun nfcFileFrame_lengthFields() {
+        val content = ByteArray(5) { 0x5A }
+        val name = "nfc_map.txt".toByteArray(Charsets.UTF_8)   // 11B
+        val frame = BleProtocol.buildNfcFileFrame(name, content)
+        assertEquals(4 + name.size + 4 + content.size, frame.size)
+        assertEquals(name.size, frame[0].toInt() and 0xFF)
+        assertEquals(content.size, frame[4 + name.size].toInt() and 0xFF)
+    }
 }

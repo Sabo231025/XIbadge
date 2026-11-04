@@ -26,6 +26,7 @@ import android.content.pm.ServiceInfo
 import android.os.Binder
 import android.os.Build
 import android.os.ParcelUuid
+import android.os.SystemClock
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -54,6 +55,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.asCoroutineDispatcher
 import java.util.concurrent.Executors
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
@@ -172,6 +174,25 @@ class BleService : Service() {
         private const val IMG_XFER_PER_MB_MS = 90_000L
         /** P3.4: PTT 单次最长 60s, 到点强制结束防止用户遗忘按住一直录音 */
         const val PTT_MAX_DURATION_MS = 60_000L
+
+        // ---- NFC 0x1202 分片写入 (v1.4) 本地策略 ----
+        /** 单片 Write Request 等待 onCharacteristicWrite 确认的上限（超时视为写失败） */
+        private const val NFC_CHUNK_ACK_TIMEOUT_MS = 1_000L
+        /** 整帧（所有分片 + 固件落盘回包）的本地总超时，与固件 NFC_CHUNK_TIMEOUT_MS(10s) 严格对齐 */
+        private const val NFC_CHUNK_TOTAL_TIMEOUT_MS = BleProtocolGen.NFC_CHUNK_TIMEOUT_MS
+        /** 末片发出后等待 [0xFD,0] 落盘结果的额外预算（仍在总超时内） */
+        private const val NFC_CHUNK_RESULT_TIMEOUT_MS = 5_000L
+        /** 错误后整帧重发的最多次数（不含首次） */
+        private const val NFC_CHUNK_MAX_RETRY = 2
+        /** err_busy 重发前退避 */
+        private const val NFC_CHUNK_BUSY_BACKOFF_MS = 1_000L
+        /** 会话作废后留给固件回包的静默窗口，避免上一轮的迟到状态被误判为新一轮结果 */
+        private const val NFC_CHUNK_RETRY_SETTLE_MS = 80L
+
+        // APP 侧失败码（<0，不会与固件 NFCEDIT_ERR_* 冲突）
+        private const val NFC_LOCAL_ABORT = -1
+        private const val NFC_LOCAL_WRITE_FAIL = -2
+        private const val NFC_LOCAL_TIMEOUT = -3
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -267,7 +288,7 @@ class BleService : Service() {
 
     private var bluetoothAdapter: BluetoothAdapter? = null
     private var gatt: BluetoothGatt? = null
-    private var negotiatedMtu: Int = 23
+    @Volatile private var negotiatedMtu: Int = 23
 
     // ---- 已发现特征 ----
     private var charWrite: BluetoothGattCharacteristic? = null
@@ -347,6 +368,11 @@ class BleService : Service() {
         BleProtocolGen.NFCEDIT_ERR_RELOAD -> "RELOAD_FAIL(规则热重载失败)"
         BleProtocolGen.NFCEDIT_ERR_FRAME -> "FORMAT_ERR(帧格式错误)"
         BleProtocolGen.NFCEDIT_ERR_BUSY -> "BUSY(上一次文件操作未完成)"
+        BleProtocolGen.NFCEDIT_ERR_TIMEOUT -> "TIMEOUT(分片会话超时)"
+        BleProtocolGen.NFCEDIT_ERR_SEQ -> "SEQ_ERROR(分片乱序/丢片)"
+        BleProtocolGen.NFCEDIT_ERR_NO_SESSION -> "NO_SESSION(分片会话不存在)"
+        BleProtocolGen.NFCEDIT_ERR_VER -> "VERSION(固件不支持该分片版本)"
+        BleProtocolGen.NFCEDIT_ERR_OVERFLOW -> "OVERFLOW(分片长度越界)"
         else -> "UNKNOWN($code)"
     }
 
@@ -368,10 +394,36 @@ class BleService : Service() {
     @Volatile private var mtuRetryDone = false
 
     /**
-     * 当前活跃的 GATT 写完成令牌通道。图传在开始传输时把自己的令牌 Channel
-     * 注册到这里, [gattCallback.onCharacteristicWrite] 回调发放令牌, 传输结束置空。
+     * 当前活跃的 GATT 写完成令牌通道。图传/NFC 分片在开始传输时把自己的令牌 Channel
+     * 注册到这里, [gattCallback.onCharacteristicWrite] 回调发放令牌(携带真实 status), 传输结束置空。
      */
-    @Volatile private var activeWriteToken: Channel<Unit>? = null
+    @Volatile private var activeWriteToken: Channel<Int>? = null
+
+    /** 当前令牌对应的特征 UUID：只接收该特征的回调，避免后台写（配置/时间同步）误触发确认 */
+    @Volatile private var activeWriteChar: UUID? = null
+
+    // ---- NFC 0x1202 分片写入 (v1.4) 运行时状态 ----
+    /** 固件 0x1001 JSON 的 ble_caps；-1=尚未读取/字段缺失（未知），0=无能力 */
+    @Volatile private var bleCaps: Int = -1
+
+    /** 是否有分片写入会话在进行（保证同一时间只有一个 session，重复请求幂等） */
+    private val nfcChunkActive = AtomicBoolean(false)
+
+    /** 用户取消/页面离开/断连时置位，发送循环在每个分片前检查 */
+    @Volatile private var nfcAbortRequested = false
+
+    /** 当前分片会话使用的 session_id（保留到 finally 供 ABORT 复用） */
+    @Volatile private var nfcSessionInUse = 0
+
+    /** 递增 session_id（u16） */
+    private val nfcSessionCounter = AtomicInteger(0)
+
+    /**
+     * 分片写入期间由 [gattCallback.parseNfcFileReadNotify] 投递固件状态：
+     * 0=成功；>0=NFCEDIT_ERR_*；<0=APP 本地失败。
+     * 仅当 [nfcChunkActive] 为 true 时使用，避免影响旧的整帧路径。
+     */
+    @Volatile private var nfcChunkEvents: Channel<Int>? = null
 
     /** 挂起的 CCC 订阅写回调（由 [gattCallback.onDescriptorWrite] 完成） */
     private var cccWriteCb: CompletableDeferred<Int>? = null
@@ -802,6 +854,13 @@ scope.cancel()
                 if (_state.value is BleState.Connected && gatt === g) {
                     runCatching { sendTimeSync() }
                 }
+                /* v1.4: 自动读取 0x1001，拿到 ble_caps 才能判断 0x1202 是否支持分片。
+                 * 先等 0x0F01 写回调完成，避免与 readCharacteristic 竞争同一 GATT 队列
+                 * (Android 同一时刻只允许一个未完成操作, 竞争会直接丢请求)。 */
+                delay(400)
+                if (_state.value is BleState.Connected && gatt === g) {
+                    runCatching { readDeviceInfo() }
+                }
             }
         }
 
@@ -872,6 +931,14 @@ scope.cancel()
                 val status = data[1].toInt() and 0xFF
                 val msg = svc.nfcStatusString(status)
                 Log.i(TAG, "NFC file_read status: 0xFD $msg")
+                /* v1.4 分片会话: 所有状态(含成功)都交给发送协程统一处理,
+                 * 因为 seq/错误的判定与"从 seq=0 重发"只发生在发送侧。
+                 * 不能写进 _nfcWriteResult, 否则 UI 会先看到中间态失败。 */
+                if (svc.nfcChunkActive.get()) {
+                    svc.nfcChunkEvents?.trySend(status)
+                    svc.nfcReadBuffer = null
+                    return
+                }
                 if (status == 0) {
                     // OK：优先视为 writeNfcFile 成功（读成功的 EOF 走上面空包分支）
                     if (svc._nfcWriteResult.value == null) {
@@ -1071,7 +1138,10 @@ scope.cancel()
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.w(TAG, "特征写入失败: ${characteristic.uuid} status=$status")
             }
-            activeWriteToken?.trySend(Unit)
+            // 只回给当前注册令牌的特征, 避免并发的配置/时间同步写入误触发图传/NFC 分片的确认
+            if (characteristic.uuid == activeWriteChar) {
+                activeWriteToken?.trySend(status)
+            }
         }
 
         /**
@@ -1097,7 +1167,16 @@ scope.cancel()
         private fun handleReadValue(characteristic: BluetoothGattCharacteristic, value: ByteArray) {
             when (characteristic.uuid) {
                 BleProtocol.CHAR_DEV_INFO_READ -> {
-                    _devInfoResult.value = value.toString(Charsets.UTF_8)
+                    val json = value.toString(Charsets.UTF_8)
+                    _devInfoResult.value = json
+                    // v1.4: 解析 "ble_caps"，bit0=BLE_CAP_NFC_CHUNK。缺失/非法按"未知"处理
+                    val caps = BleProtocol.parseBleCaps(json)
+                    if (caps >= 0) {
+                        bleCaps = caps
+                        Log.i(TAG, "设备能力 ble_caps=$caps, NFC分片=${caps and BleProtocolGen.BLE_CAP_NFC_CHUNK != 0}")
+                    } else {
+                        Log.w(TAG, "设备信息缺少 ble_caps 字段, 按不支持分片处理(回退整帧)")
+                    }
                 }
                 else -> {
                     _configResult.value = value.toString(Charsets.UTF_8)
@@ -1128,6 +1207,9 @@ scope.cancel()
         val shouldReconnect = !userDisconnect && !mac.isNullOrBlank()
                 && reconnectCount.get() < RECONNECT_MAX
         _state.value = BleState.Disconnected(reason, autoReconnecting = shouldReconnect)
+        // 链路已断: 分片会话不可能再收到回包, 立刻唤醒发送协程退出并释放互斥锁
+        abortNfcChunkSession()
+        bleCaps = -1
         voiceManager.stopRecording()
         voiceManager.stopPlayback()
         startForegroundCompat()
@@ -1190,6 +1272,8 @@ scope.cancel()
         charFileRead = null; charFileWrite = null
         charConfigWrite = null
         // NFC 编辑器: 断开清理三路结构化结果与缓冲, 避免重连后读到旧值 (与固件 DISCONNECT_EVT 自动 stop_capture 对称)
+        abortNfcChunkSession()   // 链路已断, 只唤醒协程退出, 不再写 ABORT
+        bleCaps = -1                              // 能力位随连接失效, 重连后重新读 0x1001
         _nfcReadResult.value = null
         _nfcWriteResult.value = null
         _nfcCapturedUid.value = null
@@ -1321,10 +1405,11 @@ scope.cancel()
         }
 
         // 3. 数据包 (从 resumeOffset 起)
-        val writeToken = Channel<Unit>(capacity = IMG_WRITE_TOKENS)
+        val writeToken = Channel<Int>(capacity = IMG_WRITE_TOKENS)
         try {
-            activeWriteToken = writeToken   // 注册到 onCharacteristicWrite, 由真实写完成发令牌
-            repeat(IMG_WRITE_TOKENS) { writeToken.trySend(Unit) }
+            activeWriteToken = writeToken       // 注册到 onCharacteristicWrite, 由真实写完成发令牌
+            activeWriteChar = ch.uuid
+            repeat(IMG_WRITE_TOKENS) { writeToken.trySend(BluetoothGatt.GATT_SUCCESS) }
             var seq = 0
             var offset = resumeOffset
             var bytesReported = 0
@@ -1403,7 +1488,10 @@ scope.cancel()
             }
             return true
         } finally {
-            if (activeWriteToken === writeToken) activeWriteToken = null
+            if (activeWriteToken === writeToken) {
+                activeWriteToken = null
+                activeWriteChar = null
+            }
             // P3.4: 任何退出路径都 cancel channel. 保证挂起 receive 立刻抛 CancellationException,
             // 不会因整体 withTimeoutOrNull 取消而继续挂住 channel 资源
             writeToken.cancel()
@@ -1694,32 +1782,247 @@ scope.cancel()
                 IllegalArgumentException("content ${content.size} B > 64KB 上限"))
             return false
         }
+        val frame = runCatching { BleProtocol.buildNfcFileFrame(nameBytes, content) }
+            .getOrElse {
+                _nfcWriteResult.value = Result.failure(IllegalArgumentException("NFC 帧构建失败: ${it.message}"))
+                return false
+            }
         // P2: reset 写结果
         _nfcWriteResult.value = null
-        val frame = ByteArray(4 + nameBytes.size + 4 + content.size)
-        var p = 0
-        val nLen = nameBytes.size
-        frame[p++] = (nLen and 0xFF).toByte()
-        frame[p++] = ((nLen shr 8) and 0xFF).toByte()
-        frame[p++] = ((nLen shr 16) and 0xFF).toByte()
-        frame[p++] = ((nLen shr 24) and 0xFF).toByte()
-        nameBytes.copyInto(frame, destinationOffset = p); p += nameBytes.size
-        val cLen = content.size
-        frame[p++] = (cLen and 0xFF).toByte()
-        frame[p++] = ((cLen shr 8) and 0xFF).toByte()
-        frame[p++] = ((cLen shr 16) and 0xFF).toByte()
-        frame[p++] = ((cLen shr 24) and 0xFF).toByte()
-        content.copyInto(frame, destinationOffset = p)
-        scope.launch(gattDispatcher) {
-            val st = g.safeWrite(ch, frame,
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
-            Log.i(TAG, "NFC 文件写入 name=$filename bytes=${content.size} st=$st")
-            if (st != BluetoothGatt.GATT_SUCCESS) {
-                _nfcWriteResult.value = Result.failure(IllegalStateException("WRITE_ST=$st"))
+
+        // 已有分片会话在跑时，任何新写入（即使碰巧能整帧装下）都幂等忽略，避免两个会话交叉
+        if (nfcChunkActive.get()) {
+            Log.w(TAG, "NFC 分片写入已在进行中，忽略重复请求")
+            return true
+        }
+
+        /* v1.4: 单帧能装进一次 ATT 写入时保持原路径（MTU512→509B；MTU247→244B）。
+         * 超过 ATT 上限才考虑分片；Android JNI 的 GATT_MAX_ATTR_LEN(512) 会截断超长 value，
+         * 分片后每片 ≤ mtu-3(≤509) 永远不会触发该截断。 */
+        val mtu = negotiatedMtu
+        val attLimit = (mtu - 3).coerceAtLeast(1)
+        if (frame.size <= attLimit) {
+            scope.launch(gattDispatcher) {
+                val st = g.safeWrite(ch, frame,
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                Log.i(TAG, "NFC 文件写入(整帧) name=$filename bytes=${content.size} st=$st")
+                if (st != BluetoothGatt.GATT_SUCCESS) {
+                    _nfcWriteResult.value = Result.failure(IllegalStateException("WRITE_ST=$st"))
+                }
+                // 结果 [0xFD,status] 会从 0x1201 Notify 通道回来 (parseNfcFileReadNotify 中填 _nfcWriteResult)
             }
-            // 结果 [0xFD,status] 会从 0x1201 Notify 通道回来 (parseNfcFileReadNotify 中填 _nfcWriteResult)
+            return true
+        }
+
+        // 能力位缺失/为 0：老固件不支持分片，按契约回退整帧（可能被 Android 截断，交给固件报错）
+        val chunkCapable = bleCaps >= 0 && (bleCaps and BleProtocolGen.BLE_CAP_NFC_CHUNK) != 0
+        if (!chunkCapable) {
+            Log.w(TAG, "NFC 帧 ${frame.size}B 超过 MTU-3($attLimit)，但 ble_caps=${bleCaps} 未置 bit0；" +
+                    "回退整帧（>512B 会被 Android JNI 截断）")
+            scope.launch(gattDispatcher) {
+                val st = g.safeWrite(ch, frame,
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                Log.i(TAG, "NFC 文件写入(整帧回退) name=$filename bytes=${content.size} st=$st")
+                if (st != BluetoothGatt.GATT_SUCCESS) {
+                    _nfcWriteResult.value = Result.failure(IllegalStateException("WRITE_ST=$st"))
+                }
+            }
+            return true
+        }
+
+        // 同一时间只允许一个分片会话；重复点击直接忽略，避免发出第二个 session_id
+        if (!nfcChunkActive.compareAndSet(false, true)) {
+            Log.w(TAG, "NFC 分片写入已在进行中，忽略重复请求")
+            return true
+        }
+        nfcAbortRequested = false
+        nfcChunkEvents = Channel<Int>(capacity = 16)
+        _nfcWriteResult.value = null
+        val chunkMax = BleProtocol.nfcChunkMaxPayload(mtu)
+        Log.i(TAG, "NFC 分片写入开始: name=$filename frame=${frame.size}B mtu=$mtu chunkMax=$chunkMax" +
+                if (mtu <= 23) "（MTU 未协商，使用 BLE 默认 23 的保守值，10s 内可能无法完成，建议重连）" else "")
+        scope.launch(gattDispatcher) {
+            var locked = false
+            try {
+                if (!gattTransferMutex.tryLock()) {
+                    _nfcWriteResult.value = Result.failure(IllegalStateException("BUSY(已有传输在进行中)"))
+                    return@launch
+                }
+                locked = true
+                writeNfcChunked(g, ch, frame, chunkMax)
+            } finally {
+                if (locked) {
+                    // 取消/离开页面时在同一协程内补发一次 ABORT，保证不会与其他 GATT 写并发
+                    if (nfcAbortRequested && gatt === g && _state.value is BleState.Connected) {
+                        runCatching {
+                            g.safeWrite(ch, BleProtocol.buildNfcChunkAbort(nfcSessionInUse),
+                                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                        }
+                        Log.i(TAG, "NFC 分片会话 ABORT session=$nfcSessionInUse")
+                    }
+                    gattTransferMutex.unlock()
+                }
+                nfcChunkActive.set(false)
+                nfcChunkEvents = null
+                nfcAbortRequested = false
+            }
         }
         return true
+    }
+
+    /** 让界面在离开 NFC 编辑页/用户取消时调用：置位中止标志，发送协程会在下一检查点退出并补发 ABORT */
+    fun cancelNfcFileWrite() {
+        if (!nfcChunkActive.get()) return
+        nfcAbortRequested = true
+        nfcChunkEvents?.trySend(NFC_LOCAL_ABORT)
+        Log.i(TAG, "NFC 分片写入收到取消请求")
+    }
+
+    /**
+     * 分片发送主循环：失败后按固件错误码决定从 seq=0 整帧重发（最多 [NFC_CHUNK_MAX_RETRY] 次）。
+     * 只有本函数会写 [_nfcWriteResult]，保证 UI 不会看到中间态。
+     */
+    private suspend fun writeNfcChunked(
+        g: BluetoothGatt,
+        ch: BluetoothGattCharacteristic,
+        frame: ByteArray,
+        chunkMax: Int
+    ) {
+        var retries = 0
+        while (true) {
+            if (nfcAbortRequested || gatt !== g || _state.value !is BleState.Connected) {
+                _nfcWriteResult.value = Result.failure(IllegalStateException("CANCELLED(已取消)"))
+                return
+            }
+            drainNfcChunkEvents()
+            nfcSessionInUse = nextNfcSessionId()
+            val code = sendNfcChunkedFrame(g, ch, frame, chunkMax)
+            if (code == 0) {
+                _nfcWriteResult.value = Result.success(Unit)
+                Log.i(TAG, "NFC 分片写入成功 frame=${frame.size}B session=$nfcSessionInUse retries=$retries")
+                return
+            }
+            if (code < 0) {
+                _nfcWriteResult.value = Result.failure(IllegalStateException(nfcLocalCodeString(code)))
+                Log.w(TAG, "NFC 分片写入本地失败: ${nfcLocalCodeString(code)}")
+                return
+            }
+            val retry = BleProtocol.nfcChunkRetryDecision(code, retries, NFC_CHUNK_MAX_RETRY)
+            Log.w(TAG, "NFC 分片失败 session=$nfcSessionInUse code=${nfcStatusString(code)} " +
+                    "retry=$retry attempts=$retries")
+            if (retry == BleProtocol.NfcChunkRetry.NONE) {
+                _nfcWriteResult.value = Result.failure(IllegalStateException(nfcStatusString(code)))
+                return
+            }
+            retries++
+            when (retry) {
+                BleProtocol.NfcChunkRetry.AFTER_BUSY_BACKOFF -> delay(NFC_CHUNK_BUSY_BACKOFF_MS)
+                else -> delay(NFC_CHUNK_RETRY_SETTLE_MS)
+            }
+        }
+    }
+
+    /**
+     * 发一整帧的所有分片并等待落盘结果。
+     * @return 0=成功；>0=固件 NFCEDIT_ERR_*；[NFC_LOCAL_*]=APP 侧失败
+     */
+    private suspend fun sendNfcChunkedFrame(
+        g: BluetoothGatt,
+        ch: BluetoothGattCharacteristic,
+        frame: ByteArray,
+        chunkMax: Int
+    ): Int {
+        val startMs = SystemClock.elapsedRealtime()
+        var offset = 0
+        var seq = 0
+        while (offset < frame.size) {
+            if (nfcAbortRequested) return NFC_LOCAL_ABORT
+            nfcChunkEvents?.tryReceive()?.getOrNull()?.let { return it }
+            val remainMs = NFC_CHUNK_TOTAL_TIMEOUT_MS - (SystemClock.elapsedRealtime() - startMs)
+            if (remainMs <= 0) return NFC_LOCAL_TIMEOUT
+            if (seq > 0xFFFF) return NFC_LOCAL_WRITE_FAIL
+            val n = minOf(chunkMax, frame.size - offset)
+            val last = offset + n >= frame.size
+            val pkt = BleProtocol.buildNfcChunkFrame(
+                sessionId = nfcSessionInUse,
+                seq = seq,
+                totalLen = frame.size,
+                payload = frame,
+                payloadOffset = offset,
+                payloadLen = n,
+                last = last
+            )
+            // Write Request(需要确认)：片间串行，确保固件按序拼接
+            val st = writeNfcChunkWithAck(g, ch, pkt, minOf(NFC_CHUNK_ACK_TIMEOUT_MS, remainMs))
+            if (st != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(TAG, "NFC 分片 seq=$seq 写入未确认 status=$st")
+                return NFC_LOCAL_WRITE_FAIL
+            }
+            offset += n
+            seq++
+            // err_seq 可能在本片写回调之后立刻到达，下一片前再检查一次
+            nfcChunkEvents?.tryReceive()?.getOrNull()?.let { return it }
+        }
+        // 末片已发：等固件落盘后回 [0xFD,0]（成功）或其他错误码
+        val deadline = minOf(
+            SystemClock.elapsedRealtime() + NFC_CHUNK_RESULT_TIMEOUT_MS,
+            startMs + NFC_CHUNK_TOTAL_TIMEOUT_MS
+        )
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (nfcAbortRequested) return NFC_LOCAL_ABORT
+            nfcChunkEvents?.tryReceive()?.getOrNull()?.let { return it }
+            delay(20)
+        }
+        return NFC_LOCAL_TIMEOUT
+    }
+
+    /** 单片 Write Request + 等待 onCharacteristicWrite 真实 status（超时返回 GATT_FAILURE） */
+    private suspend fun writeNfcChunkWithAck(
+        g: BluetoothGatt,
+        ch: BluetoothGattCharacteristic,
+        data: ByteArray,
+        timeoutMs: Long
+    ): Int {
+        val token = Channel<Int>(capacity = 1)
+        activeWriteToken = token
+        activeWriteChar = ch.uuid
+        return try {
+            val st = g.safeWrite(ch, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            if (st != BluetoothGatt.GATT_SUCCESS) {
+                st
+            } else {
+                withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
+                    token.receiveCatching().getOrNull()
+                } ?: BluetoothGatt.GATT_FAILURE
+            }
+        } finally {
+            if (activeWriteToken === token) {
+                activeWriteToken = null
+                activeWriteChar = null
+            }
+            token.cancel()
+        }
+    }
+
+    private fun drainNfcChunkEvents() {
+        val events = nfcChunkEvents ?: return
+        while (events.tryReceive().isSuccess) { /* 丢弃上一轮迟到的状态 */ }
+    }
+
+    private fun nextNfcSessionId(): Int = nfcSessionCounter.incrementAndGet() and 0xFFFF
+
+    private fun nfcLocalCodeString(code: Int): String = when (code) {
+        NFC_LOCAL_ABORT -> "CANCELLED(已取消)"
+        NFC_LOCAL_WRITE_FAIL -> "WRITE_FAIL(分片写入未确认)"
+        NFC_LOCAL_TIMEOUT -> "TIMEOUT(10s 分片会话超时)"
+        else -> "LOCAL_ERROR($code)"
+    }
+
+    /** 断连/销毁时终止分片会话；链路已断不写 ABORT，只唤醒协程退出并释放互斥锁 */
+    private fun abortNfcChunkSession() {
+        if (!nfcChunkActive.get()) return
+        nfcAbortRequested = true
+        nfcChunkEvents?.trySend(NFC_LOCAL_ABORT)
     }
 
     // OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），升级入口/主体/中止函数已删除。
