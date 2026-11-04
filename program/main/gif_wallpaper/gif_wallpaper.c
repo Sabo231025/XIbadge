@@ -48,6 +48,9 @@ static const char *TAG = "GIFWALL";
 #define GIF_MAX_CANVAS_EDGE  480
 /* 拿 LVGL 锁的最长等待(ms): 拿不到就本次放弃, 绝不在 NFC 任务里死等 */
 #define LVGL_LOCK_TIMEOUT_MS 300
+/* 分块读大小: 每块读完后释放 fatfs_lock, 让图片解码/BLE/音频插入;
+ * 3MB 的 GIF 不会再把整卷独占一次长事务 */
+#define GIF_READ_CHUNK       (64 * 1024)
 
 /* ---------------- 模块状态 (全部由 s_mux 保护) ---------------- */
 static SemaphoreHandle_t s_mux  = NULL;
@@ -106,8 +109,29 @@ static esp_err_t load_gif_file(const char *path, uint8_t **out_blob, size_t *out
         ESP_LOGE(TAG, "GIF 缓冲分配失败: %ld 字节", sz);
         return ESP_ERR_NO_MEM;
     }
+    fatfs_unlock();
 
-    size_t rd = fread(blob, 1, (size_t)sz, f);
+    /* 分块读取: 原实现一次 fread(≤3MB) 全程持 fatfs_lock, 慢卡上会独占卷
+     * 数十~数百 ms(期间相册解码、BLE 写卡、音频读全被卡住)。这里每块最多
+     * GIF_READ_CHUNK, 块间放锁。放锁期间若 SD 监控发起卸载, 因本文件仍打开,
+     * unmount 会失败并保留挂载(见 fatfs.c 的 sd_monitor 处理), 下一次 fread
+     * 若失败则按"读取不完整"返回。 */
+    size_t rd = 0;
+    while (rd < (size_t)sz) {
+        size_t chunk = (size_t)sz - rd;
+        if (chunk > GIF_READ_CHUNK) {
+            chunk = GIF_READ_CHUNK;
+        }
+        fatfs_lock();
+        size_t n = fread(blob + rd, 1, chunk, f);
+        fatfs_unlock();
+        if (n != chunk) {
+            break;
+        }
+        rd += n;
+    }
+
+    fatfs_lock();
     fclose(f);
     fatfs_unlock();
 
@@ -256,6 +280,24 @@ esp_err_t gif_wallpaper_show(const char *path)
         return ESP_ERR_INVALID_STATE;
     }
 
+    /* 快路径: 同一文件已在显示时直接重启播放, 不必先把 ≤3MB 读进 PSRAM 再
+     * 比对路径(重复刷卡/重复触发是常态)。这里只做一次短持锁与路径比较。 */
+    if (xSemaphoreTake(s_mux, pdMS_TO_TICKS(3000)) != pdTRUE) {
+        ESP_LOGE(TAG, "拿不到模块锁, 放弃本次加载");
+        return ESP_ERR_TIMEOUT;
+    }
+    if (s_gif != NULL && strncmp(s_path, path, sizeof(s_path) - 1) == 0) {
+        if (lvgl_port_lock(LVGL_LOCK_TIMEOUT_MS)) {
+            apply_gif_ui_visibility(false);      /* 重刷同一 GIF: 回到沉浸隐藏 UI */
+            if (s_layer) lv_obj_move_foreground(s_layer);
+            lv_gif_restart(s_gif);
+            lvgl_port_unlock();
+        }
+        xSemaphoreGive(s_mux);
+        return ESP_OK;
+    }
+    xSemaphoreGive(s_mux);
+
     /* 加载文件(耗时)放在锁外: 避免刷同一张卡时后面的调用干等几百毫秒 */
     uint8_t *blob = NULL;
     size_t   size = 0;
@@ -270,7 +312,7 @@ esp_err_t gif_wallpaper_show(const char *path)
         return ESP_ERR_TIMEOUT;
     }
 
-    /* 已在显示同一个文件: 不重新加载, 直接重启播放即可 */
+    /* 复核: 等锁/读文件的期间可能已有别的调用把同一文件显示出来了 */
     if (s_gif != NULL && strncmp(s_path, path, sizeof(s_path) - 1) == 0) {
         heap_caps_free(blob);
         if (lvgl_port_lock(LVGL_LOCK_TIMEOUT_MS)) {
