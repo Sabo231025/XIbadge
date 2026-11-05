@@ -58,6 +58,7 @@ import com.btdetails.badge.cloud.CloudDefaults
 import com.btdetails.badge.permissions.PermissionManager
 import com.btdetails.badge.ui.components.PttButton
 import com.btdetails.badge.ui.theme.extendedColors
+import com.btdetails.badge.ui.theme.pageContentPadding
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -217,7 +218,7 @@ fun VoicePageScreen(
     }
 
     val extended = extendedColors()
-    Column(modifier.padding(12.dp)) {
+    Column(modifier.padding(pageContentPadding())) {
         Card(
             colors = CardDefaults.cardColors(
                 containerColor = if (enableCloud) MaterialTheme.colorScheme.primaryContainer

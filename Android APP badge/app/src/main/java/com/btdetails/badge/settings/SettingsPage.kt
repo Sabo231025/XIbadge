@@ -21,6 +21,8 @@ import com.btdetails.badge.BadgeViewModel
 import com.btdetails.badge.BleState
 import com.btdetails.badge.permissions.PermissionManager
 import com.btdetails.badge.ui.components.SectionTitle
+import com.btdetails.badge.ui.theme.BadgeSizes
+import com.btdetails.badge.ui.theme.pageContentPadding
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
@@ -79,8 +81,8 @@ fun SettingsPageScreen(
     Column(
         modifier
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .padding(pageContentPadding()),
+        verticalArrangement = Arrangement.spacedBy(BadgeSizes.cardGap)
     ) {
 
         SectionTitle("A. 吧唧设备配置")

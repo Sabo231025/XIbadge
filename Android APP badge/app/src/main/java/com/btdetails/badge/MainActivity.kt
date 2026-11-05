@@ -24,6 +24,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
@@ -52,6 +53,7 @@ import com.btdetails.badge.permissions.PermissionManager
 import com.btdetails.badge.settings.SettingsPageScreen
 import com.btdetails.badge.ui.components.BleStatusBar
 import com.btdetails.badge.ui.components.BottomNav
+import com.btdetails.badge.ui.theme.BadgeRadius
 import com.btdetails.badge.ui.theme.BadgeTheme
 import com.btdetails.badge.ui.theme.ThemeMode
 import com.btdetails.badge.ui.theme.extendedColors
@@ -327,7 +329,29 @@ class MainActivity : ComponentActivity() {
                     topBar = { BleStatusBar(state = bleState, xfer = xfer) },
                     bottomBar = { BottomNav(vm = vm) },
                     snackbarHost = { SnackbarHost(snack) { data ->
-                        Snackbar(snackbarData = data)
+                        /* B1: Snackbar 语义色 —— 按文案前缀/关键字选容器色，
+                         * 失败（❌/✖/失败/不可用/超时）红、成功（✅/✔/▶️）绿，其余中性。 */
+                        val cs = MaterialTheme.colorScheme
+                        val msg = data.visuals.message
+                        val isError = msg.startsWith("❌") || msg.startsWith("✖") ||
+                            msg.contains("失败") || msg.contains("不可用") || msg.contains("超时")
+                        val isSuccess = msg.startsWith("✅") || msg.startsWith("✔") || msg.startsWith("▶️")
+                        val container = when {
+                            isError -> cs.errorContainer
+                            isSuccess -> extendedColors().successContainer
+                            else -> cs.surfaceVariant
+                        }
+                        val content = when {
+                            isError -> cs.onErrorContainer
+                            isSuccess -> extendedColors().onSuccessContainer
+                            else -> cs.onSurfaceVariant
+                        }
+                        Snackbar(
+                            snackbarData = data,
+                            shape = BadgeRadius.innerShape,
+                            containerColor = container,
+                            contentColor = content,
+                        )
                     }}
                 ) { pad ->
                     Crossfade(

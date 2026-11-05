@@ -24,8 +24,10 @@ import androidx.compose.material.icons.filled.SignalCellularNodata
 import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.BluetoothDisabled
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -39,75 +41,65 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.btdetails.badge.BadgeViewModel
 import com.btdetails.badge.BleState
 import com.btdetails.badge.RssiLevel
 import com.btdetails.badge.TransferState
+import com.btdetails.badge.ui.theme.BadgeRadius
+import com.btdetails.badge.ui.theme.BadgeSizes
+import com.btdetails.badge.ui.theme.BadgeSpacing
+import com.btdetails.badge.ui.theme.extendedColors
 import java.util.Locale
 
 /**
- * BLE 状态色: 由当前连接状态映射出背景 / 文字 / 强调色。
- * 颜色统一从 [MaterialTheme.colorScheme] 派生, 不再写死 Color(0xFF...), 深色模式对比度一致。
+ * BLE 状态色（只用于 8dp 状态点，不再整条换底色）。
+ * Connected 用语义绿而不是 tertiary（旧版橙色会让人误以为告警）。
  */
-private enum class BleStatusStyle {
-    Connected,
-    Connecting,
-    Scanning,
-    DisconnectedAutoReconnect,
-    DisconnectedFinal,
-    Idle;
-
-    companion object {
-        fun from(state: BleState): BleStatusStyle = when (state) {
-            is BleState.Connected -> Connected
-            is BleState.Connecting -> Connecting
-            is BleState.Scanning -> Scanning
-            is BleState.Disconnected ->
-                if (state.autoReconnecting) DisconnectedAutoReconnect else DisconnectedFinal
-            BleState.Idle -> Idle
-        }
+@Composable
+private fun statusDotColor(state: BleState): Color {
+    val ext = extendedColors()
+    return when (state) {
+        is BleState.Connected -> ext.success
+        is BleState.Connecting, is BleState.Scanning -> MaterialTheme.colorScheme.primary
+        is BleState.Disconnected ->
+            if (state.autoReconnecting) ext.warning else MaterialTheme.colorScheme.error
+        BleState.Idle -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 }
 
-/** 语义色对(容器色 / 其上文字色), 由状态枚举在 Composable 内解析 */
-private data class BleStatusColors(val container: Color, val onContainer: Color)
+/** 状态栏主文案（16sp，一行，超出省略） */
+private fun primaryStatusText(state: BleState): String = when (state) {
+    is BleState.Connected -> state.deviceName
+    is BleState.Connecting -> "连接中…"
+    is BleState.Scanning -> "正在扫描 XI-BADGE…"
+    is BleState.Disconnected ->
+        if (state.autoReconnecting) "自动重连中…" else "未连接"
+    BleState.Idle -> "未连接"
+}
 
-@Composable
-private fun BleStatusStyle.colors(): BleStatusColors = when (this) {
-    BleStatusStyle.Connected ->
-        BleStatusColors(MaterialTheme.colorScheme.tertiary, MaterialTheme.colorScheme.onTertiary)
-    BleStatusStyle.Connecting ->
-        BleStatusColors(MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.onSecondary)
-    BleStatusStyle.Scanning ->
-        BleStatusColors(
-            MaterialTheme.colorScheme.primaryContainer,
-            MaterialTheme.colorScheme.onPrimaryContainer
-        )
-    BleStatusStyle.DisconnectedAutoReconnect ->
-        BleStatusColors(
-            MaterialTheme.colorScheme.secondaryContainer,
-            MaterialTheme.colorScheme.onSecondaryContainer
-        )
-    BleStatusStyle.DisconnectedFinal ->
-        BleStatusColors(MaterialTheme.colorScheme.error, MaterialTheme.colorScheme.onError)
-    BleStatusStyle.Idle ->
-        BleStatusColors(
-            MaterialTheme.colorScheme.surfaceVariant,
-            MaterialTheme.colorScheme.onSurfaceVariant
-        )
+/** 状态栏副文案（13sp，一行，超出省略） */
+private fun secondaryStatusText(state: BleState): String = when (state) {
+    is BleState.Connected -> {
+        val rssi = if (state.rssi < 0) "RSSI ${state.rssi} dBm · ${RssiLevel.from(state.rssi).label}" else "已连接"
+        "${state.mac} · $rssi"
+    }
+    is BleState.Disconnected -> state.reason
+    is BleState.Scanning -> "请确保吧唧已开机且靠近手机"
+    is BleState.Connecting -> "正在建立 GATT 连接…"
+    BleState.Idle -> "到「图片」页点「扫描连接」开始配对"
 }
 
 /**
- * 顶部 BLE 状态栏(全局唯一)。
+ * 顶部 BLE 状态栏（全局唯一权威状态）。
  *
- * 改进点:
- *  - 背景色用 [animateColorAsState] 在状态切换时做 400ms 颜色过渡;
- *  - 文字色统一 [BleStatusStyle.onContainer];
- *  - 信号图标库保留 Filled(信号格无 Outlined 版本);
- *  - 蓝牙图标统一走 Outlined 风格。
+ * B1 改版：
+ *  - 背景改为中性 surface + 底部 1dp outlineVariant 分隔线（不再整条彩色横条）；
+ *  - 8dp 状态点承载语义色（绿=已连接 / 蓝=连接中 / 橙=自动重连 / 红=断开）；
+ *  - 标题 16sp、副标题 13sp，单行省略；
+ *  - 图传进度改为 2dp 主色进度条 + 13sp 单行统计；
+ *  - 成功/失败用语义色一行提示，不再染色整条。
  */
 @Composable
 fun BleStatusBar(
@@ -115,12 +107,12 @@ fun BleStatusBar(
     xfer: TransferState,
     modifier: Modifier = Modifier,
 ) {
-    val style = BleStatusStyle.from(state).colors()
-    val bg by animateColorAsState(
-        targetValue = style.container,
-        animationSpec = tween(durationMillis = 400),
-        label = "BleStatusBarBg",
+    val dotColor by animateColorAsState(
+        targetValue = statusDotColor(state),
+        animationSpec = tween(durationMillis = 200),
+        label = "BleStatusDot",
     )
+    val ext = extendedColors()
     val signalIcon = if (state is BleState.Connected && state.rssi < 0) {
         when (RssiLevel.from(state.rssi).level) {
             4 -> Icons.Default.SignalCellular4Bar
@@ -130,102 +122,143 @@ fun BleStatusBar(
         }
     } else null
 
-    Column(modifier.statusBarsPadding().fillMaxWidth().background(bg)) {
+    Column(
+        modifier.statusBarsPadding().fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+    ) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth()
+                .padding(horizontal = BadgeSpacing.lg, vertical = BadgeSpacing.sm),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = if (state is BleState.Connected) Icons.Outlined.Bluetooth
-                              else Icons.Outlined.BluetoothDisabled,
-                contentDescription = null,
-                tint = style.onContainer,
+            Box(
+                Modifier
+                    .size(BadgeSpacing.xs)
+                    .background(dotColor, BadgeRadius.pillShape)
             )
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(BadgeSpacing.sm))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = when (state) {
-                        is BleState.Connected -> "已连接 ${state.deviceName}"
-                        is BleState.Connecting -> "连接中…"
-                        is BleState.Scanning -> "扫描中…"
-                        is BleState.Disconnected -> "断开连接" +
-                            if (state.autoReconnecting) "（自动重连中）" else ""
-                        BleState.Idle -> "点击下方「图片」Tab 扫描连接"
-                    },
-                    color = style.onContainer,
-                    fontWeight = FontWeight.W500,
-                    fontSize = 14.sp,
+                    text = primaryStatusText(state),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                if (state is BleState.Connected) {
-                    Text(
-                        text = "${state.mac}   RSSI: ${state.rssi} dBm   信号: ${RssiLevel.from(state.rssi).label}",
-                        color = style.onContainer.copy(alpha = 0.85f),
-                        fontSize = 13.sp,
-                    )
-                } else if (state is BleState.Disconnected) {
-                    Text(
-                        text = state.reason,
-                        color = style.onContainer.copy(alpha = 0.8f),
-                        fontSize = 13.sp,
-                        maxLines = 2,
-                    )
-                }
+                Text(
+                    text = secondaryStatusText(state),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
+            Spacer(Modifier.width(BadgeSpacing.xs))
             if (signalIcon != null) {
-                Icon(signalIcon, null, tint = style.onContainer)
+                Icon(
+                    signalIcon,
+                    contentDescription = "信号 ${(state as? BleState.Connected)?.let { RssiLevel.from(it.rssi).label } ?: ""}",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(BadgeSizes.iconInline),
+                )
+            } else if (state is BleState.Connected) {
+                Icon(
+                    Icons.Outlined.Bluetooth,
+                    contentDescription = "蓝牙已连接",
+                    tint = ext.success,
+                    modifier = Modifier.size(BadgeSizes.iconInline),
+                )
+            } else {
+                Icon(
+                    Icons.Outlined.BluetoothDisabled,
+                    contentDescription = "蓝牙未连接",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(BadgeSizes.iconInline),
+                )
             }
         }
 
-        // 图传进度
+        // 图传进度（2dp 主色条 + 单行统计）
         if (xfer is TransferState.Sending) {
             LinearProgressIndicator(
                 progress = { xfer.progress },
-                modifier = Modifier.fillMaxWidth().height(3.dp),
-                color = style.onContainer,
-                trackColor = style.onContainer.copy(alpha = 0.2f),
-                drawStopIndicator = {},
+                modifier = Modifier.fillMaxWidth().height(2.dp),
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
             )
             Text(
-                text = "${xfer.filename}  ${(xfer.progress * 100).toInt()}%   " +
-                    "${xfer.bytesSent / 1024}/${xfer.totalBytes / 1024} KB   " +
-                    "${String.format(Locale.US, "%.1f", xfer.bps.toDouble() / 1024.0)} KB/s",
-                color = style.onContainer,
-                fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 12.dp),
+                text = "%s  %d%%  %d/%d KB  %.1f KB/s".format(
+                    Locale.US,
+                    xfer.filename,
+                    (xfer.progress * 100).toInt(),
+                    xfer.bytesSent / 1024,
+                    xfer.totalBytes / 1024,
+                    xfer.bps.toDouble() / 1024.0,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = BadgeSpacing.lg, vertical = BadgeSpacing.xxs),
             )
         } else if (xfer is TransferState.Success) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = BadgeSpacing.lg, vertical = BadgeSpacing.xxs),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(BadgeSpacing.xs),
             ) {
-                Icon(Icons.Outlined.CheckCircle, null, tint = style.onContainer)
-                Spacer(Modifier.width(6.dp))
+                Icon(
+                    Icons.Outlined.CheckCircle,
+                    contentDescription = null,
+                    tint = ext.success,
+                    modifier = Modifier.size(16.dp),
+                )
                 Text(
-                    "✔ 推送成功 ${xfer.filename}（${String.format(Locale.US, "%.1fs", xfer.elapsedMs / 1000.0)}）",
-                    color = style.onContainer,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.W500,
+                    "推送成功 ${xfer.filename}（${String.format(Locale.US, "%.1fs", xfer.elapsedMs / 1000.0)}）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.success,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         } else if (xfer is TransferState.Failed) {
-            Text(
-                "✖ 推送失败: ${xfer.reason}",
-                color = style.onContainer.copy(alpha = 0.95f),
-                fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                maxLines = 2,
-            )
+            Row(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = BadgeSpacing.lg, vertical = BadgeSpacing.xxs),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(BadgeSpacing.xs),
+            ) {
+                Icon(
+                    Icons.Outlined.ErrorOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    "推送失败：${xfer.reason}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                )
+            }
         }
+
+        HorizontalDivider(
+            thickness = 1.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+        )
     }
 }
 
 /**
  * 底部导航栏(全局唯一)。
  *
- * 改进点:
- *  - 图标全部 Outlined(更现代线性风);
- *  - 选中态颜色走 colorScheme.primary, 未选中走 onSurfaceVariant;
- *  - 切换时颜色 300ms 过渡(NavigationBarItemDefaults 内部已带 ripple + indicator)。
+ * - 图标全部 Outlined(更现代线性风);
+ * - 选中态颜色走 colorScheme.primary, 未选中走 onSurfaceVariant;
+ * - 切换时颜色 300ms 过渡(NavigationBarItemDefaults 内部已带 ripple + indicator)。
  */
 @Composable
 fun BottomNav(
@@ -242,7 +275,7 @@ fun BottomNav(
             NavigationBarItem(
                 selected = idx == i,
                 onClick = { vm.switchTab(i) },
-                icon = { Icon(icon, contentDescription = null) },
+                icon = { Icon(icon, contentDescription = label) },
                 label = { Text(label) },
                 colors = NavigationBarItemDefaults.colors(
                     selectedIconColor = MaterialTheme.colorScheme.primary,

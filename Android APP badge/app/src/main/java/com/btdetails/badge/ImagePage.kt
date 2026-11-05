@@ -23,7 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.BluetoothDisabled
+import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.Cached
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
@@ -58,11 +58,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.btdetails.badge.permissions.PermissionManager
 import com.btdetails.badge.ui.components.EmptyState
+import com.btdetails.badge.ui.theme.BadgeSizes
+import com.btdetails.badge.ui.theme.BadgeSpacing
+import com.btdetails.badge.ui.theme.pageContentPadding
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -210,10 +214,10 @@ fun ImagePage(
     androidx.compose.foundation.layout.Column(
         modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .padding(pageContentPadding())
             .verticalScroll(rememberScrollState()),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(BadgeSpacing.sm)
     ) {
         if (needSettings) {
             TextButton(onClick = { PermissionManager.openAppSettings(ctx) }) {
@@ -222,7 +226,9 @@ fun ImagePage(
             }
         }
 
-        ConnectBanner(state, onScan = {
+        // 连接状态统一由顶部状态栏展示；这里只保留“未连接时的唯一下拉动作”，
+        // 不再重复展示设备名/MAC/断开按钮（三处状态已收敛为一处权威）。
+        ConnectActionRow(state, onScan = {
             if (state is BleState.Scanning) {
                 // 扫描期间按钮变成"取消扫描"，不再强制等 10s 超时
                 ble?.cancelScan()
@@ -239,7 +245,7 @@ fun ImagePage(
                     permLauncher.launch(need.toTypedArray())
                 }
             } else ble?.scanAndConnect()
-        }, onDisconnect = { ble?.disconnect() })
+        })
 
         Card(
             Modifier.fillMaxWidth(),
@@ -517,84 +523,65 @@ fun ImagePage(
 }
 
 @Composable
-private fun ConnectBanner(
+private fun ConnectActionRow(
     state: BleState,
     onScan: () -> Unit,
-    onDisconnect: () -> Unit
 ) {
-    Card(
-        shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = when (state) {
-                is BleState.Connected ->
-                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
-                is BleState.Scanning, is BleState.Connecting ->
-                    MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f)
-                else ->
-                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f)
-            }
-        )
+    // 已连接时不再占用首屏空间，状态由顶部状态栏展示
+    if (state is BleState.Connected) return
+    val connecting = state is BleState.Connecting
+    val scanning = state is BleState.Scanning
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = BadgeSpacing.xxs),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(BadgeSpacing.sm),
     ) {
-        Row(
-            Modifier.fillMaxWidth().padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
+        Icon(
+            Icons.Outlined.Bluetooth,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(BadgeSizes.iconInline),
+        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = if (scanning) "正在扫描 XI-BADGE…" else "尚未连接吧唧",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+            )
+            Text(
+                text = when {
+                    scanning -> "请让吧唧保持开机并靠近手机"
+                    state is BleState.Disconnected && !state.autoReconnecting -> state.reason
+                    else -> "扫描并配对你的吧唧"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Button(
+            onClick = onScan,
+            enabled = !connecting,
+            modifier = Modifier.height(BadgeSizes.buttonHeight),
         ) {
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = when (state) {
-                        is BleState.Connected -> "✅ 已连接 ${state.deviceName}"
-                        is BleState.Scanning -> "🔍 正在扫描 XI-BADGE…"
-                        is BleState.Connecting -> "⏳ 连接中…"
-                        is BleState.Disconnected ->
-                            if (state.autoReconnecting) "🔁 自动重连中…" else "❌ 未连接吧唧"
-                        BleState.Idle -> "💡 点击扫描连接吧唧"
-                    },
-                    fontWeight = FontWeight.W600,
-                    fontSize = 15.sp,
-                    color = MaterialTheme.colorScheme.onSurface,
+            when {
+                connecting -> CircularProgressIndicator(
+                    Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary
                 )
-                if (state is BleState.Disconnected && !state.autoReconnecting) {
-                    Text(
-                        text = state.reason,
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
+                scanning -> Icon(Icons.Outlined.Close, null, Modifier.size(18.dp))
+                else -> Icon(Icons.Outlined.Bluetooth, null, Modifier.size(18.dp))
             }
-            if (state is BleState.Connected) {
-                ElevatedButton(
-                    onClick = onDisconnect,
-                    modifier = Modifier.height(48.dp)
-                ) {
-                    Icon(Icons.Outlined.BluetoothDisabled, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("断开", fontSize = 14.sp)
-                }
-            } else {
-                val connecting = state is BleState.Connecting
-                val scanning = state is BleState.Scanning
-                Button(
-                    onClick = onScan,
-                    enabled = !connecting,
-                    modifier = Modifier.height(48.dp)
-                ) {
-                    when {
-                        connecting -> CircularProgressIndicator(
-                            Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                        scanning -> Icon(Icons.Outlined.Close, null, Modifier.size(18.dp))
-                        else -> Icon(Icons.Outlined.Photo, null, Modifier.size(18.dp))
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        if (connecting) "连接中…" else if (scanning) "取消扫描" else "扫描连接",
-                        fontSize = 14.sp
-                    )
-                }
-            }
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (connecting) "连接中…" else if (scanning) "取消扫描" else "扫描连接",
+                style = MaterialTheme.typography.labelLarge,
+            )
         }
     }
 }
