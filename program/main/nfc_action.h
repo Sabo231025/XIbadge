@@ -209,5 +209,3 @@ void nfc_action_stop_capture(void);
 esp_err_t nfc_action_write_ndef_text(const char *text);
 esp_err_t nfc_action_write_ndef_uri(const char *uri);
 
-/* ---- 诊断: 打印当前加载的全部规则(UID/IMG/SOUND/AUDIO/VIDEO), 排查"刷卡只响一声" ---- */
-void nfc_action_dump_rules(void);

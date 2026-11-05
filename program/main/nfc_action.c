@@ -2057,7 +2057,8 @@ bool nfc_action_get_last_combo(char *out_uid1, char *out_uid2, size_t buf_size)
 {
     action_lock();
     bool found = (s_last_combo_uid1[0] != '\0');
-    if (found) {
+    /* P3-41: buf_size==0 时 buf_size-1 会下溢; 此时只返回 found, 不写缓冲 */
+    if (found && buf_size > 0) {
         if (out_uid1) {
             strncpy(out_uid1, s_last_combo_uid1, buf_size - 1);
             out_uid1[buf_size - 1] = '\0';
@@ -2410,7 +2411,8 @@ bool nfc_action_get_rule_ext(const char *uid_hex,
 {
     action_lock();
     for (int i = 0; i < s_nactions; i++) {
-        if (s_actions[i].type != RULE_NORMAL) continue;
+        /* P3-41: 不再只查 RULE_NORMAL。COUNT/COMBO/CAROUSEL/RANDOM/WHEN/CHAIN
+         * 同样以 uid_hex 索引, 扩展查询必须能命中它们, 否则 out_type 形同虚设。 */
         bool match = false;
         if (uid_hex == NULL && s_actions[i].uid_hex == NULL) {
             match = true;
