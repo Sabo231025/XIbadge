@@ -1,53 +1,42 @@
-| Supported Targets | ESP32 | ESP32-C2 | ESP32-C3 | ESP32-C5 | ESP32-C6 | ESP32-C61 | ESP32-H2 | ESP32-P4 | ESP32-S2 | ESP32-S3 | Linux |
-| ----------------- | ----- | -------- | -------- | -------- | -------- | --------- | -------- | -------- | -------- | -------- | ----- |
+# 电子吧唧固件（ESP32-S3 / ESP-IDF 5.5.5）
 
-# Hello World Example
+## 目标与依赖
 
-Starts a FreeRTOS task to print "Hello World".
+- MCU：ESP32-S3，16MB Flash，8MB PSRAM（Quad，40MHz）
+- 框架：ESP-IDF v5.5.5，目标 `esp32s3`
+- 入口：`main/main.c` 的 `app_main()`
 
-(See the README.md file in the upper level 'examples' directory for more information about examples.)
+## 构建
 
-## How to use example
-
-Follow detailed instructions provided specifically for this example.
-
-Select the instructions depending on Espressif chip installed on your development board:
-
-- [ESP32 Getting Started Guide](https://docs.espressif.com/projects/esp-idf/en/stable/get-started/index.html)
-- [ESP32-S2 Getting Started Guide](https://docs.espressif.com/projects/esp-idf/en/latest/esp32s2/get-started/index.html)
-
-
-## Example folder contents
-
-The project **hello_world** contains one source file in C language [hello_world_main.c](main/hello_world_main.c). The file is located in folder [main](main).
-
-ESP-IDF projects are built using CMake. The project build configuration is contained in `CMakeLists.txt` files that provide set of directives and instructions describing the project's source files and targets (executable, library, or both).
-
-Below is short explanation of remaining files in the project folder.
-
-```
-├── CMakeLists.txt
-├── pytest_hello_world.py      Python script used for automated testing
-├── main
-│   ├── CMakeLists.txt
-│   └── hello_world_main.c
-└── README.md                  This is the file you are currently reading
+```powershell
+cd program
+idf.py set-target esp32s3
+idf.py build
 ```
 
-For more information on structure and contents of ESP-IDF projects, please refer to Section [Build System](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/build-system.html) of the ESP-IDF Programming Guide.
+## 烧录与监视
 
-## Troubleshooting
+```powershell
+idf.py -p COM3 flash monitor
+```
 
-* Program upload failure
+OTA 已下线（2026-11-04），目前只能 USB 烧录。
 
-    * Hardware connection is not correct: run `idf.py -p PORT monitor`, and reboot your board to see if there are any output logs.
-    * The baud rate for downloading is too high: lower your baud rate in the `menuconfig` menu, and try again.
+## 分区
 
-## Technical support and feedback
+唯一真源为 `partitions.csv`：
 
-Please use the following feedback channels:
+| 分区 | 偏移 | 大小 |
+|---|---|---|
+| nvs | 0x9000 | 24KB |
+| phy_init | 0xF000 | 4KB |
+| factory | 0x10000 | 12MB |
+| coredump | 0xC10000 | 256KB |
 
-* For technical queries, go to the [esp32.com](https://esp32.com/) forum
-* For a feature request or bug report, create a [GitHub issue](https://github.com/espressif/esp-idf/issues)
+分区表变更需要整片重刷分区表（`idf.py flash` 会自动写 0x8000）；NVS 在 0x9000，正常刷机不会清空 Wi-Fi 配置，只有 `erase-flash` 才会。
 
-We will get back to you as soon as possible.
+## 配置约定
+
+- `sdkconfig.defaults` 是“防 Set Target 重置”的基线：任何手工调参必须同时写入 `sdkconfig` 和 `sdkconfig.defaults`，否则 VS Code 扩展执行 Set Target（fullclean + 重新生成）时会回落 IDF 默认值。
+- `sdkconfig.old` 是 Kconfig 自动备份，不入库。
+- 崩溃现场落在 coredump 分区（ELF 格式），取回与分析见 `.trae/reviews/firmware-review-2026-11-04.md` 的 P2-36 小节。
