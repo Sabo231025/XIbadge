@@ -31,6 +31,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
@@ -90,6 +91,20 @@ class BadgeViewModel : ViewModel() {
 
     /** BleService Binder 绑定 */
     val bleService = MutableStateFlow<BleService?>(null)
+
+    /* ---- 设置页展示值 (P2-07) ----
+     * 放在 ViewModel 而不是 SettingsPage 的 remember: Crossfade 切 Tab 会销毁设置页整棵
+     * 组合树, remember 值随即丢失并回到硬编码默认值(设备实际值仍是改过的), 用户会误判
+     * "没生效"并反复重写。ViewModel 生命周期长于页面, 切换回来可保持上次填写值。
+     * 注意: 协议当前没有"读配置"命令, 因此这里只能保证"本 APP 会话内一致", 首次进入
+     * 仍以默认值为初始展示, 不代表设备真实状态——该限制待协议补读配置后消除。 */
+    val settingsBrightness = mutableStateOf(80f)
+    val settingsVolume = mutableStateOf(50f)
+    val settingsDimSec = mutableStateOf(20)
+    val settingsOffSec = mutableStateOf(120)
+    val settingsThemeIndex = mutableStateOf(0)
+    val settingsUse24h = mutableStateOf(1)
+    val settingsSleepMin = mutableStateOf(5)
 
     /** 当前底部 Tab：0 图片 / 1 语音 / 2 设置 */
     private val _tabIndex = MutableStateFlow(0)

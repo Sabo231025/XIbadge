@@ -61,7 +61,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -211,7 +210,7 @@ fun SettingsPageScreen(
         }
 
         // A1 亮度
-        var brightness by remember { mutableFloatStateOf(80f) }
+        var brightness by vm.settingsBrightness   // 提升到 VM: 切 Tab 重建后仍保留上次填写值
         CardItem(Icons.Outlined.Palette, "屏幕亮度") {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -234,7 +233,7 @@ fun SettingsPageScreen(
         }
 
         // A1.5 提示音音量(设备输出满幅硬顶 80%, 喇叭供电上限)
-        var volume by remember { mutableFloatStateOf(50f) }
+        var volume by vm.settingsVolume
         CardItem(Icons.Outlined.VolumeUp, "提示音音量",
             desc = "刷卡提示音 / TTS 播报共用; 输出满幅已限 80% 保护喇叭") {
             Row(
@@ -258,8 +257,8 @@ fun SettingsPageScreen(
         }
 
         // A1.6 背光自动调光/熄灭
-        var dimSec by remember { mutableIntStateOf(20) }
-        var offSec by remember { mutableIntStateOf(120) }
+        var dimSec by vm.settingsDimSec
+        var offSec by vm.settingsOffSec
         CardItem(Icons.Outlined.BrightnessMedium, "背光自动调光",
             desc = "无操作后先调光再熄灭; 即时生效并持久化到吧唧") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -313,7 +312,7 @@ fun SettingsPageScreen(
         }
 
         // A3 主题色
-        var themeIndex by remember { mutableIntStateOf(0) }
+        var themeIndex by vm.settingsThemeIndex
         val themeColors = listOf(
             Triple(Color(0xFF111111), "深黑", 0),
             Triple(Color(0xFFF5F5F5), "纯白", 1),
@@ -389,7 +388,7 @@ fun SettingsPageScreen(
         }
 
         // A4 时间制式(12/24h, 设备端立即刷新并持久化)
-        var use24h by remember { mutableIntStateOf(1) }
+        var use24h by vm.settingsUse24h
         CardItem(Icons.Outlined.Schedule, "时间制式") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -411,7 +410,7 @@ fun SettingsPageScreen(
         }
 
         // A4.5 闲置自动深睡超时
-        var sleepMin by remember { mutableIntStateOf(5) }
+        var sleepMin by vm.settingsSleepMin
         CardItem(Icons.Outlined.Bedtime, "自动休眠",
             desc = "无操作达到该时长后进入深度睡眠(KEY/触摸可唤醒)") {
             Row(
