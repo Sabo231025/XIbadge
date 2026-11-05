@@ -1007,7 +1007,10 @@ static esp_attr_value_t char_val_dev_info_read = {
     .attr_len = sizeof(dev_info_read_buf),
     .attr_value = dev_info_read_buf,
 };
-static esp_attr_control_t control_dev_info_read = { .auto_rsp = ESP_GATT_AUTO_RSP };
+/* 0x1001 是动态 JSON(堆/运行时长每次读都变), 必须由应用回响应:
+ * AUTO_RSP 下协议栈发的是建库时缓存的旧值, 在读回调里改 attr_len 不会生效,
+ * APP 只能拿到 512 字节空缓冲 → 解析不到 ble_caps。 */
+static esp_attr_control_t control_dev_info_read = { .auto_rsp = ESP_GATT_RSP_BY_APP };
 static esp_gatt_srvc_id_t server_id_dev_info = {
     .id.uuid.len = ESP_UUID_LEN_16,
     .id.uuid.uuid.uuid16 = DEV_INFO_SERVICE_UUID,
@@ -1020,11 +1023,13 @@ static esp_bt_uuid_t dev_info_read_uuid = {
 };
 
 /* ---------------- NFC 编辑服务 0x1200 (Phase 2: 手机端 NFC 规则编辑器) ----------------
- * 三特征:
+ * 四特征:
  *   0x1201 file_read     WRITE: 文件名(≤22B)      → NOTIFY 分片内容 + 最后 0 长包 EOF
  *   0x1202 file_write    WRITE: [namelen 4B LE][name≤22B][contentlen 4B LE][content]
  *                                                    → NOTIFY 1B 状态码 (0 成功)
  *   0x1203 capture_uid   WRITE: 0x01               → NOTIFY [uidlen 1B][UID 4/7/10B]
+ *   0x1204 exec_uid      WRITE: UID ASCII(8/14/20) 或 UID1+UID2 → NOTIFY [0xFD][状态码]
+ *                                                    (v1.5 按 UID 手动触发规则, 无卡联调)
  * 所有写入仅加密链路允许 (P0 安全基线, 防止任意 BLE 设备读/改 NFC 规则文件)。
  * file_read/file_write 仅接受 SD 根目录白名单文件 (nfc_map.txt / nfc_punch.log), 杜绝任意路径穿越。 */
 
@@ -1032,6 +1037,7 @@ static uint16_t nfc_edit_service_handle = 0;
 static uint16_t nfc_edit_file_read_handle = 0;
 static uint16_t nfc_edit_file_write_handle = 0;
 static uint16_t nfc_edit_capture_handle = 0;
+static uint16_t nfc_edit_exec_handle = 0;         /* 0x1204 按 UID 执行规则 (v1.5) */
 static uint16_t nfc_edit_ccc_read_handle = 0;     /* file_read CCC (0x2902) */
 static uint16_t nfc_edit_ccc_capture_handle = 0;  /* capture_uid CCC */
 static bool     s_nfc_read_notify_enabled = false;
@@ -1071,9 +1077,17 @@ static esp_attr_value_t char_val_nfc_edit_capture = {
     .attr_len = sizeof(nfc_edit_capture_buf),
     .attr_value = nfc_edit_capture_buf,
 };
+/* 0x1204 写入值: 纯 ASCII UID 串(或 UID1+UID2), 无帧头; AUTO_RSP 直接收完整值 */
+static uint8_t nfc_edit_exec_buf[NFC_EXEC_PAYLOAD_MAX] = {0};
+static esp_attr_value_t char_val_nfc_edit_exec = {
+    .attr_max_len = sizeof(nfc_edit_exec_buf),
+    .attr_len = sizeof(nfc_edit_exec_buf),
+    .attr_value = nfc_edit_exec_buf,
+};
 static esp_attr_control_t control_nfc_edit_file_read = { .auto_rsp = ESP_GATT_AUTO_RSP };
 static esp_attr_control_t control_nfc_edit_file_write = { .auto_rsp = ESP_GATT_AUTO_RSP };
 static esp_attr_control_t control_nfc_edit_capture = { .auto_rsp = ESP_GATT_AUTO_RSP };
+static esp_attr_control_t control_nfc_edit_exec = { .auto_rsp = ESP_GATT_AUTO_RSP };
 static esp_attr_control_t control_nfc_edit_read_ccc = { .auto_rsp = ESP_GATT_AUTO_RSP };
 static esp_attr_control_t control_nfc_edit_capture_ccc = { .auto_rsp = ESP_GATT_AUTO_RSP };
 /* CCC 描述符 UUID 0x2902: 与 image_edit/voice_tx 同一个 BLE_CCC_UUID。
@@ -1110,6 +1124,10 @@ static esp_bt_uuid_t nfc_edit_file_write_uuid = {
 static esp_bt_uuid_t nfc_edit_capture_uuid = {
     .len = ESP_UUID_LEN_16,
     .uuid.uuid16 = NFC_EDIT_CAPTURE_UID_UUID,
+};
+static esp_bt_uuid_t nfc_edit_exec_uuid = {
+    .len = ESP_UUID_LEN_16,
+    .uuid.uuid16 = NFC_EDIT_EXEC_UID_UUID,
 };
 
 /* NFC 编辑器允许读写的 SD 根目录白名单 (大小写敏感, 仅文件名, 禁止路径分隔符) */
@@ -2572,7 +2590,8 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     esp_ble_gatts_start_service(dev_info_service_handle);
                     ESP_LOGI(CONN_TAG, "设备信息服务已启动");
                     /* 设备信息服务就绪后, 创建 NFC 编辑器服务 (Phase 2) */
-                    GATTS_CREATE_SVC(gatts_if, &server_id_nfc_edit, 10);
+                    /* v1.5: 服务属性数 10→12, 为 exec_uid(声明+值) 留出空间 */
+                    GATTS_CREATE_SVC(gatts_if, &server_id_nfc_edit, 12);
                 } else if (param->add_char.char_uuid.uuid.uuid16 == (uint16_t)NFC_EDIT_FILE_READ_UUID) {
                     nfc_edit_file_read_handle = param->add_char.attr_handle;
                     ESP_LOGI(CONN_TAG, "NFC file_read 特征创建成功,句柄: %d", nfc_edit_file_read_handle);
@@ -2600,7 +2619,7 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 } else if (param->add_char.char_uuid.uuid.uuid16 == (uint16_t)NFC_EDIT_CAPTURE_UID_UUID) {
                     nfc_edit_capture_handle = param->add_char.attr_handle;
                     ESP_LOGI(CONN_TAG, "NFC capture_uid 特征创建成功,句柄: %d", nfc_edit_capture_handle);
-                    /* 挂 capture CCC 后启动服务 */
+                    /* 挂 capture CCC 后加 exec_uid(0x1204), 再启动服务 */
                     GATTS_ADD_DESCR(
                         nfc_edit_service_handle,
                         &nfc_edit_ccc_uuid_cap,
@@ -2608,6 +2627,12 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                         &char_val_nfc_cap_ccc,
                         &control_nfc_edit_capture_ccc
                     );
+                } else if (param->add_char.char_uuid.uuid.uuid16 == (uint16_t)NFC_EDIT_EXEC_UID_UUID) {
+                    nfc_edit_exec_handle = param->add_char.attr_handle;
+                    ESP_LOGI(CONN_TAG, "NFC exec_uid 特征创建成功,句柄: %d → 启动 NFC 编辑服务", nfc_edit_exec_handle);
+                    esp_ble_gatts_start_service(nfc_edit_service_handle);
+                    /* NFC 编辑服务就绪后, 创建设备配置服务 (0x1400) */
+                    GATTS_CREATE_SVC(gatts_if, &server_id_config, 6);
                 } else if (param->add_char.char_uuid.uuid.uuid16 == (uint16_t)CONFIG_WRITE_UUID) {
                     config_write_handle = param->add_char.attr_handle;
                     ESP_LOGI(CONN_TAG, "设备配置写入特征创建成功,句柄: %d", config_write_handle);
@@ -2677,11 +2702,16 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                         );
                     } else {
                         nfc_edit_ccc_capture_handle = param->add_char_descr.attr_handle;
-                        ESP_LOGI(CONN_TAG, "NFC capture_uid CCC 创建成功,句柄: %d → 启动 NFC 编辑服务",
-                                 nfc_edit_ccc_capture_handle);
-                        esp_ble_gatts_start_service(nfc_edit_service_handle);
-                        /* NFC 编辑服务就绪后, 创建设备配置服务 (0x1400) */
-                        GATTS_CREATE_SVC(gatts_if, &server_id_config, 6);
+                        ESP_LOGI(CONN_TAG, "NFC capture_uid CCC 创建成功,句柄: %d", nfc_edit_ccc_capture_handle);
+                        /* CCC 必须紧跟所属特征, 所以 exec_uid 只能加在 capture CCC 之后 */
+                        GATTS_ADD_CHAR(
+                            nfc_edit_service_handle,
+                            &nfc_edit_exec_uuid,
+                            ESP_GATT_PERM_WRITE_ENCRYPTED,
+                            ESP_GATT_CHAR_PROP_BIT_WRITE,
+                            &char_val_nfc_edit_exec,
+                            &control_nfc_edit_exec
+                        );
                     }
                 } else if (param->add_char_descr.service_handle == notify_service_handle) {
                     notify_ack_ccc_handle = param->add_char_descr.attr_handle;
@@ -2723,7 +2753,24 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     IP2STR(&ip.ip), sd_total, sd_free,
                     (unsigned long)esp_get_free_heap_size(), up_s,
                     (unsigned)BLE_CAP_NFC_CHUNK);
-                char_val_dev_info_read.attr_len = p - (char *)dev_info_read_buf;
+                /* RSP_BY_APP: 手动回当前 JSON(长度按实际内容, 不带尾部空缓冲) */
+                uint16_t len = (uint16_t)(p - (char *)dev_info_read_buf);
+                if (len > sizeof(((esp_gatt_rsp_t *)0)->attr_value.value)) {
+                    len = sizeof(((esp_gatt_rsp_t *)0)->attr_value.value);
+                }
+                esp_gatt_rsp_t rsp;
+                memset(&rsp, 0, sizeof(rsp));
+                rsp.attr_value.handle = param->read.handle;
+                rsp.attr_value.len = len;
+                memcpy(rsp.attr_value.value, dev_info_read_buf, len);
+                esp_err_t rr = esp_ble_gatts_send_response(gatts_if, param->read.conn_id,
+                                                           param->read.trans_id,
+                                                           ESP_GATT_OK, &rsp);
+                if (rr != ESP_OK) {
+                    ESP_LOGE(CONN_TAG, "设备信息响应发送失败: %s", esp_err_to_name(rr));
+                }
+                ESP_LOGI(CONN_TAG, "设备信息读取: 返回 %u 字节 (ble_caps=%u)",
+                         (unsigned)len, (unsigned)BLE_CAP_NFC_CHUNK);
                 break;
             }
             break;
@@ -3180,6 +3227,31 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 }
                 ESP_LOGI(CONN_TAG, "NFC capture_uid: 进入一次性捕获模式");
                 nfc_action_start_capture_ext(nfc_edit_on_captured);
+            } else if (param->write.handle == nfc_edit_exec_handle) {
+                /* 0x1204 WRITE: 纯 ASCII UID (8/14/20 hex) 或 UID1+UID2 → 立即执行规则
+                 * 结果经 file_read notify 回 [0xFD][NFCEDIT_ERR_*]。
+                 * 并发策略: 与真实刷卡一致的"最新动作接管" —— 先取消当前动作再执行,
+                 * 不做设备忙拒绝 (GATTS 写回调串行, 不存在两个手动触发并行进入)。 */
+                if (param->write.len == 0 || param->write.len > NFC_EXEC_PAYLOAD_MAX) {
+                    ESP_LOGW(CONN_TAG, "NFC exec_uid: 长度非法 %u (上限 %d)",
+                             (unsigned)param->write.len, NFC_EXEC_PAYLOAD_MAX);
+                    nfc_edit_notify_write_result(NFCEDIT_ERR_BAD_UID);
+                    break;
+                }
+                char uidbuf[NFC_EXEC_PAYLOAD_MAX + 1];
+                memcpy(uidbuf, param->write.value, param->write.len);
+                uidbuf[param->write.len] = '\0';
+                ESP_LOGI(CONN_TAG, "NFC exec_uid(来源=APP 手动触发): '%s' (%uB)",
+                         uidbuf, (unsigned)param->write.len);
+                esp_err_t er = nfc_action_execute_uid(uidbuf);
+                uint8_t code = (er == ESP_OK) ? NFCEDIT_ERR_OK :
+                               (er == ESP_ERR_NOT_FOUND) ? NFCEDIT_ERR_NO_RULE :
+                               NFCEDIT_ERR_BAD_UID;
+                nfc_edit_notify_write_result(code);
+                if (er != ESP_OK) {
+                    ESP_LOGW(CONN_TAG, "NFC exec_uid 失败: %s (code=%u)",
+                             esp_err_to_name(er), (unsigned)code);
+                }
             } else if (param->write.handle == notify_text_handle) {
                 /* 0x1101 WRITE: [cat 1B][text ≤199B UTF-8] → 上屏 + ACK */
                 notify_handle_text(param->write.value, param->write.len);

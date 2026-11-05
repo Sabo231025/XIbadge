@@ -1,6 +1,6 @@
 {
   "_comment": "电子吧唧 BLE 协议单一真源 (Single Source of Truth)。双端常量由此文件生成: tools/gen_ble_protocol.py -> 固件 ble_protocol.h + APP BleProtocolGen.kt。修改协议时只改这里, 然后运行生成脚本, 禁止手改生成文件。",
-  "protocol_version": "1.4",
+  "protocol_version": "1.5",
   "device_name": "XI-BADGE",
   "services": {
     "image": {
@@ -62,7 +62,8 @@
       "chars": {
         "file_read": "0x1201",
         "file_write": "0x1202",
-        "capture_uid": "0x1203"
+        "capture_uid": "0x1203",
+        "exec_uid": "0x1204"
       }
     },
     "config": {
@@ -137,7 +138,9 @@
     "err_no_session": 9,
     "err_ver": 10,
     "err_overflow": 11,
-    "_comment": "0x1200 读写状态码: 经 file_read notify 通道回传 [0xFD][err], APP 按此表显示用户可读文案。7~11 为 v1.4 分片写入新增"
+    "err_no_rule": 12,
+    "err_bad_uid": 13,
+    "_comment": "0x1200 读写状态码: 经 file_read notify 通道回传 [0xFD][err], APP 按此表显示用户可读文案。7~11 为 v1.4 分片写入新增; 12/13 为 v1.5 按 UID 执行新增(未命中规则/UID 格式非法)"
   },
   "nfc_chunk": {
     "_comment": "0x1202 分片写入 (v1.4 新增, 仅固件侧已实现)。老 APP 继续发整帧时走 prepare write / 短写, 首字节为 namelen(Little Endian 且 namelen<=64, 第 2/3 字节恒为 0), 与 magic 'B''1' 不可能碰撞。新 APP 在整帧 > MTU-3 时改用分片帧。",
@@ -152,6 +155,13 @@
     "cap_bit": 1,
     "_hdr_comment": "帧头 14B: [0]magic0 0x42 [1]magic1 0x31 [2]ver [3]flags [4..5]session_id u16 LE [6..7]seq u16 LE [8..11]total_len u32 LE [12..13]chunk_len u16 LE, 随后 payload。chunk_max = MTU - 3(ATT 头) - 14。max_total = 4+64+4+65536(与 NFC_EDIT_WRITE_BUF_CAP 一致)。",
     "_flow_comment": "seq 从 0 连续递增; seq=0 开启/重启会话(旧会话直接作废); LAST=0x01 标记末片且累计长度必须等于 total_len; ABORT=0x02 由 APP 主动放弃, 固件静默释放缓冲。乱序/丢片/重复(seq != 期望值)回 err_seq 并作废会话; 无会话收到 seq>0 回 err_no_session; 单帧总超时 10s(从 seq=0 起算, esp_timer 一次性计时)回 err_timeout; 重传由 APP 整帧从 seq=0 重新发送, 固件不做逐片重传。并发: 同一时刻仅允许一个重组会话, 且沿用 nfc_file_job_active 忙碌标志保证落盘串行。"
+  },
+  "nfc_exec": {
+    "_comment": "0x1204 按 UID 执行规则(v1.5 新增, 仅固件实现): 写入值为纯 ASCII UID 串, 无帧头/无长度字段; 单卡 8/14/20 位十六进制(4/7/10 字节 UID), COMBO 用分隔符连接两个 UID。写入即触发, 结果经 file_read notify 回 [0xFD][err]。手动触发不置卡片在场状态、不写刷卡计数/组合记忆/打卡日志; 规则命中的是同一套查找与动作分发, 动作执行与真实刷卡完全一致。",
+    "uid_hex_max": 20,
+    "combo_sep": "+",
+    "payload_max": 41,
+    "_payload_comment": "payload_max = uid_hex_max*2 + 1 (组合分隔符) = 41; 超过 MTU-3 时 APP 需走 prepare write, 固件在 EXEC 后取完整值"
   },
   "wifi_cfg": {
     "ssid_max": 32,

@@ -1,6 +1,7 @@
 #include "nfc_action.h"
 
 #include "nfc.h"
+#include "ble_protocol.h"   /* NFC_EXEC_* 常量(协议真源生成) */
 #include "audio.h"
 #include "pages.h"
 #include "pages_internal.h"
@@ -1709,6 +1710,165 @@ static void stay_timer_cb(TimerHandle_t tmr)
     }
 }
 
+/* 规则动作分发: 真实刷卡与 APP 手动触发(0x1204)共用, 保证动作执行完全一致。 */
+static void dispatch_rule(rule_type_t rule, const action_snapshot_t *snap, const char *hex)
+{
+    switch (rule) {
+        case RULE_COMBO:
+            execute_action(&snap->act);
+            nfc_toast_async("组合触发!");
+            break;
+        case RULE_COUNT:
+            execute_action(&snap->act);
+            nfc_toast_async("计数彩蛋触发!");
+            break;
+        case RULE_CAROUSEL:
+            execute_carousel(&snap->act, hex);
+            nfc_toast_async("轮播切换");
+            break;
+        case RULE_RANDOM:
+            execute_random(&snap->act, hex);
+            nfc_toast_async("随机动作!");
+            break;
+        case RULE_WHEN:
+            execute_when(&snap->act);
+            nfc_toast_async("时段规则");
+            break;
+        case RULE_CHAIN:
+            schedule_chain(&snap->act);
+            nfc_toast_async("动作链开始");
+            break;
+        case RULE_NORMAL:
+        default:
+            execute_action(&snap->act);
+            nfc_toast_async("识别到卡片");
+            break;
+    }
+}
+
+/* 单个 UID 段: 8/14/20 位十六进制 (4/7/10 字节 UID); 已转大写 */
+static bool exec_uid_seg_ok(const char *s)
+{
+    size_t n = strlen(s);
+    if (n != 8 && n != 14 && n != 20) return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return false;
+    }
+    return true;
+}
+
+esp_err_t nfc_action_execute_uid(const char *uid_hex)
+{
+    if (uid_hex == NULL) return ESP_ERR_INVALID_ARG;
+    char buf[NFC_EXEC_PAYLOAD_MAX + 1];
+    size_t raw = strlen(uid_hex);
+    if (raw == 0 || raw > NFC_EXEC_PAYLOAD_MAX) return ESP_ERR_INVALID_ARG;
+    memcpy(buf, uid_hex, raw + 1);
+    str_trim(buf);
+    size_t n = strlen(buf);
+    if (n == 0 || n > NFC_EXEC_PAYLOAD_MAX) return ESP_ERR_INVALID_ARG;
+    str_toupper(buf);
+
+    /* COMBO: UID1 + UID2 (只允许两个, 顺序与映射文件一致) */
+    char *sep = strchr(buf, NFC_EXEC_SEP);
+    char *u1 = buf;
+    char *u2 = NULL;
+    if (sep) {
+        *sep = '\0';
+        u2 = sep + 1;
+        if (u2[0] == '\0' || strchr(u2, NFC_EXEC_SEP)) return ESP_ERR_INVALID_ARG;
+    }
+    if (!exec_uid_seg_ok(u1) || (u2 != NULL && !exec_uid_seg_ok(u2))) {
+        ESP_LOGW(TAG, "APP 手动触发: UID 格式非法 '%s'", uid_hex);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    action_snapshot_t snap;
+    rule_type_t rule = RULE_NORMAL;
+    bool hit = false;
+
+    action_lock();
+    if (u2 != NULL) {
+        const nfc_action_t *a = find_combo_action(u1, u2);
+        if (a) {
+            action_snapshot(&snap, a);
+            rule = RULE_COMBO;
+            hit = true;
+        }
+    } else {
+        /* 与刷卡同优先级: COUNT → CAROUSEL → RANDOM → WHEN → CHAIN → NORMAL
+         * (COUNT 手动触发不受次数门槛限制; 不回落默认规则, 未命中要明确报错) */
+        const nfc_action_t *a = find_count_action(u1);
+        if (a) {
+            action_snapshot(&snap, a);
+            rule = RULE_COUNT;
+            hit = true;
+        }
+        if (!hit) {
+            a = find_carousel_action(u1);
+            if (a) {
+                action_snapshot(&snap, a);
+                rule = RULE_CAROUSEL;
+                hit = true;
+            }
+        }
+        if (!hit) {
+            for (int i = 0; i < s_nactions && !hit; i++) {
+                if (s_actions[i].type == RULE_RANDOM && s_actions[i].uid_hex &&
+                    strcmp(s_actions[i].uid_hex, u1) == 0) {
+                    action_snapshot(&snap, &s_actions[i]);
+                    rule = RULE_RANDOM;
+                    hit = true;
+                }
+            }
+        }
+        if (!hit) {
+            for (int i = 0; i < s_nactions && !hit; i++) {
+                if (s_actions[i].type == RULE_WHEN && s_actions[i].uid_hex &&
+                    strcmp(s_actions[i].uid_hex, u1) == 0) {
+                    action_snapshot(&snap, &s_actions[i]);
+                    rule = RULE_WHEN;
+                    hit = true;
+                }
+            }
+        }
+        if (!hit) {
+            for (int i = 0; i < s_nactions && !hit; i++) {
+                if (s_actions[i].type == RULE_CHAIN && s_actions[i].uid_hex &&
+                    strcmp(s_actions[i].uid_hex, u1) == 0) {
+                    action_snapshot(&snap, &s_actions[i]);
+                    rule = RULE_CHAIN;
+                    hit = true;
+                }
+            }
+        }
+        if (!hit) {
+            for (int i = 0; i < s_nactions && !hit; i++) {
+                if (s_actions[i].type == RULE_NORMAL && s_actions[i].uid_hex &&
+                    strcmp(s_actions[i].uid_hex, u1) == 0) {
+                    action_snapshot(&snap, &s_actions[i]);
+                    rule = RULE_NORMAL;
+                    hit = true;
+                }
+            }
+        }
+    }
+    action_unlock();
+
+    if (!hit) {
+        ESP_LOGW(TAG, "APP 手动触发: UID=%s%s%s 未命中规则", u1, u2 ? "+" : "", u2 ? u2 : "");
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    ESP_LOGI(TAG, "APP 手动触发(来源=APP): UID=%s%s%s 规则=%d, 执行 (最新动作接管)",
+             u1, u2 ? "+" : "", u2 ? u2 : "", (int)rule);
+    /* 与真实刷卡一致: 新动作立即接管, 打断正在播的音频/视频/GIF */
+    nfc_action_cancel_current();
+    dispatch_rule(rule, &snap, u1);
+    return ESP_OK;
+}
+
 /* ============================================================
  * 核心卡片回调 — 整合: NDEF 读 + 捕获扩展 + 停留计时 + 打卡 + RANDOM/WHEN/CHAIN
  * ============================================================ */
@@ -1911,41 +2071,11 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
     /* 打卡日志 (SD 写可能阻塞, 放在锁外) */
     nfc_punch_log_append(punch_uid, punch_ndef, rule_name);
 
-    switch (rule_used) {
-        case RULE_COMBO:
-            if (have_rule) execute_action(&snap.act);
-            nfc_toast_async("组合触发!");
-            break;
-        case RULE_COUNT:
-            if (have_rule) execute_action(&snap.act);
-            nfc_toast_async("计数彩蛋触发!");
-            break;
-        case RULE_CAROUSEL:
-            if (have_rule) execute_carousel(&snap.act, punch_uid);
-            nfc_toast_async("轮播切换");
-            break;
-        case RULE_RANDOM:
-            if (have_rule) execute_random(&snap.act, punch_uid);
-            nfc_toast_async("随机动作!");
-            break;
-        case RULE_WHEN:
-            if (have_rule) execute_when(&snap.act);
-            nfc_toast_async("时段规则");
-            break;
-        case RULE_CHAIN:
-            if (have_rule) schedule_chain(&snap.act);
-            nfc_toast_async("动作链开始");
-            break;
-        case RULE_NORMAL:
-        default:
-            if (have_rule) {
-                execute_action(&snap.act);
-                nfc_toast_async("识别到卡片");
-            } else {
-                audio_play_beep(880, 200, 70);
-                nfc_toast_async(ndef.has_ndef ? "NDEF-only 卡" : "未识别卡片");
-            }
-            break;
+    if (have_rule) {
+        dispatch_rule(rule_used, &snap, punch_uid);
+    } else {
+        audio_play_beep(880, 200, 70);
+        nfc_toast_async(ndef.has_ndef ? "NDEF-only 卡" : "未识别卡片");
     }
 }
 

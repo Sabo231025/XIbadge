@@ -54,6 +54,20 @@ int nfc_action_count(void);
 
 /* ==================== N2: 组合/计数/轮播 ==================== */
 
+/**
+ * @brief 按 UID 手动执行规则 (BLE 0x1204, APP 无卡调试/联调用)
+ * @details 与真实刷卡共用同一套规则查找与动作分发, 命中后执行 IMG/SOUND/AUDIO/
+ *          VIDEO/SCREEN/BRIGHT/COMBO/CHAIN 全部动作, CHAIN 按时间轴跑完;
+ *          与刷卡一样先取消当前动作(最新动作接管)。
+ *          差异(有意为之): 不置"卡片在场"状态、不触发离场逻辑、不写刷卡计数/
+ *          组合记忆/打卡日志; COUNT 规则命中即执行(不受次数门槛限制)。
+ *          组合规则必须显式传 "UID1+UID2" (没有"上次刷卡"可用)。
+ * @param uid_hex 8/14/20 位十六进制 UID, 或 "UID1+UID2" 组合串 (ASCII)
+ * @return ESP_OK=已开始执行; ESP_ERR_INVALID_ARG=格式非法; ESP_ERR_NOT_FOUND=未命中规则
+ */
+esp_err_t nfc_action_execute_uid(const char *uid_hex);
+
+
 /** @brief 重置所有刷卡计数与组合记忆(不重新加载文件) */
 void nfc_action_reset_counters(void);
 

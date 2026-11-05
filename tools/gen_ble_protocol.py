@@ -99,6 +99,7 @@ def gen_c(p):
     cfg, cat = p["config"], p["notify_categories"]
     ned = p["nfc_edit_errs"]
     nch = p["nfc_chunk"]
+    nex = p["nfc_exec"]
     L += [
         "/* ---- 图传协议 ---- */",
         f"#define IMG_TYPE_HEADER        {c_hex(parse_num(img['type_header']))}   /* 头包首字节 */",
@@ -154,6 +155,8 @@ def gen_c(p):
         f"#define NFCEDIT_ERR_NO_SESSION   {ned['err_no_session']}   /* 无重组会话却收到 seq>0 */",
         f"#define NFCEDIT_ERR_VER          {ned['err_ver']}   /* 分片版本不支持 */",
         f"#define NFCEDIT_ERR_OVERFLOW     {ned['err_overflow']}   /* 总长/累计长度越界 */",
+        f"#define NFCEDIT_ERR_NO_RULE      {ned['err_no_rule']}   /* 未命中任何规则 */",
+        f"#define NFCEDIT_ERR_BAD_UID      {ned['err_bad_uid']}   /* uid_hex 格式非法 */",
         "",
         "/* ---- NFC 0x1202 分片写入 v1 (v1.4) ---- */",
         f"#define NFC_CHUNK_MAGIC0       {c_hex(parse_num(nch['magic0']))}   /* 'B' */",
@@ -165,6 +168,11 @@ def gen_c(p):
         f"#define NFC_CHUNK_MAX_TOTAL    {nch['max_total']}   /* 重组上限 = 4+64+4+65536, 与 NFC_EDIT_WRITE_BUF_CAP 一致 */",
         f"#define NFC_CHUNK_TIMEOUT_MS   {nch['timeout_ms']}   /* 单帧总超时(从 seq=0 起算) */",
         f"#define BLE_CAP_NFC_CHUNK      {nch['cap_bit']}   /* 0x1001 dev_info JSON 'ble_caps' bit0 */",
+        "",
+        "/* ---- NFC 0x1204 按 UID 执行规则 (v1.5) ---- */",
+        f"#define NFC_EXEC_UID_MAX       {nex['uid_hex_max']}   /* 单个 UID 的十六进制长度上限 (10 字节 UID) */",
+        f"#define NFC_EXEC_SEP           '{nex['combo_sep']}'   /* COMBO 双 UID 分隔符 */",
+        f"#define NFC_EXEC_PAYLOAD_MAX   {nex['payload_max']}   /* 写入值总长上限 = 20 + 1 + 20 */",
         "",
         "/* ---- WiFi 配置 ---- */",
         f"#define WIFI_SSID_MAX          {w['ssid_max']}",
@@ -234,6 +242,7 @@ def gen_kt(p):
     cfg, cat = p["config"], p["notify_categories"]
     ned = p["nfc_edit_errs"]
     nch = p["nfc_chunk"]
+    nex = p["nfc_exec"]
     L += [
         "    // ================== 图传协议 ==================",
         f"    const val IMG_TYPE_HEADER: Int = {parse_num(img['type_header'])}",
@@ -288,6 +297,8 @@ def gen_kt(p):
         f"    const val NFCEDIT_ERR_NO_SESSION: Int = {ned['err_no_session']}  // 无重组会话却收到 seq>0",
         f"    const val NFCEDIT_ERR_VER: Int = {ned['err_ver']}  // 分片版本不支持",
         f"    const val NFCEDIT_ERR_OVERFLOW: Int = {ned['err_overflow']}  // 总长/累计长度越界",
+        f"    const val NFCEDIT_ERR_NO_RULE: Int = {ned['err_no_rule']}  // 未命中任何规则",
+        f"    const val NFCEDIT_ERR_BAD_UID: Int = {ned['err_bad_uid']}  // uid_hex 格式非法",
         "",
         "    // ================== NFC 0x1202 分片写入 v1 (v1.4) ==================",
         f"    const val NFC_CHUNK_MAGIC0: Int = {parse_num(nch['magic0'])}   // 'B'",
@@ -299,6 +310,11 @@ def gen_kt(p):
         f"    const val NFC_CHUNK_MAX_TOTAL: Int = {nch['max_total']}",
         f"    const val NFC_CHUNK_TIMEOUT_MS: Long = {nch['timeout_ms']}L",
         f"    const val BLE_CAP_NFC_CHUNK: Int = {nch['cap_bit']}   // dev_info JSON 'ble_caps' bit0",
+        "",
+        "    // ================== NFC 0x1204 按 UID 执行规则 (v1.5) ==================",
+        f"    const val NFC_EXEC_UID_MAX: Int = {nex['uid_hex_max']}   // 单个 UID 十六进制长度上限",
+        f"    const val NFC_EXEC_SEP: Char = '{nex['combo_sep']}'   // COMBO 双 UID 分隔符",
+        f"    const val NFC_EXEC_PAYLOAD_MAX: Int = {nex['payload_max']}   // 写入值总长上限",
         "",
         "    // ================== WiFi 配置 ==================",
         f"    const val WIFI_SSID_MAX: Int = {w['ssid_max']}",

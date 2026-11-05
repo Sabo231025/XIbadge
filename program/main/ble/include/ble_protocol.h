@@ -1,7 +1,7 @@
 /* =====================================================================
  * 本文件由 tools/gen_ble_protocol.py 从 tools/ble_protocol.json 自动生成。
  * !!! 禁止手动修改 !!! 协议变更请改 ble_protocol.json 后重新生成。
- * 与 APP 端 BleProtocolGen.kt 严格同步 (协议版本: v1.4)。
+ * 与 APP 端 BleProtocolGen.kt 严格同步 (协议版本: v1.5)。
  * ===================================================================== */
 #pragma once
 
@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 /* ---- 基本信息 ---- */
-#define BLE_PROTO_VERSION      "v1.4"
+#define BLE_PROTO_VERSION      "v1.5"
 #define BLE_DEVICE_NAME        "XI-BADGE"
 
 /* ---- 服务/特征 UUID (16-bit) ---- */
@@ -51,6 +51,7 @@ extern "C" {
 #define NFC_EDIT_FILE_READ_UUID      0x1201
 #define NFC_EDIT_FILE_WRITE_UUID      0x1202
 #define NFC_EDIT_CAPTURE_UID_UUID      0x1203
+#define NFC_EDIT_EXEC_UID_UUID      0x1204
 
 #define CONFIG_SERVICE_UUID   0x1400
 #define CONFIG_SERVICE_INSTID 0x14
@@ -111,6 +112,8 @@ extern "C" {
 #define NFCEDIT_ERR_NO_SESSION   9   /* 无重组会话却收到 seq>0 */
 #define NFCEDIT_ERR_VER          10   /* 分片版本不支持 */
 #define NFCEDIT_ERR_OVERFLOW     11   /* 总长/累计长度越界 */
+#define NFCEDIT_ERR_NO_RULE      12   /* 未命中任何规则 */
+#define NFCEDIT_ERR_BAD_UID      13   /* uid_hex 格式非法 */
 
 /* ---- NFC 0x1202 分片写入 v1 (v1.4) ---- */
 #define NFC_CHUNK_MAGIC0       0x42   /* 'B' */
@@ -122,6 +125,11 @@ extern "C" {
 #define NFC_CHUNK_MAX_TOTAL    65604   /* 重组上限 = 4+64+4+65536, 与 NFC_EDIT_WRITE_BUF_CAP 一致 */
 #define NFC_CHUNK_TIMEOUT_MS   10000   /* 单帧总超时(从 seq=0 起算) */
 #define BLE_CAP_NFC_CHUNK      1   /* 0x1001 dev_info JSON 'ble_caps' bit0 */
+
+/* ---- NFC 0x1204 按 UID 执行规则 (v1.5) ---- */
+#define NFC_EXEC_UID_MAX       20   /* 单个 UID 的十六进制长度上限 (10 字节 UID) */
+#define NFC_EXEC_SEP           '+'   /* COMBO 双 UID 分隔符 */
+#define NFC_EXEC_PAYLOAD_MAX   41   /* 写入值总长上限 = 20 + 1 + 20 */
 
 /* ---- WiFi 配置 ---- */
 #define WIFI_SSID_MAX          32
