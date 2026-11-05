@@ -472,9 +472,20 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                 runCatching {
                     val j = JSON_STRICT.parseToJsonElement(text).jsonObject
                     val h = j["header"]?.jsonObject
-                    if (h?.get("event")?.jsonPrimitive?.content == "task-failed") {
-                        channel.trySend(TtsOut.Failed(
-                            h["message"]?.jsonPrimitive?.content ?: "TTS 返回任务失败"))
+                    /* 必须显式处理终态并 close: DashScope 同一连接可承载多个任务,
+                     * 发完 task-finished 后不保证立刻断开, 只靠 onClosed 会让
+                     * runTtsFlow 的 collect 永不结束, 而外层 runOnceLocked 持有 runMutex,
+                     * 一次 TTS 异常就会让后续所有 AI 请求永久排队(界面假死)。 */
+                    when (h?.get("event")?.jsonPrimitive?.content) {
+                        "task-finished" -> {
+                            channel.trySend(TtsOut.Finished)
+                            channel.close()
+                        }
+                        "task-failed" -> {
+                            channel.trySend(TtsOut.Failed(
+                                h["message"]?.jsonPrimitive?.content ?: "TTS 返回任务失败"))
+                            channel.close()
+                        }
                     }
                 }
             }
