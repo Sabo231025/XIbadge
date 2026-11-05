@@ -1537,12 +1537,13 @@ scope.cancel()
     fun switchImage(filename: String) = sendEditPacket(filename, BleProtocol.TYPE_EDIT_SWITCH)
     fun deleteImage(filename: String) = sendEditPacket(filename, BleProtocol.TYPE_EDIT_DELETE)
 
-    private fun sendEditPacket(filename: String, type: Int) {
+    /** @return 是否已成功入队(连接可用且文件名合法); 实际写结果由固件回执/日志体现 */
+    private fun sendEditPacket(filename: String, type: Int): Boolean {
         val g = gatt; val ch = charEdit
-        if (g == null || ch == null) return
+        if (g == null || ch == null) return false
         if (!BleProtocol.isFilenameSafe(filename)) {
             Log.w(TAG, "拒绝发送编辑包：文件名非法 \"$filename\"")
-            return
+            return false
         }
         scope.launch(gattDispatcher) {
             val data = BleProtocol.buildEditPacket(filename.take(BleProtocol.FILENAME_MAX), type)
@@ -1555,6 +1556,7 @@ scope.cancel()
                 BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
             Log.i(TAG, "编辑包 type=0x${type.toString(16)} name=$filename status=$st")
         }
+        return true
     }
 
     // -------------------- 媒体控制 --------------------

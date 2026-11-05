@@ -465,8 +465,8 @@ fun ImagePage(
             ) {
                 OutlinedButton(
                     onClick = {
-                        ble?.switchImage(name)
-                        vm.toast("已发送切图指令")
+                        val ok = ble?.switchImage(name) == true
+                        vm.toast(if (ok) "已发送切图指令" else "发送失败：请检查连接/文件名")
                     },
                     enabled = state is BleState.Connected && name.isNotBlank(),
                     modifier = Modifier.weight(1f).height(52.dp)
@@ -477,8 +477,8 @@ fun ImagePage(
                 }
                 OutlinedButton(
                     onClick = {
-                        ble?.deleteImage(name)
-                        vm.toast("已发送删除指令")
+                        val ok = ble?.deleteImage(name) == true
+                        vm.toast(if (ok) "已发送删除指令" else "发送失败：请检查连接/文件名")
                     },
                     enabled = state is BleState.Connected && name.isNotBlank(),
                     modifier = Modifier.weight(1f).height(52.dp),
