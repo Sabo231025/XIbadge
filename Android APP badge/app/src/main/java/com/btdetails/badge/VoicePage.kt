@@ -92,6 +92,12 @@ fun VoicePageScreen(
     val rawPcm = remember { ByteArrayOutputStream() }
     /** TTS 重采样器按输入采样率缓存(跨 chunk 保留插值状态, 每次 AI 会话应 reset) */
     val ttsResamplers = remember { mutableMapOf<Int, PcmStreamResampler>() }
+    /**
+     * PTT 按下前的 `voiceManager.onPcmRecorded`（BleService.startPtt 安装的下行转发回调）。
+     * 松手/取消时恢复它而不是直接置 null：回调属于 VoiceManager，页面只是临时包装，
+     * 置 null 会让"录音 PCM 直传设备"这条默认链路在后续被其他模块使用时消失。
+     */
+    var savedPcmCb by remember { mutableStateOf<((ByteArray) -> Unit)?>(null) }
     var asrText by remember { mutableStateOf<String?>(null) }
     var llmText by remember { mutableStateOf("") }
     var stageHint by remember { mutableStateOf<String?>(null) }
@@ -338,18 +344,23 @@ fun VoicePageScreen(
                                     synchronized(rawPcm) { rawPcm.reset() }   // 与录音回调并发, 必须锁内
                                 }
                                 curBle?.startPtt()
-                                if (curBle != null && curEnableCloud) {
+                                if (curBle != null) {
                                     val b = curBle!!
+                                    // startPtt 会先安装默认的下行转发回调, 这里把它存档,
+                                    // 松手/取消时原样恢复(无论云端模式与否)
                                     val origCb = b.voiceManager.onPcmRecorded
-                                    b.voiceManager.onPcmRecorded = { pcm ->
-                                        origCb?.invoke(pcm)
-                                        val mono = AudioUtils.downsampleTo16kMono(pcm)
-                                        synchronized(rawPcm) {
-                                            // 防 OOM：超过上限时丢弃后续数据并截断
-                                            if (rawPcm.size() < MAX_RAW_PCM_BYTES) {
-                                                val remaining = MAX_RAW_PCM_BYTES - rawPcm.size()
-                                                val toWrite = mono.size.coerceAtMost(remaining)
-                                                rawPcm.write(mono, 0, toWrite)
+                                    savedPcmCb = origCb
+                                    if (curEnableCloud) {
+                                        b.voiceManager.onPcmRecorded = { pcm ->
+                                            origCb?.invoke(pcm)
+                                            val mono = AudioUtils.downsampleTo16kMono(pcm)
+                                            synchronized(rawPcm) {
+                                                // 防 OOM：超过上限时丢弃后续数据并截断
+                                                if (rawPcm.size() < MAX_RAW_PCM_BYTES) {
+                                                    val remaining = MAX_RAW_PCM_BYTES - rawPcm.size()
+                                                    val toWrite = mono.size.coerceAtMost(remaining)
+                                                    rawPcm.write(mono, 0, toWrite)
+                                                }
                                             }
                                         }
                                     }
@@ -360,7 +371,8 @@ fun VoicePageScreen(
                                     press = null
                                     isPtt = false
                                     curBle?.stopPtt()
-                                    curBle?.voiceManager?.onPcmRecorded = null
+                                    curBle?.voiceManager?.onPcmRecorded = savedPcmCb
+                                    savedPcmCb = null
                                     if (curEnableCloud) {
                                         val audio = synchronized(rawPcm) { rawPcm.toByteArray() }
                                         if (audio.size >= MIN_PTT_AUDIO_BYTES && curApiKey.isNotBlank()) {
@@ -386,7 +398,8 @@ fun VoicePageScreen(
                                     press = null
                                     isPtt = false
                                     curBle?.stopPtt()
-                                    curBle?.voiceManager?.onPcmRecorded = null
+                                    curBle?.voiceManager?.onPcmRecorded = savedPcmCb
+                                    savedPcmCb = null
                                 }
                             }
                             else -> {}
