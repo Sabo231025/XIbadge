@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.SignalCellularConnectedNoInternet0
 import androidx.compose.material.icons.filled.SignalCellularNodata
 import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.BluetoothDisabled
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
@@ -49,18 +50,15 @@ import java.util.Locale
 
 /**
  * BLE 状态色: 由当前连接状态映射出背景 / 文字 / 强调色。
- * 用枚举集中管理, 替代 MainActivity 旧版的 6 处硬编码 Color(0xFF...)。
+ * 颜色统一从 [MaterialTheme.colorScheme] 派生, 不再写死 Color(0xFF...), 深色模式对比度一致。
  */
-private enum class BleStatusStyle(
-    val container: Color,
-    val onContainer: Color,
-) {
-    Connected(Color(0xFF0F766E), Color.White),
-    Connecting(Color(0xFFB45309), Color.White),
-    Scanning(Color(0xFF4338CA), Color.White),
-    DisconnectedAutoReconnect(Color(0xFF6B4226), Color.White),
-    DisconnectedFinal(Color(0xFF991B1B), Color.White),
-    Idle(Color(0xFF374151), Color.White);
+private enum class BleStatusStyle {
+    Connected,
+    Connecting,
+    Scanning,
+    DisconnectedAutoReconnect,
+    DisconnectedFinal,
+    Idle;
 
     companion object {
         fun from(state: BleState): BleStatusStyle = when (state) {
@@ -72,6 +70,34 @@ private enum class BleStatusStyle(
             BleState.Idle -> Idle
         }
     }
+}
+
+/** 语义色对(容器色 / 其上文字色), 由状态枚举在 Composable 内解析 */
+private data class BleStatusColors(val container: Color, val onContainer: Color)
+
+@Composable
+private fun BleStatusStyle.colors(): BleStatusColors = when (this) {
+    BleStatusStyle.Connected ->
+        BleStatusColors(MaterialTheme.colorScheme.tertiary, MaterialTheme.colorScheme.onTertiary)
+    BleStatusStyle.Connecting ->
+        BleStatusColors(MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.onSecondary)
+    BleStatusStyle.Scanning ->
+        BleStatusColors(
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.onPrimaryContainer
+        )
+    BleStatusStyle.DisconnectedAutoReconnect ->
+        BleStatusColors(
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.onSecondaryContainer
+        )
+    BleStatusStyle.DisconnectedFinal ->
+        BleStatusColors(MaterialTheme.colorScheme.error, MaterialTheme.colorScheme.onError)
+    BleStatusStyle.Idle ->
+        BleStatusColors(
+            MaterialTheme.colorScheme.surfaceVariant,
+            MaterialTheme.colorScheme.onSurfaceVariant
+        )
 }
 
 /**
@@ -89,7 +115,7 @@ fun BleStatusBar(
     xfer: TransferState,
     modifier: Modifier = Modifier,
 ) {
-    val style = BleStatusStyle.from(state)
+    val style = BleStatusStyle.from(state).colors()
     val bg by animateColorAsState(
         targetValue = style.container,
         animationSpec = tween(durationMillis = 400),
@@ -172,7 +198,7 @@ fun BleStatusBar(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Outlined.Settings, null, tint = style.onContainer)
+                Icon(Icons.Outlined.CheckCircle, null, tint = style.onContainer)
                 Spacer(Modifier.width(6.dp))
                 Text(
                     "✔ 推送成功 ${xfer.filename}（${String.format(Locale.US, "%.1fs", xfer.elapsedMs / 1000.0)}）",
