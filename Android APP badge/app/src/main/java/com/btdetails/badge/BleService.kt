@@ -536,11 +536,8 @@ class BleService : Service() {
         // 通知推送：收集通知监听服务的 Flow → BLE 下发（P2.5: 迁入服务自身作用域,
         // 不再依赖 Activity 生命周期, 退后台/销毁后链路不断）
         scope.launch {
-            var firstNotify = true   /* StateFlow 会重放当前值: 服务重启后最后一条
-              * 通知会被再次推给设备重复上屏, 首值跳过 */
+            // SharedFlow(replay=0) 不会重放历史值，无需再维护 firstNotify 去重状态
             BadgeNotificationListenerService.notifyFlow.collect { ev ->
-                if (ev == null) { firstNotify = true; return@collect }
-                if (firstNotify) { firstNotify = false; return@collect }
                 runCatching { pushNotification(ev.category, ev.text) }
             }
         }

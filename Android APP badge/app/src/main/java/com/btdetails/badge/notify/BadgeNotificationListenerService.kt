@@ -7,11 +7,12 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import com.btdetails.badge.BleProtocol
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 
-/** 单条通知事件：seq 保证内容相同的两条通知也能各触发一次推送（StateFlow 值相等会去重） */
+/** 单条通知事件：seq 用于区分内容相同的两条通知（SharedFlow 不按值去重，仍保留便于日志排序） */
 data class NotifyEvent(
     val category: BleProtocol.NotifyCategory,
     val text: String,
@@ -35,9 +36,18 @@ class BadgeNotificationListenerService : NotificationListenerService() {
     companion object {
         private const val TAG = "BadgeNotifListener"
 
-        /** 通知事件流：BleService 订阅此 Flow 获取通知事件 */
-        private val _notifyFlow = MutableStateFlow<NotifyEvent?>(null)
-        val notifyFlow: StateFlow<NotifyEvent?> = _notifyFlow.asStateFlow()
+        /**
+         * 通知事件流：BleService 订阅此 Flow 获取通知事件。
+         * 必须用 SharedFlow(replay=0)：StateFlow 会为新订阅者重放最后一个值，BleService 冷启动
+         * 订阅时会先收到 null 再收到首条真实通知，旧实现靠 firstNotify 跳过首值，结果把首条
+         * 通知当作"重放旧值"丢弃（每次冷启动必丢一条）。
+         */
+        private val _notifyFlow = MutableSharedFlow<NotifyEvent>(
+            replay = 0,
+            extraBufferCapacity = 16,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST
+        )
+        val notifyFlow: SharedFlow<NotifyEvent> = _notifyFlow.asSharedFlow()
 
         const val MAX_SUMMARY_LEN = 200
     }
@@ -65,7 +75,7 @@ class BadgeNotificationListenerService : NotificationListenerService() {
         val text = extras.getCharSequence("android.text")?.toString().orEmpty()
         val summary = if (text.isBlank()) title.take(MAX_SUMMARY_LEN) else "$title: $text".take(MAX_SUMMARY_LEN)
         if (summary.isBlank()) return
-        _notifyFlow.value = NotifyEvent(category, summary)
+        _notifyFlow.tryEmit(NotifyEvent(category, summary))
         /* 安全: 通知正文(微信消息、短信验证码等)不得写入日志。
          * logcat 可被任何持有 READ_LOGS 权限或能连 ADB 的进程读取, 属于隐私泄露。
          * 这里只记录元数据(分类/包名/字数), 足以排障。 */
