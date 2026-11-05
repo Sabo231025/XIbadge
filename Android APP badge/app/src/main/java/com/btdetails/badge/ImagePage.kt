@@ -43,6 +43,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -90,10 +91,19 @@ fun ImagePage(
     var processing by remember { mutableStateOf(false) }
     var lastJpeg by remember { mutableStateOf<ImageProcessor.Result?>(null) }
 
+    // 永久拒绝后系统不再弹窗，只能引导用户去应用设置
+    var needSettings by remember { mutableStateOf(false) }
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()) { m ->
-        if (m.values.all { it }) vm.toast("权限已授予")
-        else vm.toast("部分权限被拒绝，可前往设置页开启")
+        val denied = m.filterValues { !it }.keys.toTypedArray()
+        if (denied.isEmpty()) {
+            needSettings = false
+            vm.toast("权限已授予")
+        } else {
+            needSettings = permissions.permanentlyDenied(denied).isNotEmpty()
+            vm.toast(if (needSettings) "权限已被永久拒绝，请到「应用设置」中开启"
+                     else "部分权限被拒绝，相关功能暂不可用")
+        }
     }
 
     val legacyPicker = rememberLauncherForActivityResult(
@@ -177,8 +187,14 @@ fun ImagePage(
 
     LaunchedEffect(Unit) {
         permissions.recomputeFlags()
-        if (!permissions.bleReady.value || !permissions.storageReady.value || !permissions.micReady.value) {
-            permLauncher.launch(permissions.permissions())
+        val need = permissions.imagePermissions().filter { !permissions.isGranted(it) }
+        if (need.isEmpty()) return@LaunchedEffect
+        // 进页面只申请一次；已被永久拒绝就直接给"去应用设置"入口，不再弹无效对话框
+        if (permissions.permanentlyDenied(need.toTypedArray()).isNotEmpty()) {
+            needSettings = true
+        } else {
+            permissions.markRuntimePermissionsAsked()
+            permLauncher.launch(need.toTypedArray())
         }
     }
 
@@ -190,9 +206,26 @@ fun ImagePage(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (needSettings) {
+            TextButton(onClick = { PermissionManager.openAppSettings(ctx) }) {
+                Text("部分权限已被永久拒绝，点击去「应用设置」开启",
+                    color = MaterialTheme.colorScheme.error)
+            }
+        }
+
         ConnectBanner(state, onScan = {
             if (!permissions.bleReady.value) {
-                permLauncher.launch(permissions.permissions())
+                val need = permissions.blePermissions().filter { !permissions.isGranted(it) }
+                if (need.isEmpty()) {
+                    permissions.recomputeFlags()
+                    ble?.scanAndConnect()
+                } else if (permissions.permanentlyDenied(need.toTypedArray()).isNotEmpty()) {
+                    needSettings = true
+                    vm.toast("蓝牙权限已被永久拒绝，请到「应用设置」中开启")
+                } else {
+                    permissions.markRuntimePermissionsAsked()
+                    permLauncher.launch(need.toTypedArray())
+                }
             } else ble?.scanAndConnect()
         }, onDisconnect = { ble?.disconnect() })
 

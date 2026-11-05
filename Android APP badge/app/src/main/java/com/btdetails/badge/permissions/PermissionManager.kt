@@ -76,39 +76,71 @@ class PermissionManager(private val activity: ComponentActivity) {
         requestLauncher.launch(permissions())
     }
 
+    /** 蓝牙所需的运行时权限（Android 12+ 为 BLUETOOTH_*, 更低版本为位置权限） */
+    fun blePermissions(): Array<String> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        // BLUETOOTH_SCAN 已声明 neverForLocation, 扫描无需位置权限;
+        // 且 Manifest 中 ACCESS_FINE_LOCATION 带 maxSdkVersion="30", 在此申请必然被拒
+        arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+    } else {
+        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION)
+    }
+
+    /** 存储权限（Android 13+ 为 READ_MEDIA_IMAGES） */
+    private fun storagePermission(): String =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            Manifest.permission.READ_MEDIA_IMAGES
+        else
+            Manifest.permission.READ_EXTERNAL_STORAGE
+
+    /**
+     * 图片页实际需要的权限：蓝牙 + 存储 + 麦克风。
+     * 不再捆绑 POST_NOTIFICATIONS——它与选图/推图无关，打包申请会在选图场景弹无关弹窗。
+     */
+    fun imagePermissions(): Array<String> =
+        blePermissions() + storagePermission() + Manifest.permission.RECORD_AUDIO
+
     fun permissions(): Array<String> {
-        val list = mutableListOf(Manifest.permission.RECORD_AUDIO)
-        when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
-                list += Manifest.permission.BLUETOOTH_SCAN
-                list += Manifest.permission.BLUETOOTH_CONNECT
-                list += Manifest.permission.READ_MEDIA_IMAGES
-                /* Android 13+: 缺此权限时前台服务的常驻通知会被系统隐藏,
-                 * 用户看不到"服务运行中", 且 APP 无法发出任何提示。 */
-                list += Manifest.permission.POST_NOTIFICATIONS
-            }
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-                // Android 12/12L: BLUETOOTH_SCAN 已声明 neverForLocation, 扫描无需位置权限;
-                // 且 Manifest 中 ACCESS_FINE_LOCATION 带 maxSdkVersion="30", 在此申请必然被拒,
-                // 故只申请蓝牙运行时权限 + 存储权限
-                list += Manifest.permission.BLUETOOTH_SCAN
-                list += Manifest.permission.BLUETOOTH_CONNECT
-                list += Manifest.permission.READ_EXTERNAL_STORAGE
-            }
-            else -> {
-                list += Manifest.permission.ACCESS_FINE_LOCATION
-                list += Manifest.permission.ACCESS_COARSE_LOCATION
-                list += Manifest.permission.READ_EXTERNAL_STORAGE
-            }
-        }
-        // FOREGROUND_SERVICE 是安装权限，但 API 34+ 需运行时申请
+        val list = imagePermissions().toMutableList()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            // No-op：前台服务权限自动授予
+            /* Android 13+: 缺此权限时前台服务的常驻通知会被系统隐藏,
+             * 用户看不到"服务运行中", 且 APP 无法发出任何提示。 */
+            list += Manifest.permission.POST_NOTIFICATIONS
         }
         return list.toTypedArray()
     }
 
+    fun isGranted(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(activity, permission) == PackageManager.PERMISSION_GRANTED
+
+    /**
+     * 找出"永久拒绝"的权限：系统不会再弹窗，只能引导用户去应用设置手动开启。
+     *
+     * 判定需要"曾经申请过"的前置条件——从未申请时
+     * `shouldShowRequestPermissionRationale` 同样返回 false，无法与永久拒绝区分。
+     */
+    fun permanentlyDenied(perms: Array<String>): List<String> {
+        if (!hasAskedRuntimePermissions()) return emptyList()
+        return perms.filter { p ->
+            !isGranted(p) && !activity.shouldShowRequestPermissionRationale(p)
+        }
+    }
+
+    private fun prefs() =
+        activity.getSharedPreferences("permission_state", Context.MODE_PRIVATE)
+
+    fun hasAskedRuntimePermissions(): Boolean =
+        prefs().getBoolean(KEY_ASKED_RUNTIME, false)
+
+    /** 发起运行时权限申请前调用，供后续区分"从未申请"与"永久拒绝" */
+    fun markRuntimePermissionsAsked() {
+        prefs().edit().putBoolean(KEY_ASKED_RUNTIME, true).apply()
+    }
+
     companion object {
+
+        private const val KEY_ASKED_RUNTIME = "asked_runtime_perms"
+
 
         fun hasBlePermissions(ctx: Context): Boolean {
             val scan = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
