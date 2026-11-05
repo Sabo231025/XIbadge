@@ -186,18 +186,20 @@ class DashScopeCloudPipeline : CloudAiPipeline {
         val text: String = if (audioData != null && audioData.size >= 512) {
             val ev = CloudAiEvent.AsrStarted
             sendEvent(ev); emit(ev)
-            val r = runAsr(apiKey, asrModel, audioData, audioSampleRate, audioChannels)
-            if (r == null || r.isBlank()) {
-                val ev1 = CloudAiEvent.AsrFailed("ASR 返回空结果，无法识别")
-                sendEvent(ev1); emit(ev1)
-                val ev2 = CloudAiEvent.AllFailed("ASR", "识别失败")
-                sendEvent(ev2); emit(ev2)
-                aborted = true
-                ""
-            } else {
-                val ev = CloudAiEvent.AsrResult(r, final = true)
-                sendEvent(ev); emit(ev)
-                r
+            when (val r = runAsr(apiKey, asrModel, audioData, audioSampleRate, audioChannels)) {
+                is AsrOut.Failed -> {
+                    val ev1 = CloudAiEvent.AsrFailed(r.reason)
+                    sendEvent(ev1); emit(ev1)
+                    val ev2 = CloudAiEvent.AllFailed("ASR", r.reason)
+                    sendEvent(ev2); emit(ev2)
+                    aborted = true
+                    ""
+                }
+                is AsrOut.Ok -> {
+                    val ev = CloudAiEvent.AsrResult(r.text, final = true)
+                    sendEvent(ev); emit(ev)
+                    r.text
+                }
             }
         } else {
             userText ?: run {
@@ -286,13 +288,19 @@ class DashScopeCloudPipeline : CloudAiPipeline {
 
     // ===================== ASR: Paraformer Realtime v2 (HTTP 二进制) =====================
 
+    /** ASR 结果区分"成功 / 失败原因"：401、限流、断网、空识别都必须能给用户不同提示 */
+    private sealed interface AsrOut {
+        data class Ok(val text: String) : AsrOut
+        data class Failed(val reason: String) : AsrOut
+    }
+
     private suspend fun runAsr(
         apiKey: String,
         model: String,
         pcm: ByteArray,
         sampleRate: Int,
         channels: Int
-    ): String? = withContext(Dispatchers.IO) {
+    ): AsrOut = withContext(Dispatchers.IO) {
         try {
             val b64 = android.util.Base64.encodeToString(pcm, android.util.Base64.NO_WRAP)
             val bodyObj = mapOf(
@@ -313,18 +321,25 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                 .addHeader("Authorization", "Bearer $apiKey")
                 .addHeader("Content-Type", "application/json")
                 .post(body).build()
-            okHttpAwaitString(req)?.let { text ->
-                val el = JSON_STRICT.parseToJsonElement(text).jsonObject
-                val output = el["output"]?.jsonObject
-                val sentence = output?.get("sentence")?.jsonArray
-                if (sentence != null && sentence.isNotEmpty()) {
-                    sentence.joinToString(" ") { it.jsonObject["text"]?.jsonPrimitive?.content ?: "" }
-                } else {
-                    output?.get("text")?.jsonPrimitive?.content
+            when (val r = okHttpAwaitBody(req)) {
+                is HttpBody.Err -> AsrOut.Failed(r.hint)
+                is HttpBody.Ok -> {
+                    val text = runCatching {
+                        val el = JSON_STRICT.parseToJsonElement(r.body).jsonObject
+                        val output = el["output"]?.jsonObject
+                        val sentence = output?.get("sentence")?.jsonArray
+                        if (sentence != null && sentence.isNotEmpty()) {
+                            sentence.joinToString(" ") { it.jsonObject["text"]?.jsonPrimitive?.content ?: "" }
+                        } else {
+                            output?.get("text")?.jsonPrimitive?.content
+                        }
+                    }.getOrNull()
+                    if (text.isNullOrBlank()) AsrOut.Failed("ASR 返回空结果（可能没有说话声或音频格式不符）")
+                    else AsrOut.Ok(text)
                 }
             }
         } catch (t: Throwable) {
-            null
+            AsrOut.Failed("ASR 请求异常: ${t.message ?: t::class.simpleName}")
         }
     }
 
@@ -525,7 +540,13 @@ class DashScopeCloudPipeline : CloudAiPipeline {
 
     // ===================== OkHttp 阻塞调用适配 =====================
 
-    private suspend fun okHttpAwaitString(req: Request): String? = suspendCancellableCoroutine { cont ->
+    /** HTTP 响应体结果：失败时携带 CloudError 的可读提示，供上层区分 401/限流/网络等原因 */
+    private sealed interface HttpBody {
+        data class Ok(val body: String) : HttpBody
+        data class Err(val hint: String) : HttpBody
+    }
+
+    private suspend fun okHttpAwaitBody(req: Request): HttpBody = suspendCancellableCoroutine { cont ->
         val call = okClient.newCall(req)
         synchronized(this) { activeCalls.add(call) }
         cont.invokeOnCancellation {
@@ -538,7 +559,7 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                 // P3.5: 网络层失败走 CloudError.Network
                 val err = CloudError.Network(e)
                 Log.e(TAG, "HTTP onFailure: ${err.userHint()}", e)
-                if (cont.isActive) cont.resume(null)
+                if (cont.isActive) cont.resume(HttpBody.Err(err.userHint()))
             }
             override fun onResponse(call: Call, response: Response) {
                 synchronized(this@DashScopeCloudPipeline) { activeCalls.remove(call) }
@@ -552,7 +573,9 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                     }
                 }
                 response.close()
-                if (cont.isActive) cont.resume(if (err == null) bodyText else null)
+                if (cont.isActive) {
+                    cont.resume(if (err == null) HttpBody.Ok(bodyText.orEmpty()) else HttpBody.Err(err.userHint()))
+                }
             }
         })
     }
