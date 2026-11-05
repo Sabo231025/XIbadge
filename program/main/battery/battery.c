@@ -1,7 +1,6 @@
 #include "battery.h"
 
 #include "gpio.h"        /* PIN_BAT_ADC, BATTERY_SENSE_ENABLED, 分压参数 */
-#include "lcd.h"         /* lcd_blit_rgb565, LCD_WID/HIGH */
 
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
@@ -10,12 +9,6 @@
 #include "string.h"
 
 static const char *TAG = "BAT";
-
-/* 电量指示条尺寸/位置(屏右上角) */
-#define BAT_W 44
-#define BAT_H 20
-#define BAT_X (LCD_WID - BAT_W - 4)
-#define BAT_Y 4
 
 #if BATTERY_SENSE_ENABLED
 static adc_oneshot_unit_handle_t s_adc = NULL;
@@ -68,6 +61,9 @@ esp_err_t battery_init(void)
     };
     if (adc_oneshot_config_channel(s_adc, ch, &chcfg) != ESP_OK) {
         ESP_LOGE(TAG, "ADC 通道配置失败");
+        /* P3-46: 失败路径释放已创建的单元, 避免重复 battery_init 时句柄泄漏 */
+        adc_oneshot_del_unit(s_adc);
+        s_adc = NULL;
         return ESP_FAIL;
     }
     s_ch = ch;
@@ -82,6 +78,9 @@ esp_err_t battery_init(void)
     };
     if (adc_cali_create_scheme_curve_fitting(&cali_cfg, &s_cali) != ESP_OK) {
         ESP_LOGE(TAG, "ADC 曲线拟合标定方案创建失败");
+        /* P3-46: 标定失败同样释放 ADC 单元 */
+        adc_oneshot_del_unit(s_adc);
+        s_adc = NULL;
         return ESP_FAIL;
     }
     s_inited = true;
@@ -105,14 +104,25 @@ esp_err_t battery_get_voltage_mv(uint32_t *mv)
         *mv = 0;
         return ESP_ERR_INVALID_STATE;
     }
-    int raw = 0;
-    esp_err_t r = adc_oneshot_read(s_adc, s_ch, &raw);
-    if (r != ESP_OK) {
-        ESP_LOGW(TAG, "ADC 读取失败(%s): 若用 ADC2 且 Wi-Fi 开启会冲突",
-                 esp_err_to_name(r));
-        *mv = 0;
-        return r;
+    /* P3-46: 连采 8 次取均值, 抑制 ADC 抖动(尤其 PMOS 导通瞬间的负载跳变) */
+    int raw_sum = 0;
+    int good = 0;
+    esp_err_t last_err = ESP_OK;
+    for (int i = 0; i < 8; i++) {
+        int raw = 0;
+        last_err = adc_oneshot_read(s_adc, s_ch, &raw);
+        if (last_err == ESP_OK) {
+            raw_sum += raw;
+            good++;
+        }
     }
+    if (good == 0) {
+        ESP_LOGW(TAG, "ADC 读取失败(%s): 若用 ADC2 且 Wi-Fi 开启会冲突",
+                 esp_err_to_name(last_err));
+        *mv = 0;
+        return last_err;
+    }
+    int raw = raw_sum / good;
     int pin_mv = 0;
     if (adc_cali_raw_to_voltage(s_cali, raw, &pin_mv) != ESP_OK) {
         ESP_LOGW(TAG, "ADC 标定电压转换失败");
@@ -147,56 +157,4 @@ esp_err_t battery_get_percent(uint8_t *pct)
 #endif
 }
 
-void battery_draw_indicator(void)
-{
-    static uint16_t buf[BAT_W * BAT_H];
-    memset(buf, 0, sizeof(buf));   /* 黑底 */
 
-    /* 调色 */
-    uint16_t col = 0x07E0;         /* 绿 */
-    bool     ok  = true;
-    uint8_t  pct = 0;
-#if BATTERY_SENSE_ENABLED
-    if (battery_get_percent(&pct) != ESP_OK) ok = false;
-#else
-    ok = false;
-#endif
-    if (!ok) {
-        col = 0xF800;             /* 红: 无传感器 */
-        pct = 0;
-    } else if (pct < 15) {
-        col = 0xF800;             /* 红 */
-    } else if (pct < 40) {
-        col = 0xFFE0;             /* 黄 */
-    }
-
-    /* 电池外壳: 主体 + 右侧小突出(nub) */
-    int body_w = BAT_W - 6;       /* 留 6px 给 nub */
-    int body_h = BAT_H;
-    /* 描边 */
-    for (int x = 0; x < body_w; x++) {
-        buf[x] = 0xFFFF;                       /* 顶边 */
-        buf[x + (body_h - 1) * BAT_W] = 0xFFFF;/* 底边 */
-    }
-    for (int y = 0; y < body_h; y++) {
-        buf[y * BAT_W] = 0xFFFF;                   /* 左边 */
-        buf[y * BAT_W + body_w - 1] = 0xFFFF;      /* 右边 */
-    }
-    /* nub */
-    for (int y = body_h / 2 - 3; y < body_h / 2 + 3; y++) {
-        buf[y * BAT_W + body_w] = 0xFFFF;
-        buf[y * BAT_W + body_w + 1] = 0xFFFF;
-    }
-
-    /* 电量填充(内框留 2px 边) */
-    int ix0 = 2, iy0 = 2;
-    int iw = body_w - 4, ih = body_h - 4;
-    int fill_w = (ok && iw > 0) ? (iw * pct / 100) : 0;
-    for (int y = iy0; y < iy0 + ih; y++) {
-        for (int x = ix0; x < ix0 + fill_w; x++) {
-            buf[y * BAT_W + x] = col;
-        }
-    }
-
-    lcd_blit_rgb565(BAT_X, BAT_Y, BAT_W, BAT_H, buf);
-}

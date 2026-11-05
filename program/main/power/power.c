@@ -2,7 +2,7 @@
 
 #include "gpio.h"        /* PIN_KEY, PIN_TP_INT */
 #include "backlight.h"   /* backlight_mark_activity / get_last_activity */
-#include "battery.h"     /* battery_draw_indicator (可选) */
+
 #include "audio.h"       /* audio_stop / audio_pa_enable */
 #include "lcd.h"         /* lcd_sleep */
 
@@ -33,7 +33,6 @@ static const char *TAG = "POWER";
 
 static bool     s_long_press_en = true;
 static uint32_t s_idle_sleep_ms = IDLE_SLEEP_MIN * 60 * 1000;
-static bool     s_indicator_on  = false;   /* 是否在屏上显示电量指示 */
 
 /* 忙碌锁: 由 BLE 收包(图传/语音)与视频播放持有, power_task 每周期检查。
  * 计数与时间戳在临界区内读写, 保证与 power_task 之间的可见性。 */
@@ -236,7 +235,6 @@ static void power_task(void *arg)
 #endif
 
     int64_t key_start = -1;
-    uint32_t indicator_tick = 0;
 
     while (1) {
         int64_t now = esp_timer_get_time();
@@ -286,17 +284,6 @@ static void power_task(void *arg)
             }
         }
 
-        /* 电量指示: 每秒刷新一次(若已开启) */
-        if (s_indicator_on) {
-            indicator_tick++;
-            if (indicator_tick >= (1000 / POWER_TASK_PERIOD_MS)) {
-                indicator_tick = 0;
-                /* 电量指示改由 LVGL 顶部状态栏统一绘制(pages.c ui_status_bar)，
-                 * 避免与状态栏在右上角重复绘制。 */
-                /* battery_draw_indicator(); */
-            }
-        }
-
         vTaskDelay(pdMS_TO_TICKS(POWER_TASK_PERIOD_MS));
     }
 }
@@ -322,8 +309,7 @@ void power_init(void)
         ESP_LOGI(TAG, "启动, 唤醒原因=%d", cause);
     }
 
-    /* 电量指示默认开启(若硬件未接分压, 会显示 "--") */
-    s_indicator_on = true;
+    /* P3-46: 电量指示已统一由 LVGL 顶部状态栏绘制, 删除遗留的 s_indicator_on 开关 */
 
     /* 闲置睡眠超时恢复(APP 配置服务 cmd 12 持久化; 无记录用默认 5min) */
     {

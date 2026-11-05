@@ -36,9 +36,6 @@ esp_err_t battery_get_voltage_mv(uint32_t *mv);
  */
 esp_err_t battery_get_percent(uint8_t *pct);
 
-/** @brief 在屏右上角绘制电量指示(电池图标 + 填充比例) */
-void battery_draw_indicator(void);
-
 #ifdef __cplusplus
 }
 #endif
