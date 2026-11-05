@@ -1582,12 +1582,18 @@ class BleService : Service() {
     }
 
     // -------------------- WiFi 配置 --------------------
-    fun sendWifiConfig(ssid: String, password: String) {
+    /**
+     * 下发 WiFi 配置。
+     *
+     * @return 是否已成功入队；固件未暴露 0x0E00 或 GATT 未就绪时返回 false，
+     *         调用方据此提示"未发送"，而不是无条件报成功。
+     */
+    fun sendWifiConfig(ssid: String, password: String): Boolean {
         val g = gatt; val ch = charWifiCfg
         if (g == null || ch == null) {
             Log.w(TAG, "WiFi配置服务不可用：固件暂未暴露 0x0E00，请先升级吧唧固件")
             _configResult.value = "wifi_cfg_error: service not exposed"
-            return
+            return false
         }
         scope.launch(gattDispatcher) {
             try {
@@ -1604,6 +1610,7 @@ class BleService : Service() {
                 _configResult.value = "wifi_cfg_error: ${e.message}"
             }
         }
+        return true
     }
 
     // -------------------- 时间同步 --------------------

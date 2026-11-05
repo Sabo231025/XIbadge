@@ -37,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.btdetails.badge.BadgeViewModel
@@ -211,6 +212,9 @@ internal fun WifiConfigCard(ble: BleService?, vm: BadgeViewModel) {
     CardItem(Icons.Outlined.Wifi, "WiFi 配置") {
         var ssid by remember { mutableStateOf("") }
         var pwd by remember { mutableStateOf("") }
+        // 输入被字节上限截断时给出明确提示，避免"填了长密码连不上"却不知道为什么
+        var ssidCut by remember { mutableStateOf(false) }
+        var pwdCut by remember { mutableStateOf(false) }
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.Bottom) {
                 Column(
@@ -220,18 +224,36 @@ internal fun WifiConfigCard(ble: BleService?, vm: BadgeViewModel) {
                     OutlinedTextField(
                         value = ssid,
                         // P0 修复：SSID 上限是 32 字节(802.11 标准)，中文按 UTF-8 字节截断
-                        onValueChange = { ssid = BleProtocol.truncateUtf8Bytes(it, 32) },
+                        onValueChange = {
+                            val t = BleProtocol.truncateUtf8Bytes(it, 32)
+                            ssidCut = t != it
+                            ssid = t
+                        },
                         label = { Text("WiFi SSID", fontSize = 13.sp) },
                         singleLine = true,
+                        isError = ssidCut,
+                        supportingText = if (ssidCut) {
+                            { Text("已超出 32 字节上限，多余部分未保留", fontSize = 11.sp, color = MaterialTheme.colorScheme.error) }
+                        } else null,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = pwd,
                         // P0 修复：密码上限是 64 字节，中文按 UTF-8 字节截断（原 take(64) 按字符，
                         // 中文可达 192 字节 → 协议层校验异常未捕获 → APP 崩溃）
-                        onValueChange = { pwd = BleProtocol.truncateUtf8Bytes(it, 64) },
+                        onValueChange = {
+                            val t = BleProtocol.truncateUtf8Bytes(it, 64)
+                            pwdCut = t != it
+                            pwd = t
+                        },
                         label = { Text("WiFi 密码", fontSize = 13.sp) },
                         singleLine = true,
+                        // 密码不明文展示
+                        visualTransformation = PasswordVisualTransformation(),
+                        isError = pwdCut,
+                        supportingText = if (pwdCut) {
+                            { Text("已超出 64 字节上限，多余部分未保留", fontSize = 11.sp, color = MaterialTheme.colorScheme.error) }
+                        } else null,
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -239,8 +261,12 @@ internal fun WifiConfigCard(ble: BleService?, vm: BadgeViewModel) {
                 Button(
                     onClick = {
                         if (ssid.isBlank()) { vm.toast("请输入 SSID"); return@Button }
-                        ble?.sendWifiConfig(ssid, pwd)
-                        vm.toast("已发送 WiFi 配置")
+                        // 配置通道无 ACK 回执：按实际入队结果提示，文案不承诺"已生效"
+                        val sent = ble?.sendWifiConfig(ssid, pwd) == true
+                        vm.toast(
+                            if (sent) "已发送 WiFi 配置，请观察设备连接状态"
+                            else "发送失败：设备未连接或固件不支持 WiFi 配置"
+                        )
                     },
                     modifier = Modifier.height(48.dp),
                     contentPadding = PaddingValues(
