@@ -563,7 +563,7 @@ class BleService : Service() {
         runCatching { unregisterReceiver(bondReceiver) }
             .onFailure { Log.w(TAG, "注销配对广播失败: ${it.message}") }
         runCatching { gattDispatcher.close() }
-scope.cancel()
+        scope.cancel()
         super.onDestroy()
     }
 
