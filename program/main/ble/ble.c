@@ -2064,6 +2064,21 @@ static void notify_toast_cb(void *p)
     free(p);
 }
 
+/* P3-39: 按 UTF-8 字符边界截断, 避免 "%.180s" 直接把多字节汉字切成半个导致乱码。
+ * 返回值 <= max_bytes, 且截断点一定落在某个字符的起始字节之前。 */
+static size_t utf8_safe_prefix_len(const char *s, size_t len, size_t max_bytes)
+{
+    if (len <= max_bytes) {
+        return len;
+    }
+    size_t n = max_bytes;
+    /* 0x80..0xBF 是 UTF-8 续字节: 若 s[n] 是续字节, 说明它所属字符被切断, 继续前移 */
+    while (n > 0 && (s[n] & 0xC0) == 0x80) {
+        n--;
+    }
+    return n;
+}
+
 static void notify_handle_text(const uint8_t *data, size_t len)
 {
     /* 帧: [cat 1B][text ≤199B UTF-8]; text 以 NUL 兜底截断 */
@@ -2082,7 +2097,8 @@ static void notify_handle_text(const uint8_t *data, size_t len)
     char text[NOTIFY_TEXT_MAX + 1];
     memcpy(text, &data[1], text_len);
     text[text_len] = '\0';
-    snprintf(msg, sizeof(msg), "%s: %.180s", label, text);
+    size_t safe_len = utf8_safe_prefix_len(text, text_len, 180);
+    snprintf(msg, sizeof(msg), "%s: %.*s", label, (int)safe_len, text);
     ESP_LOGI(CONN_TAG, "notify: cat=%u len=%d", cat, (int)text_len);
     /* 安全: 通知正文属用户隐私, 日志仅记录元数据(见 BadgeNotificationListenerService 同策略) */
     char *payload = strdup(msg);
@@ -2969,7 +2985,11 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     } else {
                         ESP_LOGE(CONN_TAG, "图片删除失败: %s", dpath);
                     }
-                    img_tx_abort();
+                    /* P3-39: 只有删除目标正是当前图传文件时才中止。
+                     * 旧实现无条件 img_tx_abort(), 会误杀另一文件的续传并删掉其临时文件。 */
+                    if (SendStatus.isSend && strcmp(ble_img_path, dpath) == 0) {
+                        img_tx_abort();
+                    }
                 }
 
             } else if (param->write.handle == voice_rx_handle) {
@@ -3245,6 +3265,10 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
             memset(s_peer_addr, 0, sizeof(s_peer_addr));
             /* 断连时若用户未刷到卡, 退出 capture 模式, 避免下一次连接仍处于 capture 态 */
             nfc_action_stop_capture();
+            /* P3-39: MTU 缓存按连接复位, 防止重连后、新 MTU 协商前仍按上一连接的
+             * 大 MTU 分包(会超出对端实际 ATT 上限)。 */
+            s_biggest_ble_mtu = 20;
+            s_img_list_mtu = 23;
             /* 释放图传中途断连遗留的缓冲与忙碌锁, 避免堆泄漏与无法休眠。
              * resumable 会话保留临时文件进度, 重连后发头包即可 RESUME 续传 */
             img_tx_on_disconnect();
