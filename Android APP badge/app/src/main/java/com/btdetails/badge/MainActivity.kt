@@ -47,6 +47,7 @@ import com.btdetails.badge.cloud.CloudAiEvent
 import com.btdetails.badge.cloud.CloudDefaults
 import com.btdetails.badge.cloud.DashScopeCloudPipeline
 import com.btdetails.badge.permissions.PermissionManager
+import com.btdetails.badge.settings.SettingsPageScreen
 import com.btdetails.badge.ui.components.BleStatusBar
 import com.btdetails.badge.ui.components.BottomNav
 import com.btdetails.badge.ui.theme.BadgeTheme

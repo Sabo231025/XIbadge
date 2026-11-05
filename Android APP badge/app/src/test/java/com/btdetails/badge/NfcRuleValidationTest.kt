@@ -1,5 +1,6 @@
 package com.btdetails.badge
 
+import com.btdetails.badge.settings.validateNfcRuleLine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
