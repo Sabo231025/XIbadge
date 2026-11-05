@@ -260,7 +260,7 @@ fun VoicePageScreen(
                     when (l) {
                         is ChatLog.Sys -> Row(Modifier.fillMaxWidth().animateItem(),
                             horizontalArrangement = Arrangement.Center) {
-                            Text(l.text, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(l.text, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         is ChatLog.User -> Row(Modifier.fillMaxWidth().animateItem(),
                             horizontalArrangement = Arrangement.End) {
@@ -304,7 +304,7 @@ fun VoicePageScreen(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Outlined.TextFields, contentDescription = null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.height(2.dp))
-                    Text("文本", fontSize = 11.sp)
+                    Text("文本", fontSize = 13.sp)
                 }
             }
 
@@ -418,14 +418,14 @@ fun VoicePageScreen(
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(80.dp)) {
                 Text(
                     if (bleState is BleState.Connected) "BLE:已连接" else "BLE:未连",
-                    fontSize = 11.sp,
+                    fontSize = 13.sp,
                     color = if (bleState is BleState.Connected) extended.success
                            else MaterialTheme.colorScheme.error
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
                     if (enableCloud) "云端AI开" else "对讲模式",
-                    fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }

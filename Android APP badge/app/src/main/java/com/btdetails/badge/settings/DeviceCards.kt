@@ -233,7 +233,7 @@ internal fun WifiConfigCard(ble: BleService?, vm: BadgeViewModel) {
                         singleLine = true,
                         isError = ssidCut,
                         supportingText = if (ssidCut) {
-                            { Text("已超出 32 字节上限，多余部分未保留", fontSize = 11.sp, color = MaterialTheme.colorScheme.error) }
+                            { Text("已超出 32 字节上限，多余部分未保留", fontSize = 13.sp, color = MaterialTheme.colorScheme.error) }
                         } else null,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -252,7 +252,7 @@ internal fun WifiConfigCard(ble: BleService?, vm: BadgeViewModel) {
                         visualTransformation = PasswordVisualTransformation(),
                         isError = pwdCut,
                         supportingText = if (pwdCut) {
-                            { Text("已超出 64 字节上限，多余部分未保留", fontSize = 11.sp, color = MaterialTheme.colorScheme.error) }
+                            { Text("已超出 64 字节上限，多余部分未保留", fontSize = 13.sp, color = MaterialTheme.colorScheme.error) }
                         } else null,
                         modifier = Modifier.fillMaxWidth()
                     )

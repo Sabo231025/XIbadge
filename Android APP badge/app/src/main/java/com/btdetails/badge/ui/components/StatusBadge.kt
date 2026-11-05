@@ -160,13 +160,13 @@ fun BleStatusBar(
                     Text(
                         text = "${state.mac}   RSSI: ${state.rssi} dBm   信号: ${RssiLevel.from(state.rssi).label}",
                         color = style.onContainer.copy(alpha = 0.85f),
-                        fontSize = 11.sp,
+                        fontSize = 13.sp,
                     )
                 } else if (state is BleState.Disconnected) {
                     Text(
                         text = state.reason,
                         color = style.onContainer.copy(alpha = 0.8f),
-                        fontSize = 11.sp,
+                        fontSize = 13.sp,
                         maxLines = 2,
                     )
                 }
@@ -190,7 +190,7 @@ fun BleStatusBar(
                     "${xfer.bytesSent / 1024}/${xfer.totalBytes / 1024} KB   " +
                     "${String.format(Locale.US, "%.1f", xfer.bps.toDouble() / 1024.0)} KB/s",
                 color = style.onContainer,
-                fontSize = 10.sp,
+                fontSize = 13.sp,
                 modifier = Modifier.padding(horizontal = 12.dp),
             )
         } else if (xfer is TransferState.Success) {
@@ -203,7 +203,7 @@ fun BleStatusBar(
                 Text(
                     "✔ 推送成功 ${xfer.filename}（${String.format(Locale.US, "%.1fs", xfer.elapsedMs / 1000.0)}）",
                     color = style.onContainer,
-                    fontSize = 11.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.W500,
                 )
             }
@@ -211,7 +211,7 @@ fun BleStatusBar(
             Text(
                 "✖ 推送失败: ${xfer.reason}",
                 color = style.onContainer.copy(alpha = 0.95f),
-                fontSize = 11.sp,
+                fontSize = 13.sp,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                 maxLines = 2,
             )

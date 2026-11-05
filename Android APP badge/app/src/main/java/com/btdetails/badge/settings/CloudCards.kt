@@ -100,11 +100,11 @@ internal fun ApiKeyCard(ctx: Context, vm: BadgeViewModel, apiKey: String) {
                     val v = cur.trim()
                     when {
                         v.isEmpty() -> Text("留空保存 = 清除已保存的 Key",
-                            fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         !v.startsWith("sk-") -> Text("⚠️ DashScope Key 通常以 sk- 开头，请核对是否粘贴完整",
-                            fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                            fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
                         else -> Text("长度 ${v.length} 字符",
-                            fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
@@ -150,7 +150,7 @@ internal fun ApiKeyCard(ctx: Context, vm: BadgeViewModel, apiKey: String) {
                 Column(Modifier.padding(10.dp)) {
                     Text(
                         if (configured) "已配置" else "未配置",
-                        fontSize = 11.sp, fontWeight = FontWeight.W600,
+                        fontSize = 13.sp, fontWeight = FontWeight.W600,
                         color = if (configured) MaterialTheme.colorScheme.onSurfaceVariant
                         else MaterialTheme.colorScheme.error
                     )

@@ -351,7 +351,7 @@ internal fun NfcEditorCard(
             ) {
                 Column(Modifier.padding(10.dp)) {
                     Text("UID Hex",
-                        fontSize = 11.sp,
+                        fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = FontWeight.W600)
                     Spacer(Modifier.height(2.dp))
@@ -387,7 +387,7 @@ internal fun NfcEditorCard(
                         FilterChip(
                             selected = st.fKind == i,
                             onClick = { st.fKind = i },
-                            label = { Text(label, fontSize = 11.sp) },
+                            label = { Text(label, fontSize = 13.sp) },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -487,7 +487,7 @@ internal fun NfcEditorCard(
                         FilterChip(
                             selected = st.fScreen == v,
                             onClick = { st.fScreen = v },
-                            label = { Text(label, fontSize = 11.sp) },
+                            label = { Text(label, fontSize = 13.sp) },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -517,7 +517,7 @@ internal fun NfcEditorCard(
                 ) { Text("➕ 追加到规则列表", fontSize = 14.sp) }
                 if (!canAdd) {
                     Text("需先填 UID(≥4位) 与合法文件名" + if (st.fKind == 2) "，轮播多图用 | 分隔" else "",
-                        fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
@@ -529,7 +529,7 @@ internal fun NfcEditorCard(
         val ruleEntries = allNfcLines.withIndex().filter { it.value.isNotBlank() }
         Text(
             "当前规则 (${ruleEntries.size} 条)，点 ▶ 执行、点 🗑 删除单条",
-            fontSize = 11.sp,
+            fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             fontWeight = FontWeight.W600
         )
@@ -537,7 +537,7 @@ internal fun NfcEditorCard(
             if (nfcAvailable)
                 "执行等同于在该 UID 上刷一次卡：按固件相同优先级匹配并先取消当前动作；提示「已触发」只代表开始执行"
             else "未连接设备或固件不支持 NFC 编辑服务，执行按钮不可用",
-            fontSize = 10.sp,
+            fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(4.dp))
@@ -573,7 +573,7 @@ internal fun NfcEditorCard(
                             ) {
                                 Text(
                                     if (rowErr != null) "错误" else rule.kind.label,
-                                    fontSize = 10.sp,
+                                    fontSize = 13.sp,
                                     color = if (rowErr != null) MaterialTheme.colorScheme.onErrorContainer
                                     else MaterialTheme.colorScheme.onSecondaryContainer,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -583,20 +583,20 @@ internal fun NfcEditorCard(
                             Column(Modifier.weight(1f)) {
                                 Text(
                                     if (rowErr != null) "第${lineIdx + 1}行 $rowErr" else rule.summary,
-                                    fontSize = 11.sp, lineHeight = 14.sp, maxLines = 2,
+                                    fontSize = 12.sp, lineHeight = 18.sp, maxLines = 2,
                                     color = if (rowErr != null) MaterialTheme.colorScheme.error
                                     else MaterialTheme.colorScheme.onSurface
                                 )
                                 if (rowErr == null && rule.uid.isNotEmpty()) {
                                     Text(rule.uid,
-                                        fontSize = 9.sp,
+                                        fontSize = 13.sp,
                                         fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 if (rowErr == null && execPayload == null) {
                                     Text(
                                         "该行 UID 不是 8/14/20 位十六进制，无法按 UID 执行（可改用刷卡触发）",
-                                        fontSize = 9.sp,
+                                        fontSize = 13.sp,
                                         color = MaterialTheme.colorScheme.error
                                     )
                                 }
@@ -630,7 +630,7 @@ internal fun NfcEditorCard(
                                         modifier = Modifier.size(14.dp))
                                 }
                                 Spacer(Modifier.width(2.dp))
-                                Text("执行", fontSize = 11.sp, maxLines = 1)
+                                Text("执行", fontSize = 13.sp, maxLines = 1)
                             }
                             IconButton(
                                 onClick = {
@@ -671,7 +671,7 @@ internal fun NfcEditorCard(
                 placeholder = {
                     Text(
                         text = "示例:\n0412ABCD567890,wallpaper1.jpg,1,HOME,0,,beep1.wav,80,1500,\nCOUNT:0412ABCD567890:3,promo3.jpg,1,HOME,0,,,\nCOMBO:04AA+04BB,combo.jpg,1,HOME,1,,\nRANDOM:04CC,r1.jpg|r2.jpg,0,NONE,0,,\nCHAIN:04DD,img=intro.jpg;delay=3000;video=demo.avi",
-                        fontSize = 11.sp,
+                        fontSize = 13.sp,
                         lineHeight = 14.sp
                     )
                 },
@@ -684,7 +684,7 @@ internal fun NfcEditorCard(
             )
         } else if (st.mapText.isNotBlank() && ruleEntries.isNotEmpty()) {
             Text("修改请展开高级编辑或用表单重新添加；点「写回固件」前会自动逐行校验",
-                fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
