@@ -292,6 +292,9 @@ fun VoicePageScreen(
                 val curEnableCloud by rememberUpdatedState(enableCloud)
                 val curApiKey by rememberUpdatedState(apiKey)
                 val curBle by rememberUpdatedState(ble)
+                // LaunchedEffect(pttInteraction) 只创建一次，直接用组合期捕获值会永远用第一次进入页面时的配置
+                val curSystemPrompt by rememberUpdatedState(systemPrompt)
+                val curTtsVoice by rememberUpdatedState(ttsVoice)
                 LaunchedEffect(pttInteraction) {
                     var press: PressInteraction.Press? = null
                     pttInteraction.interactions.collect { inter ->
@@ -343,8 +346,8 @@ fun VoicePageScreen(
                                                 runOnceCloud(
                                                     apiKey = curApiKey, vm = vm,
                                                     audioPcm = audio,
-                                                    systemPrompt = systemPrompt,
-                                                    ttsVoice = ttsVoice
+                                                    systemPrompt = curSystemPrompt,
+                                                    ttsVoice = curTtsVoice
                                                 )
                                             }
                                         } else if (audio.size < 1024) {
