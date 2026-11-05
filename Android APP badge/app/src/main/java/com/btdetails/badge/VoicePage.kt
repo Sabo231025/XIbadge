@@ -141,6 +141,9 @@ fun VoicePageScreen(
                 is CloudAiEvent.TtsFailed -> {
                     logs.add(ChatLog.Sys(nextChatLogId(), "❌ TTS 失败：${ev.reason}"))
                     stageHint = null
+                    // 本轮 LLM 文本已入列, 但 TTS 失败时不会有 AllDone 收尾;
+                    // 不清空会让下一轮的 delta 追加到上一轮, 气泡出现重复文本。
+                    llmText = ""
                 }
                 is CloudAiEvent.AllDone -> {
                     // 语音路径已在 AsrResult 入列、文本路径在点击时入列; 只在尚未入列时兜底补一条
