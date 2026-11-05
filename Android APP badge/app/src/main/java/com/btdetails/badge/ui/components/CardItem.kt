@@ -1,7 +1,5 @@
 package com.btdetails.badge.ui.components
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,16 +9,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.FormatLineSpacing
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 
@@ -31,7 +25,7 @@ import androidx.compose.ui.unit.dp
  * - 可选 desc 走 onSurfaceVariant + 正文中字号
  * - 内容区由 [content] 提供
  * - 卡片圆角走 MaterialTheme.shapes.medium(16dp), tonalElevation 2dp + shadowElevation 1dp
- * - 按压缩放反馈仅当提供 [onClick] 时启用(0.98 → 1.0, 200ms)
+ * - 按压反馈由 Material3 Surface 自带 ripple 提供
  */
 @Composable
 fun CardItem(
@@ -42,20 +36,8 @@ fun CardItem(
     onClick: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
-    val pressedScale = if (onClick != null) {
-        // 用一个不可见的状态源; 真按下感由 ripple 提供, 这里给静态 1.0
-        1f
-    } else 1f
-    val scale by animateFloatAsState(
-        targetValue = pressedScale,
-        animationSpec = tween(durationMillis = 200),
-        label = "CardItemScale",
-    )
-
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .scale(scale),
+        modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
         tonalElevation = 2.dp,
         shadowElevation = 1.dp,
@@ -119,7 +101,3 @@ fun SectionTitle(
         )
     }
 }
-
-/** 仅用于 IDE 预览防"未使用引用" */
-@Suppress("unused")
-private val SectionDividerIcon: ImageVector = Icons.Outlined.FormatLineSpacing
