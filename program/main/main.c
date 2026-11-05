@@ -38,7 +38,7 @@
 
 /* 1 = 开机打印 LCD 引脚电气自检 + QSPI 回读面板 ID(验证面板是否应答)。
  * 面板活着时 RDDID 会读出真实 ID; 全 00/全 FF = 面板没在响应。 */
-#define LCD_DIAG 1
+#define LCD_DIAG 0   /* P3-43: 量产关闭引脚推挽/QSPI 回读诊断, 缩短启动时间 */
 
 esp_err_t i2c_init(void){
     /* ---- 手焊板硬件诊断: 装驱动前先用裸 GPIO 测 SCL/SDA 空闲电平 ----
@@ -264,7 +264,7 @@ static void stack_watermark_cb(void *arg)
     }
     /* esp_timer 自身任务 */
     UBaseType_t timer_wm = uxTaskGetStackHighWaterMark(NULL);
-    ESP_LOGI("MAIN", "[栈水位] esp_timer=%lu words", (unsigned long)timer_wm);
+    ESP_LOGD("MAIN", "[栈水位] esp_timer=%lu words", (unsigned long)timer_wm);
     if (timer_wm < 256) {
         ESP_LOGW("MAIN", "[栈水位] esp_timer任务余量过低!!! (%lu words)", timer_wm);
     }
@@ -274,7 +274,7 @@ static void stack_watermark_cb(void *arg)
         TaskHandle_t th = xTaskGetHandle(watched[i]);
         if (th == NULL) continue;
         UBaseType_t wm = uxTaskGetStackHighWaterMark(th);
-        ESP_LOGI("MAIN", "[栈水位] %-10s = %lu words", watched[i], (unsigned long)wm);
+        ESP_LOGD("MAIN", "[栈水位] %-10s = %lu words", watched[i], (unsigned long)wm);
         if (wm < 192) {
             ESP_LOGW("MAIN", "[栈水位] %s 余量过低!!! (%lu words)", watched[i], wm);
         }
@@ -285,8 +285,10 @@ void app_main(void)
 {
     /* P0: 初始化逐项检查——非关键子系统失败时降级运行并留痕(便于定位),
      * 避免带病静默启动; NVS 为全局依赖, 失败仍直接中止。
-     * 看门狗: sdkconfig 已启用 ESP_TASK_WDT(TWDT, 5s, PANIC)——
-     * 任务饿死空闲任务即 panic 重启, 防止死机需物理复位。 */
+     * 看门狗: sdkconfig 已启用 ESP_TASK_WDT(TWDT, 5s), 但未开启 PANIC——
+     * 超时只打印 "task_wdt: Task watchdog got triggered" 并继续运行, 不会
+     * 自动复位; 现场卡死需要物理复位或由其他异常源触发重启。若量产要求
+     * "卡死自动重启", 必须显式打开 CONFIG_ESP_TASK_WDT_PANIC。 */
     static const char *MAIN_TAG = "MAIN";
 
     if (i2c_init() != ESP_OK) {
