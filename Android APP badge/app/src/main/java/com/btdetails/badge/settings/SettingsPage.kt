@@ -153,7 +153,6 @@ fun SettingsPageScreen(
 
     // OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），固件选包回调已删除。
 
-    var showPowerOffDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier
@@ -165,438 +164,45 @@ fun SettingsPageScreen(
         SectionTitle("A. 吧唧设备配置")
 
         // A0 设备连接状态
-        CardItem(Icons.Outlined.Bluetooth, "设备连接状态") {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            if (bleState is BleState.Connected) Icons.Outlined.Bluetooth
-                            else Icons.Outlined.BluetoothDisabled,
-                            null,
-                            tint = if (bleState is BleState.Connected) MaterialTheme.colorScheme.primary
-                                   else MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.size(26.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            when (val s = bleState) {
-                                is BleState.Connected -> "已连接 ${s.deviceName}"
-                                is BleState.Scanning -> "扫描中..."
-                                is BleState.Connecting -> "连接中..."
-                                is BleState.Disconnected -> "已断开"
-                                else -> "未连接"
-                            },
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.W600
-                        )
-                    }
-                    if (bleState is BleState.Connected) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            "MAC: ${(bleState as BleState.Connected).mac}   RSSI: ${(bleState as BleState.Connected).rssi} dBm",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                OutlinedButton(
-                    onClick = { ble?.readDeviceInfo() },
-                    modifier = Modifier.height(48.dp)
-                ) {
-                    Icon(Icons.Outlined.Refresh, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("读取设备信息", fontSize = 14.sp)
-                }
-            }
-        }
+        DeviceConnectionCard(ble, bleState)
 
         // A1 亮度
-        var brightness by vm.settingsBrightness   // 提升到 VM: 切 Tab 重建后仍保留上次填写值
-        CardItem(Icons.Outlined.Palette, "屏幕亮度") {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    "${brightness.toInt()}%",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.W700,
-                    modifier = Modifier.width(48.dp)
-                )
-                Slider(
-                    value = brightness,
-                    onValueChange = { brightness = it },
-                    onValueChangeFinished = { ble?.setBrightness(brightness.toInt()) },
-                    valueRange = 0f..100f,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
+        BrightnessCard(vm, ble)
 
         // A1.5 提示音音量(设备输出满幅硬顶 80%, 喇叭供电上限)
-        var volume by vm.settingsVolume
-        CardItem(Icons.Outlined.VolumeUp, "提示音音量",
-            desc = "刷卡提示音 / TTS 播报共用; 输出满幅已限 80% 保护喇叭") {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    "${volume.toInt()}%",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.W700,
-                    modifier = Modifier.width(48.dp)
-                )
-                Slider(
-                    value = volume,
-                    onValueChange = { volume = it },
-                    onValueChangeFinished = { ble?.setVolume(volume.toInt()) },
-                    valueRange = 0f..100f,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
+        VolumeCard(vm, ble)
 
         // A1.6 背光自动调光/熄灭
-        var dimSec by vm.settingsDimSec
-        var offSec by vm.settingsOffSec
-        CardItem(Icons.Outlined.BrightnessMedium, "背光自动调光",
-            desc = "无操作后先调光再熄灭; 即时生效并持久化到吧唧") {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("调光", fontSize = 13.sp, modifier = Modifier.width(64.dp))
-                    listOf(10, 20, 30, 60).forEach { sec ->
-                        FilterChip(
-                            selected = dimSec == sec,
-                            onClick = {
-                                dimSec = sec
-                                ble?.setBacklightTimeouts(sec, offSec, 15)
-                            },
-                            label = { Text("${sec}s", fontSize = 13.sp) },
-                            modifier = Modifier.weight(1f).height(40.dp)
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("熄灭", fontSize = 13.sp, modifier = Modifier.width(64.dp))
-                    listOf(60, 120, 300, 600).forEach { sec ->
-                        FilterChip(
-                            selected = offSec == sec,
-                            onClick = {
-                                offSec = sec
-                                ble?.setBacklightTimeouts(dimSec, sec, 15)
-                            },
-                            label = { Text("${sec}s", fontSize = 13.sp) },
-                            modifier = Modifier.weight(1f).height(40.dp)
-                        )
-                    }
-                }
-            }
-        }
+        BacklightCard(vm, ble)
 
         // A2 旋转(圆屏 LCD 无此需求, 诚实标注不支持)
-        CardItem(Icons.Outlined.SpeakerPhone, "屏幕旋转",
-            desc = "圆屏显示无方向性, 此设备不支持旋转") {
-            Text(
-                "该设备不支持屏幕旋转",
-                fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
+        RotationCard()
 
         // A3 主题色
-        var themeIndex by vm.settingsThemeIndex
-        val themeColors = listOf(
-            Triple(Color(0xFF111111), "深黑", 0),
-            Triple(Color(0xFFF5F5F5), "纯白", 1),
-            Triple(Color(0xFF3B82F6), "蓝", 2),
-            Triple(Color(0xFFEF4444), "红", 3),
-            Triple(Color(0xFF10B981), "绿", 4),
-            Triple(Color(0xFFF59E0B), "黄", 5),
-            Triple(Color(0xFF8B5CF6), "紫", 6),
-        )
-        CardItem(Icons.Outlined.Palette, "主题色") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                themeColors.forEach { (color, name, idx) ->
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable {
-                                themeIndex = idx
-                                ble?.setThemeColor(
-                                    (color.red * 255).toInt().coerceIn(0, 255),
-                                    (color.green * 255).toInt().coerceIn(0, 255),
-                                    (color.blue * 255).toInt().coerceIn(0, 255)
-                                )
-                            }
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(color)
-                                .border(
-                                    width = if (themeIndex == idx) 3.dp else 1.dp,
-                                    color = if (themeIndex == idx) MaterialTheme.colorScheme.primary
-                                           else MaterialTheme.colorScheme.outline,
-                                    shape = CircleShape
-                                )
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(name, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
-        }
+        ThemeColorCard(vm, ble)
 
         // A3.5 APP 主题模式(浅色 / 深色 / 跟随系统)
-        CardItem(Icons.Outlined.DarkMode, "APP 主题模式",
-            desc = "选择吧唧 APP 的浅色 / 深色外观, 重启后保留") {
-            val modes = listOf(
-                Triple(ThemeMode.FollowSystem, "跟随系统", 0),
-                Triple(ThemeMode.Light, "浅色", 1),
-                Triple(ThemeMode.Dark, "深色", 2),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                modes.forEach { (mode, label, _) ->
-                    FilterChip(
-                        selected = themeMode == mode,
-                        onClick = { vm.saveThemeMode(ctx, mode) },
-                        label = { Text(label, fontSize = 14.sp) },
-                        modifier = Modifier.weight(1f).height(48.dp),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                    )
-                }
-            }
-        }
+        AppThemeCard(vm, ctx, themeMode)
 
         // A4 时间制式(12/24h, 设备端立即刷新并持久化)
-        var use24h by vm.settingsUse24h
-        CardItem(Icons.Outlined.Schedule, "时间制式") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                FilterChip(
-                    selected = use24h == 1,
-                    onClick = { use24h = 1; ble?.setTimeFormat(true) },
-                    label = { Text("24 小时制", fontSize = 14.sp) },
-                    modifier = Modifier.weight(1f).height(48.dp)
-                )
-                FilterChip(
-                    selected = use24h == 0,
-                    onClick = { use24h = 0; ble?.setTimeFormat(false) },
-                    label = { Text("12 小时制", fontSize = 14.sp) },
-                    modifier = Modifier.weight(1f).height(48.dp)
-                )
-            }
-        }
+        TimeFormatCard(vm, ble)
 
         // A4.5 闲置自动深睡超时
-        var sleepMin by vm.settingsSleepMin
-        CardItem(Icons.Outlined.Bedtime, "自动休眠",
-            desc = "无操作达到该时长后进入深度睡眠(KEY/触摸可唤醒)") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(5, 10, 15, 30, 60).forEach { m ->
-                    FilterChip(
-                        selected = sleepMin == m,
-                        onClick = {
-                            sleepMin = m
-                            ble?.setSleepTimeout(m)
-                        },
-                        label = { Text("${m}min", fontSize = 13.sp) },
-                        modifier = Modifier.weight(1f).height(40.dp)
-                    )
-                }
-            }
-        }
+        SleepCard(vm, ble)
 
         // A5 快捷操作
-        CardItem(Icons.Outlined.SmartButton, "快捷操作") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedButton(
-                    onClick = { ble?.beep(300); vm.toast("吧唧蜂鸣中...") },
-                    modifier = Modifier.weight(1f).height(48.dp)
-                ) { Text("🔔 蜂鸣", fontSize = 14.sp) }
-                OutlinedButton(
-                    onClick = { ble?.reboot(); vm.toast("设备重启中...") },
-                    modifier = Modifier.weight(1f).height(48.dp)
-                ) { Text("🔄 重启", fontSize = 14.sp) }
-                OutlinedButton(
-                    onClick = { showPowerOffDialog = true },
-                    modifier = Modifier.weight(1f).height(48.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                ) { Text("⏻ 关机", fontSize = 14.sp) }
-            }
-        }
+        QuickActionsCard(ble, vm)
 
         // A6 媒体控制
-        CardItem(Icons.Outlined.SpeakerPhone, "媒体控制（视频）") {
-            /* 固件解码器只支持 MJPEG(ESP32-S3 无 H.264 解码), 支持后缀 .avi/.mjpeg/.mjpg。
-             * 原默认 demo.mp4 + 提示 "(.mp4)" 会让人直接放普通手机视频上去 → 必然播不了。 */
-            var vname by remember { mutableStateOf("demo.avi") }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                OutlinedTextField(
-                    value = vname,
-                    onValueChange = { s ->
-                        // ASCII 白名单过滤，与固件 img_filename_valid 一致
-                        vname = s.filter { c ->
-                            c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' ||
-                            c == '-' || c == '_' || c == '.'
-                        }.take(22)
-                    },
-                    modifier = Modifier.weight(1f),
-                    label = { Text("视频文件名(.avi/.mjpeg)", fontSize = 13.sp) },
-                    singleLine = true
-                )
-                Spacer(Modifier.width(10.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            /* 固件只有 MJPEG 解码器: 后缀不对时直接提示, 而不是发过去
-                             * 后设备静默无反应(用户会以为"视频功能坏了")。 */
-                            val supported = vname.endsWith(".avi", true) ||
-                                    vname.endsWith(".mjpeg", true) ||
-                                    vname.endsWith(".mjpg", true)
-                            if (supported) {
-                                ble?.playVideo(vname); vm.toast("已发送播放")
-                            } else {
-                                vm.toast("仅支持 MJPEG 视频(.avi/.mjpeg)，普通 mp4 需先用 ffmpeg 转码")
-                            }
-                        },
-                        modifier = Modifier.height(48.dp),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                            horizontal = 16.dp, vertical = 0.dp
-                        )
-                    ) { Text("播放", fontSize = 14.sp) }
-                    OutlinedButton(
-                        onClick = { ble?.stopVideo(); vm.toast("已停止") },
-                        modifier = Modifier.height(48.dp),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                            horizontal = 16.dp, vertical = 0.dp
-                        )
-                    ) { Text("停止", fontSize = 14.sp) }
-                }
-            }
-        }
+        MediaControlCard(ble, vm)
 
         // A7 WiFi + 时间
-        CardItem(Icons.Outlined.Wifi, "WiFi 配置") {
-            var ssid by remember { mutableStateOf("") }
-            var pwd by remember { mutableStateOf("") }
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = ssid,
-                            // P0 修复：SSID 上限是 32 字节(802.11 标准)，中文按 UTF-8 字节截断
-                            onValueChange = { ssid = BleProtocol.truncateUtf8Bytes(it, 32) },
-                            label = { Text("WiFi SSID", fontSize = 13.sp) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = pwd,
-                            // P0 修复：密码上限是 64 字节，中文按 UTF-8 字节截断（原 take(64) 按字符，
-                            // 中文可达 192 字节 → 协议层校验异常未捕获 → APP 崩溃）
-                            onValueChange = { pwd = BleProtocol.truncateUtf8Bytes(it, 64) },
-                            label = { Text("WiFi 密码", fontSize = 13.sp) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Button(
-                        onClick = {
-                            if (ssid.isBlank()) { vm.toast("请输入 SSID"); return@Button }
-                            ble?.sendWifiConfig(ssid, pwd)
-                            vm.toast("已发送 WiFi 配置")
-                        },
-                        modifier = Modifier.height(48.dp),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                            horizontal = 16.dp, vertical = 0.dp
-                        )
-                    ) { Text("下发", fontSize = 14.sp) }
-                }
-            }
-        }
+        WifiConfigCard(ble, vm)
 
-        CardItem(Icons.Outlined.Timer, "时间同步") {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    "将手机当前时间同步到吧唧 RTC",
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f)
-                )
-                Button(
-                    onClick = { ble?.sendTimeSync(); vm.toast("已下发时间同步") },
-                    modifier = Modifier.height(48.dp)
-                ) {
-                    Text("立即同步", fontSize = 14.sp)
-                }
-            }
-        }
+        TimeSyncCard(ble, vm)
 
         // A8 设备信息
-        CardItem(Icons.Outlined.PermDeviceInformation, "设备信息") {
-            val info = devInfo
-            val parsed = runCatching { info?.let { parseDeviceInfo(it) } }.getOrNull()
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                if (parsed != null) {
-                    parsed.forEach { (k, v) ->
-                        Text("$k: $v", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface)
-                    }
-                } else if (info != null) {
-                    Text(info, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface)
-                } else {
-                    Text(
-                        "尚未读取（点击「读取设备信息」按钮获取固件版本/分辨率等信息）",
-                        fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
+        DeviceInfoCard(devInfo)
 
         // A9 NFC 映射编辑器 (最小闭环 Phase 2: 抓卡→UID 回显 / 读 nfc_map.txt 预览 / 写回后校验)
         CardItem(
@@ -1340,27 +946,6 @@ fun SettingsPageScreen(
         }
         Spacer(Modifier.height(40.dp))
     }
-
-    // 关机确认对话框
-    if (showPowerOffDialog) {
-        AlertDialog(
-            onDismissRequest = { showPowerOffDialog = false },
-            title = { Text("关机确认", fontSize = 17.sp) },
-            text = { Text("确定要关闭吧唧设备吗？", fontSize = 14.sp) },
-            confirmButton = {
-                TextButton(onClick = {
-                    ble?.powerOff()
-                    vm.toast("设备已关机")
-                    showPowerOffDialog = false
-                }) { Text("关机", fontSize = 14.sp) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showPowerOffDialog = false }) {
-                    Text("取消", fontSize = 14.sp)
-                }
-            }
-        )
-    }
 }
 
 @Composable
@@ -1441,24 +1026,4 @@ private fun PermissionCard(
 private fun maskKey(k: String): String = when {
     k.length <= 10 -> "••••••••"
     else -> "${k.take(4)}…${k.takeLast(4)}"
-}
-
-private fun parseDeviceInfo(json: String): List<Pair<String, String>> {
-    val out = mutableListOf<Pair<String, String>>()
-    runCatching {
-        val o = JSONObject(json.trim().trim('"'))
-        for (k in o.keys()) {
-            val v = o.opt(k)?.toString() ?: continue
-            out += when (k) {
-                "fw" -> "固件版本" to v
-                "chip" -> "芯片型号" to v
-                "scr" -> "屏幕分辨率" to v
-                "sd" -> "SD卡容量" to v
-                "wifi_ip" -> "WiFi IP" to v
-                "nfc_chip" -> "NFC芯片" to v
-                else -> k to v
-            }
-        }
-    }
-    return out
 }
