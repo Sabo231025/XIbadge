@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.math.max
@@ -61,23 +62,37 @@ class VoiceManager {
                 AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                     sr, chConfig, fmt, bufferSize)
             }
-            recorder.startRecording()
+            // 先挂到 audioRecord 再 startRecording: startRecording 失败时由 catch 统一 release,
+            // 否则已构造的 recorder 没有任何引用入口, 会泄漏 native 录音资源。
             audioRecord = recorder
+            recorder.startRecording()
             // 每 20ms 一帧：44100 × 2ch × 2B × 0.02s = 3528 B
             val chunkBytes = (sr * 2 * 2 * 20 / 1000).coerceAtLeast(1024)
             recordJob = scope.launch {
                 val buf = ByteArray(chunkBytes)
                 while (isRecording) {
-                    val n = recorder.read(buf, 0, buf.size)
+                    /* read() 在麦克风被抢占 / recorder 已被 stop+release 时会返回负值或直接抛
+                     * IllegalStateException。原实现只处理 n>0, 负值时 while 立即重试形成 100%
+                     * CPU 空转; 抛异常则成为未捕获异常导致进程崩溃(SupervisorJob 不拦截)。
+                     * 这里: 抛异常 → 退出循环; 负值 → 短暂退避, 避免忙等。 */
+                    val n = runCatching { recorder.read(buf, 0, buf.size) }.getOrElse { break }
+                    if (n <= 0) {   // 负值/零都退避, 防止 read 立即返回时的忙等空转
+                        delay(20)
+                        continue
+                    }
                     if (n > 0) {
                         val data = if (n == buf.size) buf else buf.copyOf(n)
                         onPcmRecorded?.invoke(data)
                     }
                 }
             }
-        } catch (e: SecurityException) {
+        } catch (t: Throwable) {
+            // 统一兜底(含 SecurityException): 复位录音标志并释放 recorder, 否则 isRecording
+            // 会一直为 true, 后续 PTT 被 startRecording 开头的 if (isRecording) return 静默吞掉。
             isRecording = false
-            throw e
+            runCatching { audioRecord?.release() }
+            audioRecord = null
+            throw t
         }
     }
 
