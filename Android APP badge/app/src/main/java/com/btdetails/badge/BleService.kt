@@ -390,6 +390,12 @@ class BleService : Service() {
     /** v1.3 断点续传握手: sendImage 发完头包后挂起等待, parseImageResult 收到 RESUME 时以偏移量 complete */
     @Volatile private var resumeDeferred: CompletableDeferred<Int>? = null
 
+    /**
+     * 图传终态等待槽: parseImageResult 收到 OK / 校验失败时 complete, doSendImageBody 不再死等固定 8s。
+     * 成功路径下 UI 状态早已置 Success, 旧实现仍占着 gattTransferMutex 睡满 8s, 用户连续上传会被"已有传输"误拦。
+     */
+    @Volatile private var imageResultDeferred: CompletableDeferred<Boolean>? = null
+
     /** MTU 协商是否已重试过(每连接最多重试一次, 防循环) */
     @Volatile private var mtuRetryDone = false
 
@@ -1076,6 +1082,7 @@ scope.cancel()
             if (status == BleProtocol.ImageResult.OK) {
                 _transferState.value = TransferState.Success(
                     cur.filename, cur.totalBytes, System.currentTimeMillis() - transferStartMs)
+                imageResultDeferred?.complete(true)
                 Log.i(TAG, "固件校验通过，图片已写入 ${cur.filename}")
             } else {
                 val hint = if (status == BleProtocol.ImageResult.SEQ_ERROR && data.size >= 6) {
@@ -1083,6 +1090,7 @@ scope.cancel()
                 } else ""
                 _transferState.value = TransferState.Failed(
                     cur.filename, "固件校验未通过: ${imageResultText(status)}$hint")
+                imageResultDeferred?.complete(false)
                 Log.e(TAG, "图传被固件拒绝 status=$status offset=$offset")
             }
         }
@@ -1371,6 +1379,8 @@ scope.cancel()
         var resumeDef = CompletableDeferred<Int>()
         resumeDeferred = resumeDef
         var writeFail = false
+        // 结果等待槽必须在 CRC 尾包写入前注册: 固件可能在写回调返回前就发出 0xFC 结果, 晚注册会错过并白等超时
+        var resultDef: CompletableDeferred<Boolean>? = null
         try {
             val st = g.safeWrite(ch, BleProtocol.buildHeaderV13(safeFilename, imageBytesTotal),
                 BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
@@ -1467,6 +1477,7 @@ scope.cancel()
             }
 
             // 4. CRC 尾包
+            resultDef = if (imageResultSupported) CompletableDeferred<Boolean>().also { imageResultDeferred = it } else null
             val stCrc = g.writeWithBackoff(ch, BleProtocol.buildImageCrcTrailer(imageData))
             val elapsed = System.currentTimeMillis() - startMs
             /* 日志必须在失败分支之前打印: 旧代码把 Log 放在 if 之后, 尾包撞 201 时
@@ -1478,9 +1489,11 @@ scope.cancel()
                 _transferState.value = TransferState.Failed(safeFilename, "CRC 尾包写入失败 status=$stCrc")
                 return true
             }
-            if (imageResultSupported) {
-                delay(imageResultTimeoutMs)
-                if (_transferState.value is TransferState.Sending) {
+            val rd = resultDef
+            if (rd != null) {
+                // 固件结果到达即返回, 不再固定睡满 8s (成功时 UI 早已是 Success, 只留协程占锁)
+                val got = withTimeoutOrNull(imageResultTimeoutMs) { rd.await() }
+                if (got == null && _transferState.value is TransferState.Sending) {
                     Log.w(TAG, "等待固件校验结果超时(${imageResultTimeoutMs}ms), 降级判定为成功")
                     _transferState.value = TransferState.Success(
                         safeFilename, imageBytesTotal, System.currentTimeMillis() - startMs)
@@ -1490,6 +1503,8 @@ scope.cancel()
             }
             return true
         } finally {
+            // 任何退出路径(含 CRC 写失败提前 return / 协程取消)都要摘掉结果等待槽, 避免下一次传输误用旧 deferred
+            if (resultDef != null && imageResultDeferred === resultDef) imageResultDeferred = null
             if (activeWriteToken === writeToken) {
                 activeWriteToken = null
                 activeWriteChar = null
