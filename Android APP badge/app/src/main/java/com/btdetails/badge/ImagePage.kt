@@ -85,6 +85,9 @@ fun ImagePage(
     val scope = rememberCoroutineScope()
     val ble by vm.bleService.collectAsState()
     val state by (ble?.state ?: remember { MutableStateFlow(BleState.Idle) }).collectAsState()
+    val xfer by (ble?.transferState ?: remember {
+        MutableStateFlow<TransferState>(TransferState.Idle)
+    }).collectAsState()
 
     val img by vm.selectedImage.collectAsState()
     var name by remember { mutableStateOf(vm.selectedImageName.value) }
@@ -133,6 +136,11 @@ fun ImagePage(
 
     // ===== 通用文件上传: GIF 动态壁纸 / 音频 / 视频 / NFC 映射表 =====
     var pendingFile by remember { mutableStateOf<Pair<String, ByteArray>?>(null) }  // (文件名, 字节)
+    // P3-07: 上传成功即释放整包字节, 避免 5MB 文件常驻页面状态
+    LaunchedEffect(xfer, pendingFile?.first) {
+        val s = xfer
+        if (s is TransferState.Success && pendingFile?.first == s.filename) pendingFile = null
+    }
     val fileExtAllowed = remember { arrayOf("gif", "mp3", "wav", "avi", "mjpeg", "txt") }
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -330,7 +338,7 @@ fun ImagePage(
                         Text("选图", fontSize = 14.sp)
                     }
                     OutlinedButton(
-                        enabled = img != null,
+                        enabled = img != null && !processing,
                         onClick = {
                             scope.launch {
                                 processing = true
@@ -400,7 +408,7 @@ fun ImagePage(
                         Text("选择文件", fontSize = 14.sp)
                     }
                     ElevatedButton(
-                        enabled = pf != null && state is BleState.Connected,
+                        enabled = pf != null && state is BleState.Connected && !processing,
                         onClick = {
                             val f = pendingFile
                             if (f != null) ble?.sendImage(f.first, f.second)
@@ -420,6 +428,7 @@ fun ImagePage(
         ) {
             ElevatedButton(
                 onClick = {
+                    if (processing) return@ElevatedButton   // P3-07: 防重复点击/并发解码
                     scope.launch {
                         /* 统一兜底: ImageProcessor.processUri 对解码失败/过小图片会抛
                          * IllegalArgumentException / IllegalStateException, 未捕获会一路崩到
@@ -447,7 +456,7 @@ fun ImagePage(
                         }
                     }
                 },
-                enabled = state is BleState.Connected && img != null && name.isNotBlank(),
+                enabled = state is BleState.Connected && img != null && name.isNotBlank() && !processing,
                 modifier = Modifier.fillMaxWidth().height(56.dp),
                 colors = ButtonDefaults.elevatedButtonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
