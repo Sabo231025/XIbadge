@@ -7,18 +7,20 @@
 #
 # 布局约束：
 #   · 所有 offset / size 均按 0x1000（4KB）对齐；
-#   · 最高地址 0xC14000 < 0x1000000，不越界；
+#   · 最高地址 0xC50000 < 0x1000000，不越界；
 #   · nvs 与 phy_init 的 offset/size 保持与旧表完全一致（0x9000/0x6000、0xF000/0x1000），
 #     这样只重刷 bootloader/分区表/app 时不会擦到 NVS 区，存量设备的 Wi-Fi 配置可保留；
 #     执行 `idf.py erase-flash` 或整片擦除时 NVS 仍会丢失，需重新配网。
 #   · CONFIG_ESPTOOLPY_FLASHSIZE="16MB" 与 CONFIG_PARTITION_TABLE_CUSTOM=y 已生效，
 #     CONFIG_PARTITION_TABLE_SINGLE_APP(_LARGE) 均未开启，无冲突。
 #
-# coredump 分区保留（16KB，位于 0xC10000），当前 CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y
-# 未启用落盘（P2-36 待立项），分区先预留不改。
+# coredump 分区（P2-36 方案 A，2026-11-05 启用 ELF 转储）：
+#   16KB → 256KB。ELF 转储包含全部任务 TCB + 任务栈（本项目 21 个任务栈合计约
+#   117KB），16KB 只够装 2~3 个任务，无法解析；128KB 仍偏紧，取 256KB 留余量。
+#   分区从 0xC10000 起，与 factory 结束地址紧邻，不移动任何既有分区。
 #
 # Name,     Type, SubType,  Offset,    Size,      Flags
 nvs,        data, nvs,      0x9000,    0x6000,
 phy_init,   data, phy,      0xf000,    0x1000,
 factory,    app,  factory,  0x10000,   0xC00000,
-coredump,   data, coredump, 0xC10000,  0x4000,
+coredump,   data, coredump, 0xC10000,  0x40000,
