@@ -924,8 +924,13 @@ scope.cancel()
                     val bytes: ByteArray = buf.toByteArray()
                     Log.i(TAG, "NFC file_read EOF: 收到 ${bytes.size} B")
                     svc._nfcReadResult.value = Result.success(bytes)
+                } else if (svc._nfcReadResult.value == null) {
+                    /* 空文件/文件不存在: 固件只回一个空包 EOF, 没有内容分片缓冲。
+                     * 必须显式回 success(0 B), 否则 UI 的 readBusy 永远等不到结果（P2-04）。 */
+                    Log.i(TAG, "NFC file_read EOF: 空文件, 回 success(0 B)")
+                    svc._nfcReadResult.value = Result.success(ByteArray(0))
                 } else {
-                    Log.w(TAG, "NFC file_read EOF: 无缓冲, 忽略 (可能是 write 成功的 0-length ACK, 但这里按约定走 [0xFD,0] status 包)")
+                    Log.w(TAG, "NFC file_read EOF: 无缓冲且无挂起读, 忽略")
                 }
                 return
             }

@@ -90,6 +90,7 @@ import com.btdetails.badge.ui.components.CardItem
 import com.btdetails.badge.ui.components.SectionTitle
 import com.btdetails.badge.ui.theme.ThemeMode
 import com.btdetails.badge.ui.theme.extendedColors
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -668,6 +669,44 @@ fun SettingsPageScreen(
                     lastStatus = "✅ 写入成功，固件已自动 nfc_action_reload() 热重载，无需重启吧唧"
                 }.onFailure {
                     lastStatus = "❌ 写入失败: ${it.message}"
+                }
+            }
+            /* 超时兜底（P2-04）：以下场景收不到任何回包，原先 busy 永不复位、按钮永久 disabled：
+             *  - 抓卡 10s 内没有刷卡；
+             *  - 读取空/不存在的 nfc_map.txt（固件只回空包 EOF，原解析在无缓冲时直接忽略）；
+             *  - 写入过程断连或固件漏发 0xFD 状态。
+             * 写入上限 15s = 分片整帧 10s 总超时 + 结果回传余量。 */
+            LaunchedEffect(captureBusy) {
+                if (!captureBusy) return@LaunchedEffect
+                delay(10_000)
+                if (captureBusy) {
+                    captureBusy = false
+                    lastStatus = "❌ 抓卡超时（10 秒内未读到卡片），请重试"
+                }
+            }
+            LaunchedEffect(readBusy) {
+                if (!readBusy) return@LaunchedEffect
+                delay(10_000)
+                if (readBusy) {
+                    readBusy = false
+                    lastStatus = "❌ 读取超时（10 秒未收到结果），请重试"
+                }
+            }
+            LaunchedEffect(writeBusy) {
+                if (!writeBusy) return@LaunchedEffect
+                delay(15_000)
+                if (writeBusy) {
+                    writeBusy = false
+                    lastStatus = "❌ 写入超时（15 秒未收到固件结果），请重试"
+                }
+            }
+            // 断连时立即解锁三个操作：服务端只复位 NFC 缓冲，不感知 UI 的 busy 状态
+            LaunchedEffect(connected) {
+                if (!connected) {
+                    captureBusy = false
+                    readBusy = false
+                    writeBusy = false
+                    lastStatus = "⚠️ 蓝牙已断开，操作已取消"
                 }
             }
 
