@@ -321,6 +321,12 @@ void lcd_panel_wakeup(void)
 }
 
 void touch_init(){
+    /* 复位时序由 esp_lcd_touch_cst816s 驱动完成(esp_lcd_touch_cst816s.c: reset()):
+     *   GPIO6 配为推挽输出 -> 拉低(reset 有效电平, .levels.reset=0) 保持 200ms
+     *   -> 拉高释放 200ms -> 再发 I2C 读 CHIP_ID。200ms 远大于 CST816S 复位脉宽
+     *   下限(µs 级), 也覆盖了复位释放后的内部启动时间, 因此不需要在应用层重做。
+     * 推挽而非"输入+上拉": TP_RST 是点到点单驱动网络(网表 U1-11 -> FPC1-2, 无
+     * 第二驱动源), 推挽可主动给出确定高电平, 不依赖触摸模组/外部上拉是否存在。 */
     const esp_lcd_touch_config_t tp_cfg = {
         .x_max = LCD_WID,
         .y_max = LCD_HIGH,

@@ -33,7 +33,11 @@
 #define LCD_WID  360
 
 /* ---------------- 触摸 CST816S (FPC1 一体) ---------------- */
-#define PIN_TP_RST 41      /* TP_RST (原 GPIO6, 为电池 ADC 腾出, 物理脚 U1-47, 网表 NC 空闲) */
+/* TP_RST 实际接在 GPIO6: 网表 U1-11(GPIO6) -> FPC1-2(TP_RST), 2026-11-05 已由
+ * 硬件实物(万用表)再次确认。此前写的 41 是 U1-47, 网表标注 NC —— 固件一直在
+ * 驱动一个空脚, 复位线实际从未被拉低/拉高, 只能靠悬空电平与 CST816S 上电复位
+ * 侥幸工作。GPIO6 现已无其他用途(电池 ADC 已移除), 41 保持不使用(NC)。 */
+#define PIN_TP_RST 6
 #define PIN_TP_INT 4       /* I2C_INT */
 
 #define SPI_LCD_HOST SPI2_HOST
@@ -62,7 +66,6 @@
 #define PIN_KEY      0      /* BOOT0 (SW1/SW2 共地) */
 
 /* 电池电压检测已整体移除(2026-11-05): 原 GPIO6/ADC1_CH5 分压方案随功能一起下线。
- * GPIO6 现为空闲脚, 但网表(2026-09-27)仍把 TP_RST 接在 GPIO6, 与固件
- * PIN_TP_RST=41 存在未确认冲突; 在万用表确认前不要把 GPIO6 改作他用。 */
+ * GPIO6 已归还给 TP_RST(见上), 不得再改作 ADC 或其他用途。 */
 
 void test_display(esp_lcd_panel_handle_t panel_handle);
