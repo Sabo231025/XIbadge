@@ -47,8 +47,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -2255,6 +2258,10 @@ scope.cancel()
 
     @Volatile private var pttTimeoutJob: Job? = null
 
+    /** P3.4: PTT 达到 60s 上限自动结束时通知 UI(页面据此结束录音态并提示) */
+    private val _pttAutoStop = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val pttAutoStop: SharedFlow<Unit> = _pttAutoStop.asSharedFlow()
+
     fun startPtt() {
         voiceManager.onPcmRecorded = { pcm -> sendVoicePcm(pcm) }
         voiceManager.startRecording()
@@ -2265,6 +2272,7 @@ scope.cancel()
             delay(PTT_MAX_DURATION_MS)
             Log.w(TAG, "PTT 达到最大时长 ${PTT_MAX_DURATION_MS}ms, 自动结束录音")
             stopPtt()
+            _pttAutoStop.tryEmit(Unit)
         }
     }
     fun stopPtt() {

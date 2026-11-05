@@ -61,6 +61,7 @@ import com.btdetails.badge.ui.theme.extendedColors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
@@ -160,6 +161,14 @@ fun VoicePageScreen(
             if (logs.isNotEmpty()) {
                 runCatching { scroll.animateScrollToItem(logs.size - 1) }
             }
+        }
+    }
+
+    // P3-04: Service 60s 上限自动停录时, 同步结束页面录音态并提示
+    LaunchedEffect(ble) {
+        ble?.pttAutoStop?.collect {
+            isPtt = false
+            logs.add(ChatLog.Sys(nextChatLogId(), "⏱ 已达单次最长 60 秒，录音已自动结束"))
         }
     }
 
@@ -344,7 +353,7 @@ fun VoicePageScreen(
                                     curBle?.voiceManager?.onPcmRecorded = null
                                     if (curEnableCloud) {
                                         val audio = synchronized(rawPcm) { rawPcm.toByteArray() }
-                                        if (audio.size >= 1024 && curApiKey.isNotBlank()) {
+                                        if (audio.size >= MIN_PTT_AUDIO_BYTES && curApiKey.isNotBlank()) {
                                             launch {
                                                 runOnceCloud(
                                                     apiKey = curApiKey, vm = vm,
@@ -353,7 +362,7 @@ fun VoicePageScreen(
                                                     ttsVoice = curTtsVoice
                                                 )
                                             }
-                                        } else if (audio.size < 1024) {
+                                        } else if (audio.size < MIN_PTT_AUDIO_BYTES) {
                                             logs.add(ChatLog.Sys(nextChatLogId(), "录音过短，请按住讲话超过 500ms"))
                                         } else {
                                             logs.add(ChatLog.Sys(nextChatLogId(), "未配置 API Key，前往设置页粘贴 DashScope Key"))
@@ -443,3 +452,6 @@ fun nextChatLogId(): Long = chatLogIdSeq.incrementAndGet()
 
 /** 录音缓冲上限（10MB），防长按录音导致 OOM */
 private const val MAX_RAW_PCM_BYTES = 10 * 1024 * 1024
+
+/** 最短有效录音：500ms @16k 单声道 16bit = 16,000 字节，与"按住超过 500ms"文案一致 */
+private const val MIN_PTT_AUDIO_BYTES = 16_000
