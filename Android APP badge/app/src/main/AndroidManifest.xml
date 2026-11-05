@@ -49,9 +49,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- ========== 消息通知监听（Phase 2 启用，先预留） ========== -->
-    <uses-permission android:name="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
-        tools:ignore="ProtectedPermissions" />
+    <!-- 注：BIND_NOTIFICATION_LISTENER_SERVICE 是 signature 级权限，只能由系统授予，
+         普通 <uses-permission> 声明无效。正确用法是下面
+         BadgeNotificationListenerService 节点上的 android:permission。 -->
 
     <!-- ========== 震动（可选，触觉反馈） ========== -->
     <!-- ========== 通知发布（Android 13+ 运行时权限） ========== -->
