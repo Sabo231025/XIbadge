@@ -18,6 +18,7 @@ import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.SpeakerPhone
 import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.btdetails.badge.BadgeViewModel
 import com.btdetails.badge.BleService
+import com.btdetails.badge.notify.NotifySyncLevel
 import com.btdetails.badge.permissions.PermissionManager
 import com.btdetails.badge.ui.components.CardItem
 import com.btdetails.badge.ui.theme.extendedColors
@@ -65,6 +67,44 @@ internal fun NotificationSyncCard(ctx: Context, ble: BleService?) {
             ) {
                 Text("前往设置", fontSize = 14.sp)
             }
+        }
+    }
+}
+
+@Composable
+internal fun NotifySyncLevelCard(ctx: Context, vm: BadgeViewModel) {
+    // P2-14: 级别持久化到 DataStore，通知监听服务直接读取，切换后立即生效
+    val level = vm.settingsNotifySyncLevel.value
+    val hint = when (level) {
+        NotifySyncLevel.FULL -> "标题 + 正文；命中验证码规则时正文会替换为固定提示"
+        NotifySyncLevel.TITLE_ONLY -> "只发送标题，正文不上屏（默认）"
+        NotifySyncLevel.OFF -> "白名单应用的通知不再转发到吧唧"
+    }
+    CardItem(Icons.Outlined.Notifications, "通知同步级别",
+        desc = "控制白名单应用向吧唧屏幕转发的内容范围") {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                listOf(
+                    NotifySyncLevel.FULL to "完整",
+                    NotifySyncLevel.TITLE_ONLY to "仅标题",
+                    NotifySyncLevel.OFF to "关闭",
+                ).forEach { (lv, label) ->
+                    FilterChip(
+                        selected = level == lv,
+                        onClick = { vm.saveNotifySyncLevel(ctx, lv) },
+                        label = { Text(label, fontSize = 14.sp) },
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    )
+                }
+            }
+            Text(
+                hint,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

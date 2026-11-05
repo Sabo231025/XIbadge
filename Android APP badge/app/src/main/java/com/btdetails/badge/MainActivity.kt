@@ -46,6 +46,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.btdetails.badge.cloud.CloudAiEvent
 import com.btdetails.badge.cloud.CloudDefaults
 import com.btdetails.badge.cloud.DashScopeCloudPipeline
+import com.btdetails.badge.notify.KEY_NOTIFY_SYNC_LEVEL
+import com.btdetails.badge.notify.NotifySyncLevel
 import com.btdetails.badge.permissions.PermissionManager
 import com.btdetails.badge.settings.SettingsPageScreen
 import com.btdetails.badge.ui.components.BleStatusBar
@@ -106,6 +108,8 @@ class BadgeViewModel : ViewModel() {
     val settingsThemeIndex = mutableStateOf(0)
     val settingsUse24h = mutableStateOf(1)
     val settingsSleepMin = mutableStateOf(5)
+    /** P2-14: 通知同步级别（默认仅标题），与通知监听服务共用同一 DataStore key */
+    val settingsNotifySyncLevel = mutableStateOf(NotifySyncLevel.DEFAULT)
 
     /** 当前底部 Tab：0 图片 / 1 语音 / 2 设置 */
     private val _tabIndex = MutableStateFlow(0)
@@ -141,6 +145,7 @@ class BadgeViewModel : ViewModel() {
                     "2" -> ThemeMode.Dark
                     else -> ThemeMode.FollowSystem
                 }
+                settingsNotifySyncLevel.value = NotifySyncLevel.parse(p[KEY_NOTIFY_SYNC_LEVEL])
             }.onFailure { Log.w("BadgeViewModel", "读取设置失败, 使用默认值", it) }
         }
     }
@@ -193,6 +198,12 @@ class BadgeViewModel : ViewModel() {
             ThemeMode.Dark -> "2"
         }
         viewModelScope.launch { ctx.settingsDataStore.edit { it[KEY_THEME_MODE] = v } }
+    }
+
+    /** P2-14: 通知同步级别立即生效（监听服务直接读 DataStore，无需重连设备） */
+    fun saveNotifySyncLevel(ctx: Context, level: NotifySyncLevel) {
+        settingsNotifySyncLevel.value = level
+        viewModelScope.launch { ctx.settingsDataStore.edit { it[KEY_NOTIFY_SYNC_LEVEL] = level.code } }
     }
 }
 

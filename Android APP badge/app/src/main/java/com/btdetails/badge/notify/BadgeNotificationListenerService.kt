@@ -7,6 +7,13 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import com.btdetails.badge.BleProtocol
+import com.btdetails.badge.settingsDataStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -52,6 +59,24 @@ class BadgeNotificationListenerService : NotificationListenerService() {
         const val MAX_SUMMARY_LEN = 200
     }
 
+    /** P2-14: 级别直接读同一份 DataStore(不在 UI 侧缓存), 切换后无需重连即可生效 */
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    @Volatile private var syncLevel = NotifySyncLevel.DEFAULT
+
+    override fun onCreate() {
+        super.onCreate()
+        serviceScope.launch {
+            settingsDataStore.data.collect { prefs ->
+                syncLevel = NotifySyncLevel.parse(prefs[KEY_NOTIFY_SYNC_LEVEL])
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
     override fun onListenerConnected() {
         super.onListenerConnected()
         Log.i(TAG, "吧唧通知同步服务已启用")
@@ -70,10 +95,28 @@ class BadgeNotificationListenerService : NotificationListenerService() {
         if (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
         // 白名单过滤: 未收录的包一律不同步到吧唧(不影响手机本地通知)
         val category = categorize(pkg) ?: return
+        // P2-14 A: 关闭档直接不转发
+        if (syncLevel == NotifySyncLevel.OFF) return
         val extras = sbn.notification.extras
         val title = extras.getCharSequence("android.title")?.toString().orEmpty()
         val text = extras.getCharSequence("android.text")?.toString().orEmpty()
-        val summary = if (text.isBlank()) title.take(MAX_SUMMARY_LEN) else "$title: $text".take(MAX_SUMMARY_LEN)
+        /* P2-14 B: "完整"档也做敏感内容降级 —— 验证码/校验码等命中后正文换成固定文案,
+         * 标题保留; "仅标题"档压根不拼正文。降级只发生在 FULL, 避免仅标题档多打日志。 */
+        val body = when {
+            text.isBlank() -> ""
+            syncLevel == NotifySyncLevel.TITLE_ONLY -> ""
+            else -> {
+                val redaction = NotifyContentPolicy.redactIfNeeded(text)
+                if (redaction != null) {
+                    // 只记录规则名与分类, 不打印原文
+                    Log.i(TAG, "通知已降级[${redaction.rule}] 分类=$category 字数=${text.length}")
+                    NotifyContentPolicy.REDACTED_TEXT
+                } else {
+                    text
+                }
+            }
+        }
+        val summary = if (body.isBlank()) title.take(MAX_SUMMARY_LEN) else "$title: $body".take(MAX_SUMMARY_LEN)
         if (summary.isBlank()) return
         _notifyFlow.tryEmit(NotifyEvent(category, summary))
         /* 安全: 通知正文(微信消息、短信验证码等)不得写入日志。

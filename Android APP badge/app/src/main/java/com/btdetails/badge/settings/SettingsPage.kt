@@ -136,6 +136,7 @@ fun SettingsPageScreen(
         PermissionCard(ctx, permissions, vm)
 
         NotificationSyncCard(ctx, ble)
+        NotifySyncLevelCard(ctx, vm)
 
         // ============= C. 云端 AI =============
         SectionTitle("C. 通义 DashScope 云端 AI（可选）")
