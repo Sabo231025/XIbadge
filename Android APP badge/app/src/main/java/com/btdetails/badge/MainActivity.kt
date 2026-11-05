@@ -205,6 +205,16 @@ class BadgeViewModel : ViewModel() {
         settingsNotifySyncLevel.value = level
         viewModelScope.launch { ctx.settingsDataStore.edit { it[KEY_NOTIFY_SYNC_LEVEL] = level.code } }
     }
+
+    /**
+     * Activity 结束/进程切换时释放云管线持有的 WebSocket / HTTP 连接。
+     * 管线跑在自己的线程池上, 不随 viewModelScope 取消, 必须显式收尾。
+     */
+    override fun onCleared() {
+        runCatching { cloudPipeline.cancelCurrent() }
+            .onFailure { Log.w("BadgeViewModel", "取消云管线失败", it) }
+        super.onCleared()
+    }
 }
 
 // ====================== MainActivity ======================
