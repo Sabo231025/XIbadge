@@ -1,7 +1,6 @@
 package com.btdetails.badge.permissions
 
 import android.Manifest
-import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,7 +9,6 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,21 +41,33 @@ class PermissionManager(private val activity: ComponentActivity) {
     private val _micReady = MutableStateFlow(false)
     val micReady: StateFlow<Boolean> = _micReady.asStateFlow()
 
-    private var onAllGranted: (() -> Unit)? = null
-    private var onDenied: ((List<String>) -> Unit)? = null
+    /**
+     * 待处理的申请队列。
+     *
+     * 原先用两个单槽字段存回调：ImagePage 与设置页共用同一个实例（由 Activity 注入），
+     * 若两次请求在第一次结果回来前发生，后一次会把前一次的回调覆盖掉，前一个调用方
+     * 永远收不到结果。改为队列后，一次只有一个请求在飞，其余排队依次执行。
+     */
+    private data class PendingRequest(
+        val perms: Array<String>,
+        val onAllGranted: () -> Unit,
+        val onDenied: (List<String>) -> Unit,
+    )
+
+    private val pending = ArrayDeque<PendingRequest>()
+    private var inFlight: PendingRequest? = null
 
     private val requestLauncher = activity.registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { map ->
         val denied = map.filter { !it.value }.map { it.key }
         recomputeFlags()
-        if (denied.isEmpty()) {
-            onAllGranted?.invoke()
-        } else {
-            onDenied?.invoke(denied)
+        val req = inFlight
+        inFlight = null
+        if (req != null) {
+            if (denied.isEmpty()) req.onAllGranted() else req.onDenied(denied)
         }
-        onAllGranted = null
-        onDenied = null
+        launchNext()
     }
 
     fun recomputeFlags() {
@@ -71,9 +81,16 @@ class PermissionManager(private val activity: ComponentActivity) {
         onAllGranted: () -> Unit = {},
         onDenied: (List<String>) -> Unit = {}
     ) {
-        this.onAllGranted = onAllGranted
-        this.onDenied = onDenied
-        requestLauncher.launch(permissions())
+        pending.addLast(PendingRequest(permissions(), onAllGranted, onDenied))
+        launchNext()
+    }
+
+    /** 启动队列中的下一个申请；已有请求在飞时直接返回，等回调里再推进 */
+    private fun launchNext() {
+        if (inFlight != null) return
+        val next = pending.removeFirstOrNull() ?: return
+        inFlight = next
+        requestLauncher.launch(next.perms)
     }
 
     /** 蓝牙所需的运行时权限（Android 12+ 为 BLUETOOTH_*, 更低版本为位置权限） */
