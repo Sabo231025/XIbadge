@@ -35,7 +35,6 @@
 #include "nfc_action.h"
 #include "gif_wallpaper.h"
 #include "power.h"
-#include "battery.h"
 
 /* 1 = 开机打印 LCD 引脚电气自检 + QSPI 回读面板 ID(验证面板是否应答)。
  * 面板活着时 RDDID 会读出真实 ID; 全 00/全 FF = 面板没在响应。 */
@@ -153,7 +152,7 @@ static void ui_init_async_cb(void *arg)
     custom_init(&guider_ui);
     ui_apply_round_clip();   /* 圆屏内切圆遮罩：裁掉四角不可见区域 */
     ui_home_gesture_init();  /* 首页手势: 上/下滑切壁纸, 左滑开功能列表 */
-    ui_status_bar_create();     /* 顶部状态指示条(时间/WiFi/BLE/NFC/电量) */
+    ui_status_bar_create();     /* 顶部状态指示条(时间/WiFi/BLE/NFC/SD) */
     ui_maybe_show_first_hint();  /* 首次启动显示一次操作引导 */
     ui_setup_wizard_maybe_show(); /* 首次配置向导(WiFi+时间+配对) */
     voice_capture_set_state_cb(ui_voice_set_state);  /* 语音状态驱动浮层 */
@@ -344,10 +343,7 @@ void app_main(void)
     nfc_action_init();
     gif_wallpaper_init();   /* GIF 动态壁纸(仅建互斥锁, LVGL 已就绪即可) */
 
-    /* 电池检测(当前板 VBAT 未引到 MCU, 内部会安全降级) + 电源管理(深度睡眠) */
-    if (battery_init() != ESP_OK) {
-        ESP_LOGE(MAIN_TAG, "电池检测初始化失败: 电量指示降级");
-    }
+    /* 电源管理(深度睡眠 / 长按关机 / 闲置休眠). 电池采样已于 2026-11-05 整体移除 */
     power_init();
 
     ui_async_call(ui_init_async_cb, NULL);

@@ -20,7 +20,6 @@ idf_component_register(
             "./gif_wallpaper/gif_wallpaper.c"
             "./backlight/backlight.c"
             "./power/power.c"
-            "./battery/battery.c"
             "./fonts/fonts.c"
             "./fonts/lv_font_cn_16.c"
             # P3-44: generated 资源显式清单(CMake 脚本模式下 GLOB 的 CONFIGURE_DEPENDS 不合法)
@@ -93,7 +92,6 @@ idf_component_register(
             "generated/images/_img_car_lock_1_ARGB8888_106x80.c"
             "generated/images/_img_car_lock_2_ARGB8888_56x50.c"
             "generated/images/_img_card_1_ARGB8888_243x152_tresh.c"
-            "generated/images/_img_chart_battery_ARGB8888_295x75.c"
             "generated/images/_img_chart_sleep_ARGB8888_307x123.c"
             "generated/images/_img_clockwise_hour_RGB565A8_16x90.c"
             "generated/images/_img_clockwise_min_RGB565A8_16x144.c"
@@ -159,7 +157,6 @@ idf_component_register(
             "./gif_wallpaper/include/"
             "./backlight/"
             "./power/"
-            "./battery/"
             "./custom/"
             ${CMAKE_CURRENT_LIST_DIR}/generated
             ${CMAKE_CURRENT_LIST_DIR}/generated/guider_fonts  # 页面头文件路径

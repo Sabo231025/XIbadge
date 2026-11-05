@@ -12,7 +12,6 @@
 #include "esp_random.h"
 #include "aes/esp_aes.h"
 #include "mbedtls/sha256.h"
-#include "battery.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -579,10 +578,6 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                 wifi_reset_reconn_state();
             } else if (manual) {
                 /* 用户手动配网失败: 不自动重连, 让用户看清失败原因后重试 */
-                uint32_t mv = 0;
-                if (battery_get_voltage_mv(&mv) == ESP_OK) {
-                    ESP_LOGW(TAG, "失败时电池电压=%u mV", (unsigned)mv);
-                }
                 ESP_LOGW(TAG, "手动连接失败 reason=%u, 停止自动重连, 等待用户重试",
                          (unsigned)event->reason);
                 wifi_reset_reconn_state();
@@ -686,12 +681,6 @@ esp_err_t wifi_connect_ap(const char *ssid, const char *password)
 
     s_manual_connect = true;
     s_connecting = true;
-    {
-        uint32_t mv = 0;
-        if (battery_get_voltage_mv(&mv) == ESP_OK) {
-            ESP_LOGI(TAG, "连接前电池电压=%u mV", (unsigned)mv);
-        }
-    }
     esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
     if (err != ESP_OK) {
         s_connecting = false;

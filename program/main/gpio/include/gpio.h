@@ -61,28 +61,8 @@
 /* ---------------- 用户按键 ---------------- */
 #define PIN_KEY      0      /* BOOT0 (SW1/SW2 共地) */
 
-/* ---------------- 电池电压检测 (TP4065 / VBAT) ----------------
- * 原理图 VBAT 网仅连: TP4065-BAT(U4-5) / 电池座(CN1-1) / PMOS(Q1-3) / R5,
- * 并未引到任何 ESP32 GPIO —— 需在板上补一处飞线分压:
- *     VBAT ──[R1 100k]──► GPIO6 ──[R2 200k]──► GND
- *     GPIO6 与 GND 间再并 100nF (ADC 采样去噪)
- * 注意: R2/(R1+R2) = 200k/300k = 2/3, 4.2V 时引脚实际约 2.8V,
- * 超过 12dB 衰减约 2.45V 的有效量程 → 满电附近 ADC 会饱和。
- * 代码 BAT_DIV_R1/R2_KOHM 与还原系数按当前 100k/200k 计算(1.5x)。
- * 量产建议改 R2=100k (1/2 分压, 4.2V→2.1V), 并同步把 BAT_DIV_R2_KOHM 改为 100。
- *
- * 选 GPIO6 (ADC1_CH5, U1-11) 的依据:
- *  - ADC1(GPIO1..10) 其余全被占: 0=KEY 1=背光 2/3=I2C 4=TP_INT
- *    5=TF_DAT1(经R21连卡座, 卡内上拉会污染ADC) 7=LCD_RST 8=NFC_RST 9/10=LCD;
- *  - ADC2(GPIO11..20) 与 Wi-Fi 互斥(WiFi 活跃时读数失败), 本机 WiFi 常开, 不可用;
- *  - GPIO6 原 TP_RST 已搬至 GPIO41(纯输出复位线, 任意 GPIO 可胜任);
- *  - GPIO6 非 strapping 脚(S3 只有 0/3/45/46 是), 上电无副作用。
- * ⚠️ 焊好分压前电量读数是浮空乱值, 属正常现象。
- */
-#define BATTERY_SENSE_ENABLED 1     /* 分压飞线焊好即生效 */
-#define PIN_BAT_ADC           6     /* GPIO6 = ADC1_CH5 (TP_RST 原脚, 已腾出) */
-#define BAT_DIV_R1_KOHM       100   /* 分压上臂 R1(kΩ) */
-#define BAT_DIV_R2_KOHM       200   /* 分压下臂 R2(kΩ, 接地) */
-#define BAT_ADC_ATTEN         3      /* = ADC_ATTEN_DB_11 (数值, 避免牵连未含 ADC 头的模块) */
+/* 电池电压检测已整体移除(2026-11-05): 原 GPIO6/ADC1_CH5 分压方案随功能一起下线。
+ * GPIO6 现为空闲脚, 但网表(2026-09-27)仍把 TP_RST 接在 GPIO6, 与固件
+ * PIN_TP_RST=41 存在未确认冲突; 在万用表确认前不要把 GPIO6 改作他用。 */
 
 void test_display(esp_lcd_panel_handle_t panel_handle);

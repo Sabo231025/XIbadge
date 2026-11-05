@@ -22,7 +22,6 @@
 #include "nfc.h"
 #include "nfc_action.h"
 #include "voice_capture.h"
-#include "battery.h"
 #include "video_player.h"
 #include "time.h"
 #include "time_sync.h"
@@ -177,7 +176,7 @@ void ui_show_error(const char *title, const char *msg)
     fonts_apply_cn(mbox);
 }
 
-/* ---------- 顶部状态栏(时间 / WiFi / BLE / NFC / SD / 电量) ---------- */
+/* ---------- 顶部状态栏(时间 / WiFi / BLE / NFC / SD) ---------- */
 static lv_obj_t *s_status_bar = NULL;
 /* 主题强调色(声明提前: ui_status_bar_create 在 ui_theme_accent_set 之前引用) */
 static lv_color_t s_theme_accent = {0};
@@ -187,7 +186,6 @@ static lv_obj_t *s_st_wifi = NULL;
 static lv_obj_t *s_st_ble  = NULL;
 static lv_obj_t *s_st_nfc  = NULL;
 static lv_obj_t *s_st_sd   = NULL;
-static lv_obj_t *s_st_bat  = NULL;
 static lv_timer_t *s_status_timer = NULL;
 
 /* BLE 连接管理页(点状态条 BT 进入) */
@@ -227,34 +225,6 @@ static void ui_status_bar_refresh(void)
     bool sd = fatfs_sd_alive();
     lv_label_set_text(s_st_sd, "SD");
     lv_obj_set_style_text_color(s_st_sd, sd ? lv_color_hex(0x40E040) : lv_color_hex(0x555555), 0);
-
-    /* 电量: 硬件未接电池检测时隐藏图标(避免像故障显示"--");
-     * 接通时显示电池符号+百分比, 低电转红/黄。
-     * 电池符号按电量分级: FULL/3/2/1/EMPTY */
-    if (battery_available()) {
-        uint8_t pct = 0;
-        if (battery_get_percent(&pct) == ESP_OK) {
-            lv_color_t c = (pct < 15) ? lv_color_hex(0xE04040)
-                          : (pct < 40) ? lv_color_hex(0xE0E000)
-                          : lv_color_hex(0x40E040);
-            const char *bat_sym = (pct >= 85) ? LV_SYMBOL_BATTERY_FULL
-                                : (pct >= 60) ? LV_SYMBOL_BATTERY_3
-                                : (pct >= 35) ? LV_SYMBOL_BATTERY_2
-                                : (pct >= 15) ? LV_SYMBOL_BATTERY_1
-                                :               LV_SYMBOL_BATTERY_EMPTY;
-            lv_label_set_text_fmt(s_st_bat, "%s %d%%", bat_sym, pct);
-            lv_obj_set_style_text_color(s_st_bat, c, 0);
-            lv_obj_remove_flag(s_st_bat, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            /* 读取失败: 显示空电池图标提示异常, 不再隐藏 */
-            lv_label_set_text(s_st_bat, LV_SYMBOL_BATTERY_EMPTY);
-            lv_obj_set_style_text_color(s_st_bat, lv_color_hex(0xE04040), 0);
-            lv_obj_remove_flag(s_st_bat, LV_OBJ_FLAG_HIDDEN);
-        }
-    } else {
-        /* 本机未配备电量检测: 隐藏电量项, 避免误导用户以为没电 */
-        lv_obj_add_flag(s_st_bat, LV_OBJ_FLAG_HIDDEN);
-    }
 }
 
 static void ui_status_bar_timer_cb(lv_timer_t *t)
@@ -274,23 +244,6 @@ static void ui_status_bar_wifi_click_cb(lv_event_t *e)
     LV_UNUSED(e);
     ESP_LOGI("FUNCLIST", "路径定位: 状态栏 WiFi 图标被点击");
     app_wifi_page_open();
-}
-
-static void ui_status_bar_bat_click_cb(lv_event_t *e)
-{
-    LV_UNUSED(e);
-    if (!battery_available()) {
-        ui_toast("本机未配备电量检测");
-        return;
-    }
-    uint8_t pct = 0;
-    if (battery_get_percent(&pct) == ESP_OK) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "电量: %d%%", pct);
-        ui_toast(buf);
-    } else {
-        ui_toast("电量读取失败");
-    }
 }
 
 static void ui_status_bar_nfc_click_cb(lv_event_t *e)
@@ -395,11 +348,10 @@ void ui_status_bar_create(void)
     s_st_ble  = lv_label_create(s_status_bar);
     s_st_nfc  = lv_label_create(s_status_bar);
     s_st_sd   = lv_label_create(s_status_bar);
-    s_st_bat  = lv_label_create(s_status_bar);
 
     /* 所有状态项统一设置, 避免 WiFi 等符号因字形过大被圆屏裁切 */
-    lv_obj_t *st_labels[] = {s_st_time, s_st_wifi, s_st_ble, s_st_nfc, s_st_sd, s_st_bat};
-    for (int i = 0; i < 6; i++) {
+    lv_obj_t *st_labels[] = {s_st_time, s_st_wifi, s_st_ble, s_st_nfc, s_st_sd};
+    for (int i = 0; i < 5; i++) {
         lv_obj_set_style_text_color(st_labels[i], lv_color_hex(0xFFFFFF), 0);
         lv_obj_set_style_text_align(st_labels[i], LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_outline_stroke_width(st_labels[i], 1, 0);
@@ -419,9 +371,6 @@ void ui_status_bar_create(void)
 
     lv_obj_add_flag(s_st_sd, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_st_sd, ui_status_bar_sd_click_cb, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_add_flag(s_st_bat, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(s_st_bat, ui_status_bar_bat_click_cb, LV_EVENT_CLICKED, NULL);
 
     ui_status_bar_refresh();
     s_status_timer = lv_timer_create(ui_status_bar_timer_cb, 1000, NULL);
@@ -845,10 +794,6 @@ static void ui_about_refresh(void)
     } else {
         p += snprintf(p, end - p, "SD 卡: 未挂载\n");
     }
-
-    /* 电量检测能力 */
-    p += snprintf(p, end - p, "电量检测: %s\n",
-                  battery_available() ? "已启用" : "未配备");
 
     /* 堆内存 */
     p += snprintf(p, end - p, "可用堆: %lu KB (内部 %lu KB)\n",

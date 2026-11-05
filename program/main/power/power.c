@@ -309,8 +309,6 @@ void power_init(void)
         ESP_LOGI(TAG, "启动, 唤醒原因=%d", cause);
     }
 
-    /* P3-46: 电量指示已统一由 LVGL 顶部状态栏绘制, 删除遗留的 s_indicator_on 开关 */
-
     /* 闲置睡眠超时恢复(APP 配置服务 cmd 12 持久化; 无记录用默认 5min) */
     {
         nvs_handle_t h;

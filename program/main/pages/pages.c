@@ -19,7 +19,6 @@
 #include "nfc.h"
 #include "nfc_action.h"
 #include "voice_capture.h"
-#include "battery.h"
 #include "video_player.h"
 #include "time.h"
 #include "time_sync.h"

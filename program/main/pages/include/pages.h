@@ -32,7 +32,7 @@ void ui_toast(const char *msg);
 void ui_toast_async(const char *msg);
 void ui_show_error(const char *title, const char *msg);
 
-/* ---- 顶部状态指示条(时间/WiFi/BLE/NFC/电量) ---- */
+/* ---- 顶部状态指示条(时间/WiFi/BLE/NFC/SD) ---- */
 void ui_status_bar_create(void);
 void ui_status_bar_update(void);
 void ui_status_bar_set_visible(bool visible);
