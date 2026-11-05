@@ -116,36 +116,36 @@ fun PttButton(
         label = "PttScale",
     )
 
-    // 外圈脉冲: 仅 isPtt 时显示
-    val infinite = rememberInfiniteTransition(label = "PttPulse")
-    val pulseScale by infinite.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.3f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "PttPulseScale",
-    )
-    val pulseAlpha by infinite.animateFloat(
-        initialValue = 0.4f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "PttPulseAlpha",
-    )
-
     Box(
         modifier = modifier,
         contentAlignment = Alignment.Center,
     ) {
+        // 外圈脉冲: 仅在 isPtt 期间组合。AnimatedVisibility 在离场动画结束后会把内容移出
+        // 组合树, 里面的 rememberInfiniteTransition 随之停止, 不再常驻请求帧时钟。
         AnimatedVisibility(
             visible = isPtt,
             enter = scaleIn(initialScale = 0.8f) + fadeIn(),
             exit = scaleOut(targetScale = 0.8f) + fadeOut(),
         ) {
+            val infinite = rememberInfiniteTransition(label = "PttPulse")
+            val pulseScale by infinite.animateFloat(
+                initialValue = 1f,
+                targetValue = 1.3f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1200),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "PttPulseScale",
+            )
+            val pulseAlpha by infinite.animateFloat(
+                initialValue = 0.4f,
+                targetValue = 0f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1200),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "PttPulseAlpha",
+            )
             Box(
                 Modifier
                     .size(180.dp)
