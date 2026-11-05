@@ -17,6 +17,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.btdetails.badge.ui.theme.BadgeRadius
 import com.btdetails.badge.ui.theme.BadgeSizes
@@ -40,7 +43,7 @@ fun CardItem(
     content: @Composable () -> Unit,
 ) {
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().testTag("card_$title"),
         shape = BadgeRadius.cardShape,
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
@@ -63,6 +66,7 @@ fun CardItem(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.semantics { heading() },
                 )
             }
             if (desc != null) {
@@ -89,6 +93,7 @@ fun SectionTitle(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .semantics { heading() }
             .padding(top = BadgeSpacing.xl, bottom = BadgeSpacing.xs),
     ) {
         androidx.compose.material3.Text(

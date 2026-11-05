@@ -22,8 +22,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
@@ -35,7 +38,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
@@ -53,6 +60,7 @@ import com.btdetails.badge.permissions.PermissionManager
 import com.btdetails.badge.settings.SettingsPageScreen
 import com.btdetails.badge.ui.components.BleStatusBar
 import com.btdetails.badge.ui.components.BottomNav
+import com.btdetails.badge.ui.components.SideNav
 import com.btdetails.badge.ui.theme.BadgeRadius
 import com.btdetails.badge.ui.theme.BadgeTheme
 import com.btdetails.badge.ui.theme.ThemeMode
@@ -323,11 +331,13 @@ class MainActivity : ComponentActivity() {
             val xfer by (ble?.transferState ?: remember { MutableStateFlow<TransferState>(TransferState.Idle) }).collectAsState()
             val tabIdx by vm.tabIndex.collectAsState()
             val themeMode by vm.themeMode.collectAsState()
+            // 大屏断点：≥600dp 用侧栏 + 居中内容（两栏），手机仍用底部导航
+            val isWide = LocalConfiguration.current.screenWidthDp >= 600
 
             BadgeTheme(themeMode = themeMode) {
                 Scaffold(
                     topBar = { BleStatusBar(state = bleState, xfer = xfer) },
-                    bottomBar = { BottomNav(vm = vm) },
+                    bottomBar = { if (!isWide) BottomNav(vm = vm) },
                     snackbarHost = { SnackbarHost(snack) { data ->
                         /* B1: Snackbar 语义色 —— 按文案前缀/关键字选容器色，
                          * 失败（❌/✖/失败/不可用/超时）红、成功（✅/✔/▶️）绿，其余中性。 */
@@ -354,18 +364,34 @@ class MainActivity : ComponentActivity() {
                         )
                     }}
                 ) { pad ->
-                    Crossfade(
-                        targetState = tabIdx,
-                        animationSpec = tween(durationMillis = 300),
-                        modifier = Modifier.fillMaxSize().padding(pad),
-                        label = "PageSwitch",
-                    ) { idx ->
-                        Box(Modifier.fillMaxSize()) {
-                            when (idx) {
-                                0 -> ImagePage(vm = vm, permissions = permissions, modifier = Modifier.fillMaxSize())
-                                1 -> VoicePageScreen(vm = vm, modifier = Modifier.fillMaxSize())
-                                2 -> SettingsPageScreen(vm = vm,
-                                    permissions = permissions, modifier = Modifier.fillMaxSize())
+                    Row(Modifier.fillMaxSize().padding(pad)) {
+                        if (isWide) SideNav(vm = vm)
+                        Box(
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                            contentAlignment = Alignment.TopCenter,
+                        ) {
+                            Crossfade(
+                                targetState = tabIdx,
+                                animationSpec = tween(durationMillis = 300),
+                                modifier = Modifier.fillMaxHeight().widthIn(max = 600.dp),
+                                label = "PageSwitch",
+                            ) { idx ->
+                                Box(
+                                    Modifier.fillMaxSize().testTag(
+                                        when (idx) {
+                                            0 -> "page_image"
+                                            1 -> "page_voice"
+                                            else -> "page_settings"
+                                        }
+                                    )
+                                ) {
+                                    when (idx) {
+                                        0 -> ImagePage(vm = vm, permissions = permissions, modifier = Modifier.fillMaxSize())
+                                        1 -> VoicePageScreen(vm = vm, modifier = Modifier.fillMaxSize())
+                                        2 -> SettingsPageScreen(vm = vm,
+                                            permissions = permissions, modifier = Modifier.fillMaxSize())
+                                    }
+                                }
                             }
                         }
                     }

@@ -34,12 +34,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -277,7 +281,41 @@ fun BottomNav(
                 onClick = { vm.switchTab(i) },
                 icon = { Icon(icon, contentDescription = label) },
                 label = { Text(label) },
+                modifier = Modifier.testTag("tab_$i"),
                 colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                ),
+            )
+        }
+    }
+}
+
+/**
+ * 大屏（≥600dp）导航：与 BottomNav 同源的 3 个入口改为左侧竖排，内容区形成两栏布局。
+ */
+@Composable
+fun SideNav(
+    vm: BadgeViewModel,
+    modifier: Modifier = Modifier,
+) {
+    val idx by vm.tabIndex.collectAsState()
+    NavigationRail(modifier) {
+        listOf(
+            Triple(Icons.Outlined.Image, "图片", 0),
+            Triple(Icons.AutoMirrored.Outlined.Chat, "语音", 1),
+            Triple(Icons.Outlined.Settings, "设置", 2),
+        ).forEach { (icon, label, i) ->
+            NavigationRailItem(
+                selected = idx == i,
+                onClick = { vm.switchTab(i) },
+                icon = { Icon(icon, contentDescription = label) },
+                label = { Text(label) },
+                modifier = Modifier.testTag("rail_$i"),
+                colors = NavigationRailItemDefaults.colors(
                     selectedIconColor = MaterialTheme.colorScheme.primary,
                     selectedTextColor = MaterialTheme.colorScheme.primary,
                     unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
