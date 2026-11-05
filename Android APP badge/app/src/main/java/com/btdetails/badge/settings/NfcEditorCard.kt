@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import com.btdetails.badge.BleProtocol
 import com.btdetails.badge.BleService
 import com.btdetails.badge.ui.components.CardItem
+import com.btdetails.badge.ui.theme.BadgeSpacing
 import com.btdetails.badge.ui.theme.extendedColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -237,6 +238,8 @@ internal fun NfcEditorCard(
             }
         }
 
+        NfcSegmentHeader(1, "读取", "抓卡获取 UID，或从设备读取 nfc_map.txt 预览")
+
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth()
@@ -364,6 +367,9 @@ internal fun NfcEditorCard(
                 }
             }
         }
+
+        HorizontalDivider(Modifier.padding(vertical = 6.dp))
+        NfcSegmentHeader(2, "编辑", "用表单追加规则，或展开高级编辑直接修改 CSV")
 
         // ── 快速添加规则（表单式, 免记 CSV 字段顺序）──
         Spacer(Modifier.height(8.dp))
@@ -523,6 +529,8 @@ internal fun NfcEditorCard(
         }
 
         HorizontalDivider(Modifier.padding(vertical = 6.dp))
+
+        NfcSegmentHeader(3, "规则", "查看已保存规则，可单条执行或删除；高级语法在下方 CSV 编辑")
 
         // ── 规则列表（结构化预览 + 单条删除）──
         val allNfcLines = st.mapText.lines()
@@ -686,5 +694,18 @@ internal fun NfcEditorCard(
             Text("修改请展开高级编辑或用表单重新添加；点「写回固件」前会自动逐行校验",
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+    }
+}
+
+/** NFC 编辑器三段式小标题：读取 / 编辑 / 规则 */
+@Composable
+private fun NfcSegmentHeader(index: Int, title: String, hint: String) {
+    Column(Modifier.fillMaxWidth().padding(top = BadgeSpacing.xs, bottom = BadgeSpacing.xs)) {
+        Text("$index. $title", style = MaterialTheme.typography.titleSmall)
+        Text(
+            hint,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }

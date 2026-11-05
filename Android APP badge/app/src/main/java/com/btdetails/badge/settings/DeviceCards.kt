@@ -1,5 +1,6 @@
 package com.btdetails.badge.settings
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -18,6 +19,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SmartButton
 import androidx.compose.material.icons.outlined.SpeakerPhone
 import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -27,6 +29,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -46,6 +49,9 @@ import com.btdetails.badge.BleService
 import com.btdetails.badge.BleState
 import com.btdetails.badge.BuildConfig
 import com.btdetails.badge.ui.components.CardItem
+import com.btdetails.badge.ui.theme.BadgeRadius
+import com.btdetails.badge.ui.theme.BadgeSizes
+import com.btdetails.badge.ui.theme.BadgeSpacing
 import org.json.JSONObject
 
 // ==================== A0 / A5 ~ A8 设备连接、快捷操作、媒体、WiFi、时间、设备信息 ====================
@@ -104,47 +110,84 @@ internal fun DeviceConnectionCard(ble: BleService?, bleState: BleState) {
 
 @Composable
 internal fun QuickActionsCard(ble: BleService?, vm: BadgeViewModel) {
+    // A5 快捷操作：仅保留非破坏性动作
+    CardItem(Icons.Outlined.SmartButton, "快捷操作") {
+        OutlinedButton(
+            onClick = { ble?.beep(300); vm.toast("吧唧蜂鸣中...") },
+            modifier = Modifier.fillMaxWidth().height(BadgeSizes.buttonHeight)
+        ) { Text("蜂鸣", style = MaterialTheme.typography.labelLarge) }
+    }
+
+}
+
+/** 危险操作分级：重启/关机单独成卡，error 描边与说明文字降低误触 */
+@Composable
+internal fun DangerZoneCard(ble: BleService?, vm: BadgeViewModel) {
     var showPowerOffDialog by remember { mutableStateOf(false) }
 
-    // A5 快捷操作
-    CardItem(Icons.Outlined.SmartButton, "快捷操作") {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+    Surface(
+        shape = BadgeRadius.cardShape,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            Modifier.padding(BadgeSizes.cardPad),
+            verticalArrangement = Arrangement.spacedBy(BadgeSpacing.sm)
         ) {
-            OutlinedButton(
-                onClick = { ble?.beep(300); vm.toast("吧唧蜂鸣中...") },
-                modifier = Modifier.weight(1f).height(48.dp)
-            ) { Text("🔔 蜂鸣", fontSize = 14.sp) }
-            OutlinedButton(
-                onClick = { ble?.reboot(); vm.toast("设备重启中...") },
-                modifier = Modifier.weight(1f).height(48.dp)
-            ) { Text("🔄 重启", fontSize = 14.sp) }
-            OutlinedButton(
-                onClick = { showPowerOffDialog = true },
-                modifier = Modifier.weight(1f).height(48.dp),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-            ) { Text("⏻ 关机", fontSize = 14.sp) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(BadgeSpacing.xs),
+            ) {
+                Icon(
+                    Icons.Outlined.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(BadgeSizes.iconInline),
+                )
+                Text(
+                    "重启 / 关机",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Text(
+                "重启会中断当前图片/文件传输；关机后需手动上电才能恢复。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(BadgeSpacing.sm)
+            ) {
+                OutlinedButton(
+                    onClick = { ble?.reboot(); vm.toast("设备重启中...") },
+                    modifier = Modifier.weight(1f).height(BadgeSizes.buttonHeight),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                ) { Text("重启", style = MaterialTheme.typography.labelLarge) }
+                OutlinedButton(
+                    onClick = { showPowerOffDialog = true },
+                    modifier = Modifier.weight(1f).height(BadgeSizes.buttonHeight),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                ) { Text("关机", style = MaterialTheme.typography.labelLarge) }
+            }
         }
     }
 
-    // 关机确认对话框
     if (showPowerOffDialog) {
         AlertDialog(
             onDismissRequest = { showPowerOffDialog = false },
-            title = { Text("关机确认", fontSize = 17.sp) },
-            text = { Text("确定要关闭吧唧设备吗？", fontSize = 14.sp) },
+            title = { Text("关机确认", style = MaterialTheme.typography.titleMedium) },
+            text = { Text("确定要关闭吧唧设备吗？", style = MaterialTheme.typography.bodyMedium) },
             confirmButton = {
                 TextButton(onClick = {
                     ble?.powerOff()
                     vm.toast("设备已关机")
                     showPowerOffDialog = false
-                }) { Text("关机", fontSize = 14.sp) }
+                }) { Text("关机") }
             },
             dismissButton = {
-                TextButton(onClick = { showPowerOffDialog = false }) {
-                    Text("取消", fontSize = 14.sp)
-                }
+                TextButton(onClick = { showPowerOffDialog = false }) { Text("取消") }
             }
         )
     }
