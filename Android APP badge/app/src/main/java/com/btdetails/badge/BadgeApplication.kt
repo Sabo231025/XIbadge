@@ -61,6 +61,8 @@ object CrashLogger {
     /** 崩溃文件最长保留天数：数量未超限时也按时间清理，避免"只增不减" */
     private const val MAX_CRASH_AGE_DAYS = 7
     private const val DAY_MS = 24L * 60 * 60 * 1000
+    /** 已提示过的崩溃文件后缀（改名后不再进入 getPendingCrashes） */
+    private const val REPORTED_SUFFIX = ".reported"
 
     private lateinit var appContext: Context
     private var defaultHandler: Thread.UncaughtExceptionHandler? = null
@@ -118,9 +120,19 @@ object CrashLogger {
             ?: emptyList()
     }
 
-    /** 处理完毕删除(如用户提交反馈后)。 */
+    /**
+     * 标记为已提示：把 `crash_xxx.txt` 改名为 `crash_xxx.txt.reported`。
+     *
+     * 用改名而不是直接删除，是为了保留原始日志给 `adb pull` 排查；同时
+     * [getPendingCrashes] 只列出 `.txt`，改名后就不会在每次启动时重复 toast。
+     * 改名失败（少数文件系统）时退化为删除，保证提示不会无限重复。
+     */
     fun markReported(files: List<File>) {
-        files.forEach { f -> runCatching { f.delete() } }
+        files.forEach { f ->
+            val renamed = runCatching { f.renameTo(File(f.parentFile, f.name + REPORTED_SUFFIX)) }
+                .getOrDefault(false)
+            if (!renamed) runCatching { f.delete() }
+        }
     }
 
     private fun trimCrashFiles() = trimCrashFilesInternal(crashDir())
@@ -136,7 +148,8 @@ object CrashLogger {
      */
     private fun trimCrashFilesInternal(dir: File) {
         if (!dir.exists()) return
-        val files = dir.listFiles { f -> f.isFile && f.name.startsWith("crash_") && f.name.endsWith(".txt") }
+        // 含已提示的 *.txt.reported：它们同样要参与数量/天数清理，否则会永久堆积
+        val files = dir.listFiles { f -> f.isFile && f.name.startsWith("crash_") }
             ?.sortedBy { it.lastModified() }
             ?: return
         val excess = (files.size - MAX_CRASH_FILES).coerceAtLeast(0)

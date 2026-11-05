@@ -283,9 +283,12 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     val v = vm
                     if (v != null) {
-                        v.toast("检测到 ${crashes.size} 条未处理崩溃记录，请将 filesDir/crash 下的日志反馈给开发者")
+                        v.toast("检测到 ${crashes.size} 条崩溃记录（仅提示一次，日志保留在 filesDir/crash）")
                     }
                 }
+                // 已提示即标记为已处理（改名为 *.reported，文件保留供 adb pull），
+                // 避免每次冷启动重复 toast，也让崩溃文件进入 P0-01 的数量/天数清理闭环。
+                CrashLogger.markReported(crashes)
             }
         }
 
