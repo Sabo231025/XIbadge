@@ -52,14 +52,28 @@ static lv_obj_t *settings_vol_val;
 static bool settings_ready;
 
 static const char *SETTINGS_NS = "settings";
+static const char *TAG = "SETTINGS";
+
+/* 音量档位的"上次确认值": 只在 RELEASED 或页面退出兜底时更新并落盘。
+ * PRESS_LOST(滚动抢占/切页/指针重置)一律回滚到该值, 不写 NVS —— 见第二十节。 */
+static uint8_t settings_vol_committed = 50;
 
 static void settings_nvs_set_u16(const char *key, uint16_t v)
 {
     nvs_handle_t h;
-    if (nvs_open(SETTINGS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u16(h, key, v);
-        nvs_commit(h);
-        nvs_close(h);
+    esp_err_t open_rc = nvs_open(SETTINGS_NS, NVS_READWRITE, &h);
+    if (open_rc != ESP_OK) {
+        /* 写失败不能再静默: 音量曾经"设置成功但重启归零"就是这一步没有返回值检查 */
+        ESP_LOGW(TAG, "NVS 打开失败(%s), %s=%u 未持久化",
+                 esp_err_to_name(open_rc), key, (unsigned)v);
+        return;
+    }
+    esp_err_t set_rc = nvs_set_u16(h, key, v);
+    esp_err_t cmt_rc = nvs_commit(h);
+    nvs_close(h);
+    if (set_rc != ESP_OK || cmt_rc != ESP_OK) {
+        ESP_LOGW(TAG, "NVS 写入失败 %s=%u set=%s commit=%s",
+                 key, (unsigned)v, esp_err_to_name(set_rc), esp_err_to_name(cmt_rc));
     }
 }
 
@@ -71,10 +85,15 @@ static void settings_apply_defaults(void)
     settings_nvs_set_u16("idle_off", 30);
     settings_nvs_set_u16("sleep_min", 5);
     settings_nvs_set_u16("beep_vol", 50);
+    /* 恢复出厂后必须同时刷新引擎与确认值: lv_slider_set_value 不触发事件,
+     * 否则界面显示 50% 而引擎仍是旧值(含 0) */
+    settings_vol_committed = 50;
+    audio_set_beep_volume(50);
 }
 
-/* P2-30: 滑块拖动中每档都触发 VALUE_CHANGED, 松手时再发 RELEASED/PRESS_LOST。
- * 拖动过程只实时应用(不写 NVS), 松手才持久化一次, 避免一次拖动几十上百次 flash 写。 */
+/* P2-30: 滑块拖动中每档都触发 VALUE_CHANGED, 松手时发 RELEASED(滚动抢占/切页时
+ * 收到的是 PRESS_LOST)。拖动过程只实时应用(不写 NVS), 松手才持久化一次。
+ * 音量在此之上多一条: PRESS_LOST 不是用户松手, 一律回滚不落盘(第二十节)。 */
 static void settings_bright_cb(lv_event_t *e)
 {
     int v = lv_slider_get_value(settings_bright_slider);
@@ -114,11 +133,27 @@ static void settings_sleep_cb(lv_event_t *e)
 
 static void settings_vol_cb(lv_event_t *e)
 {
+    lv_event_code_t code = lv_event_get_code(e);
     int v = lv_slider_get_value(settings_vol_slider);
+
+    /* 第二十节: PRESS_LOST 不是"用户松手", 而是父容器滚动抢占/切页/指针重置时
+     * LVGL 发出的失焦事件(此时 RELEASED 不会再送达)。若把它也当保存点, 会把
+     * "按下瞬间跳到触摸点"的临时值(可能正好是 0)落盘 —— 现象 B 的根源。
+     * 这里回滚到上次确认值, 既不写 NVS 也不改引擎。 */
+    if (code == LV_EVENT_PRESS_LOST) {
+        lv_slider_set_value(settings_vol_slider, settings_vol_committed, LV_ANIM_OFF);
+        lv_label_set_text_fmt(settings_vol_val, "%d%%", (int)settings_vol_committed);
+        audio_set_beep_volume(settings_vol_committed);
+        return;
+    }
+
     lv_label_set_text_fmt(settings_vol_val, "%d%%", v);
-    audio_set_beep_volume((uint8_t)v);   /* 内存缓存, 拖动中即时生效 */
-    if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) {
-        settings_nvs_set_u16("beep_vol", (uint16_t)v);   /* 松开: 持久化一次 */
+    audio_set_beep_volume((uint8_t)v);   /* 拖动中即时生效(仅内存) */
+
+    if (code == LV_EVENT_RELEASED) {
+        /* 只有真正的松手才更新"确认值"并持久化一次, 保留 P2-30 的省写初衷 */
+        settings_vol_committed = (uint8_t)v;
+        settings_nvs_set_u16("beep_vol", (uint16_t)v);
     }
 }
 
@@ -281,6 +316,10 @@ static void settings_page_create(void)
         if (nvs_get_u16(h, "beep_vol", &vol) != ESP_OK) vol = 50;
         nvs_close(h);
     }
+    /* 第二十节: 界面值必须同步下发引擎, 避免"显示 50% 但引擎仍是 0" */
+    settings_vol_committed = (uint8_t)vol;
+    audio_set_beep_volume((uint8_t)vol);
+    ESP_LOGI(TAG, "音量档位同步: 界面/NVS/引擎 = %u%%", (unsigned)vol);
 
     settings_row(cont, "亮度", &settings_bright_slider, &settings_bright_val,
                  10, 100, backlight_get_percent(), settings_bright_cb);
@@ -333,6 +372,10 @@ static void settings_page_create(void)
 static void app_settings_page_open_impl(void)
 {
     settings_page_create();
+    /* 每次进入都把界面当前值下发引擎, 保证滑块与引擎一致 */
+    if (settings_vol_slider) {
+        audio_set_beep_volume((uint8_t)lv_slider_get_value(settings_vol_slider));
+    }
     lv_scr_load(settings_screen);
 }
 
@@ -349,6 +392,16 @@ void app_settings_page_open(void)
 
 static void app_settings_page_close_impl(void)
 {
+    /* 兜底保存: 切页/误触导致 RELEASED 丢失时, 退出前把滑块当前值提交一次。
+     * PRESS_LOST 已在回调里回滚, 因此这里拿到的一定是用户确认过的档位。 */
+    if (settings_vol_slider) {
+        int v = lv_slider_get_value(settings_vol_slider);
+        if (v != settings_vol_committed) {
+            settings_vol_committed = (uint8_t)v;
+            audio_set_beep_volume((uint8_t)v);
+            settings_nvs_set_u16("beep_vol", (uint16_t)v);
+        }
+    }
     lv_scr_load(guider_ui.image);
 }
 

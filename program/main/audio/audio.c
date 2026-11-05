@@ -31,6 +31,9 @@
 
 static const char *TAG = "AUDIO";
 
+/* 前置声明: audio_init 打印开机曲线值, 定义在文件后部 */
+static float audio_vol_curve(uint8_t vol);
+
 /* I2S 标准通道句柄 (TX, MCU->Codec DSDIN) */
 static i2s_chan_handle_t s_i2s_tx_handle = NULL;
 /* I2S 标准通道句柄 (RX, Codec->MCU ASDOUT, 仅在 audio_init_mic() 后启用) */
@@ -431,13 +434,35 @@ esp_err_t audio_init(void)
      * 此后播放路径一律走 s_beep_vol_cache, 不再触碰 NVS/flash。 */
     {
         nvs_handle_t h;
-        if (nvs_open("settings", NVS_READONLY, &h) == ESP_OK) {
-            uint16_t v = 50;
+        uint16_t v = 50;
+        bool nvs_ok = (nvs_open("settings", NVS_READWRITE, &h) == ESP_OK);
+        if (nvs_ok) {
             if (nvs_get_u16(h, "beep_vol", &v) == ESP_OK && v <= 100) {
                 s_beep_vol_cache = (uint8_t)v;
             }
+            /* 第二十节 一次性修复: P2-30 曾把 PRESS_LOST 当保存点, 把滚动抢占瞬间的
+             * 临时值(常见 0)持久化, 造成"重启后音量 0%"且刷卡静音。用独立标记键
+             * vol_fix 只修一次; 修复后 0 仍是合法静音档并正常持久化。 */
+            uint8_t fixed = 0;
+            if (nvs_get_u8(h, "vol_fix", &fixed) != ESP_OK || fixed != 1) {
+                if (s_beep_vol_cache == 0) {
+                    s_beep_vol_cache = 50;
+                    ESP_LOGW(TAG, "音量一次性修复: 历史持久值 0 -> 默认 50");
+                }
+                esp_err_t s1 = nvs_set_u16(h, "beep_vol", (uint16_t)s_beep_vol_cache);
+                esp_err_t s2 = nvs_set_u8(h, "vol_fix", 1);
+                esp_err_t c1 = nvs_commit(h);
+                if (s1 != ESP_OK || s2 != ESP_OK || c1 != ESP_OK) {
+                    ESP_LOGW(TAG, "音量迁移写入失败: set_u16=%s set_u8=%s commit=%s",
+                             esp_err_to_name(s1), esp_err_to_name(s2), esp_err_to_name(c1));
+                }
+            }
             nvs_close(h);
         }
+        ESP_LOGI(TAG, "开机音量: NVS=%s 值=%u 应用=%u 曲线=%.3f",
+                 nvs_ok ? "OK" : "打开失败", (unsigned)v,
+                 (unsigned)s_beep_vol_cache,
+                 (double)audio_vol_curve(s_beep_vol_cache));
     }
 
     /* P2-33: 音频输出互斥锁。必须在任何播放路径/音频任务启动之前创建。 */
@@ -974,9 +999,9 @@ static esp_err_t audio_play_wav(const char *path)
     /* 最近邻重采样: 固定点步进 step = src_rate<<16 / 44100 */
     const uint32_t OUT_SR = 44100;
     const uint32_t out_frames = (uint32_t)(((uint64_t)src_frames * OUT_SR) / w.sample_rate);
-    ESP_LOGI(TAG, "WAV 播放: %s (%uHz %ubit %uch, %u 帧 -> %u 帧, 增益=%.2f)",
+    ESP_LOGI(TAG, "WAV 播放: %s (%uHz %ubit %uch, %u 帧 -> %u 帧, 音量=%u 增益=%.3f)",
              path, w.sample_rate, w.bits, w.channels,
-             (unsigned)src_frames, (unsigned)out_frames, (double)vol_scale);
+             (unsigned)src_frames, (unsigned)out_frames, (unsigned)vol, (double)vol_scale);
     const uint32_t step_q16 = (uint32_t)(((uint64_t)w.sample_rate << 16) / OUT_SR);
 
     enum { OUT_CHUNK = 1024 };               /* 1024 帧 = 4KB 立体声 16bit */
@@ -1127,6 +1152,8 @@ esp_err_t audio_play_mp3(const char *path)
     size_t   blob_len = 0;
     bool     from_mem = false;
     struct stat st;
+    /* 分段计时: 用于区分"刷卡到出声"的延迟花在 SD 预读还是解码初始化 */
+    int64_t t_pre0 = esp_timer_get_time();
     fatfs_lock();
     int st_ok = stat(path, &st);
     fatfs_unlock();
@@ -1154,10 +1181,15 @@ esp_err_t audio_play_mp3(const char *path)
     FILE *mf = from_mem ? NULL : fopen(path, "rb");
     fatfs_unlock();
     drmp3 mp3;
+    int64_t t_pre1 = esp_timer_get_time();
     bool init_ok = from_mem ? drmp3_init_memory(&mp3, blob, blob_len, NULL)
                             : (mf != NULL && drmp3_init(&mp3, mp3_fs_read_cb,
                                                         mp3_fs_seek_cb, mp3_fs_tell_cb,
                                                         NULL, mf, NULL));
+    ESP_LOGI(TAG, "MP3 预读: %s 大小=%ld 内存播放=%d 预读=%lldms 初始化=%lldms",
+             path, (long)(st_ok == 0 ? st.st_size : -1), from_mem ? 1 : 0,
+             (long long)(t_pre1 - t_pre0) / 1000,
+             (long long)(esp_timer_get_time() - t_pre1) / 1000);
     if (!init_ok) {
         if (mf) fclose(mf);
         if (blob) free(blob);
@@ -1171,9 +1203,10 @@ esp_err_t audio_play_mp3(const char *path)
     const uint32_t out_ch = 2;              /* 固定立体声 */
     /* 音量走系统"提示音音量"通道(对数曲线)。此前 MP3 满幅输出,
      * 是音量过大/烧喇叭的直接原因。 */
-    float vol_scale = audio_vol_curve(audio_get_beep_volume());
-    ESP_LOGI(TAG, "MP3 解码: %s (%uHz %uch -> %uHz %uch, 增益=%.2f)",
-             path, src_sr, src_ch, out_sr, out_ch, (double)vol_scale);
+    uint8_t vol = audio_get_beep_volume();
+    float vol_scale = audio_vol_curve(vol);
+    ESP_LOGI(TAG, "MP3 解码: %s (%uHz %uch -> %uHz %uch, 音量=%u 增益=%.3f)",
+             path, src_sr, src_ch, out_sr, out_ch, (unsigned)vol, (double)vol_scale);
 
     if (!i2s_tx_ensure_started()) {
         drmp3_uninit(&mp3);
