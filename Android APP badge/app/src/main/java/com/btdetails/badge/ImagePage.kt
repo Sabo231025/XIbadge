@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BluetoothDisabled
 import androidx.compose.material.icons.outlined.Cached
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.Image
@@ -222,7 +223,10 @@ fun ImagePage(
         }
 
         ConnectBanner(state, onScan = {
-            if (!permissions.bleReady.value) {
+            if (state is BleState.Scanning) {
+                // 扫描期间按钮变成"取消扫描"，不再强制等 10s 超时
+                ble?.cancelScan()
+            } else if (!permissions.bleReady.value) {
                 val need = permissions.blePermissions().filter { !permissions.isGranted(it) }
                 if (need.isEmpty()) {
                     permissions.recomputeFlags()
@@ -568,23 +572,27 @@ private fun ConnectBanner(
                     Text("断开", fontSize = 14.sp)
                 }
             } else {
-                val busy = state is BleState.Scanning || state is BleState.Connecting
+                val connecting = state is BleState.Connecting
+                val scanning = state is BleState.Scanning
                 Button(
                     onClick = onScan,
-                    enabled = !busy,
+                    enabled = !connecting,
                     modifier = Modifier.height(48.dp)
                 ) {
-                    if (busy) {
-                        CircularProgressIndicator(
+                    when {
+                        connecting -> CircularProgressIndicator(
                             Modifier.size(18.dp),
                             strokeWidth = 2.dp,
                             color = MaterialTheme.colorScheme.onPrimary
                         )
-                    } else {
-                        Icon(Icons.Outlined.Photo, null, Modifier.size(18.dp))
+                        scanning -> Icon(Icons.Outlined.Close, null, Modifier.size(18.dp))
+                        else -> Icon(Icons.Outlined.Photo, null, Modifier.size(18.dp))
                     }
                     Spacer(Modifier.width(6.dp))
-                    Text(if (busy) "扫描中…" else "扫描连接", fontSize = 14.sp)
+                    Text(
+                        if (connecting) "连接中…" else if (scanning) "取消扫描" else "扫描连接",
+                        fontSize = 14.sp
+                    )
                 }
             }
         }

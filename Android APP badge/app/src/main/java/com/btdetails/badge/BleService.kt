@@ -594,6 +594,21 @@ class BleService : Service() {
 
     // -------------------- 扫描 & 连接 --------------------
 
+    /**
+     * 用户主动取消扫描。
+     *
+     * 原先扫描一旦开始只能等 [SCAN_TIMEOUT_MS] 超时，期间按钮全部置灰、用户无法中断。
+     * 这里停扫描 + 取消扫描协程（其子 timeoutJob 一并取消），状态回到 Disconnected，
+     * 便于用户确认设备已亮屏广播后再次点击扫描。
+     */
+    fun cancelScan() {
+        val scanning = _state.value is BleState.Scanning
+        runCatching { bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback) }
+        scanJob?.cancel()
+        scanJob = null
+        if (scanning) _state.value = BleState.Disconnected("已取消扫描")
+    }
+
     fun scanAndConnect() {
         val adapter = bluetoothAdapter
         if (adapter == null || !adapter.isEnabled) {
