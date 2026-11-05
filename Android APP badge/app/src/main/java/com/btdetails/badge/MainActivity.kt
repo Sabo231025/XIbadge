@@ -124,17 +124,23 @@ class BadgeViewModel : ViewModel() {
 
     fun loadPrefs(ctx: Context) {
         viewModelScope.launch {
-            val p = ctx.settingsDataStore.data.first()
-            _apiKey.value = readApiKey(ctx, p) ?: BuildConfig.DASHSCOPE_API_KEY
-            p[KEY_SYSTEM_PROMPT]?.let { if (it.isNotBlank()) _systemPrompt.value = it }
-            p[KEY_TTS_VOICE]?.let { if (it.isNotBlank()) _ttsVoice.value = it }
-            _enableCloud.value = p[KEY_ENABLE_CLOUD] != "0"
-            // 主题模式: 0/缺失 → 跟随系统, 1 → 浅色, 2 → 深色
-            _themeMode.value = when (p[KEY_THEME_MODE]) {
-                "1" -> ThemeMode.Light
-                "2" -> ThemeMode.Dark
-                else -> ThemeMode.FollowSystem
-            }
+            /* DataStore 文件损坏(CorruptionException)/磁盘满(IOException)时,
+             * data.first() 与 readApiKey 内的 edit{} 都会抛异常。此前无兜底, 异常直接
+             * 打到未捕获处理器 → 冷启动崩溃且用户无法恢复。失败时保持构造函数里的默认值,
+             * 让"配置损坏 = 打不开 APP"降级为"回到默认设置"。 */
+            runCatching {
+                val p = ctx.settingsDataStore.data.first()
+                _apiKey.value = readApiKey(ctx, p) ?: BuildConfig.DASHSCOPE_API_KEY
+                p[KEY_SYSTEM_PROMPT]?.let { if (it.isNotBlank()) _systemPrompt.value = it }
+                p[KEY_TTS_VOICE]?.let { if (it.isNotBlank()) _ttsVoice.value = it }
+                _enableCloud.value = p[KEY_ENABLE_CLOUD] != "0"
+                // 主题模式: 0/缺失 → 跟随系统, 1 → 浅色, 2 → 深色
+                _themeMode.value = when (p[KEY_THEME_MODE]) {
+                    "1" -> ThemeMode.Light
+                    "2" -> ThemeMode.Dark
+                    else -> ThemeMode.FollowSystem
+                }
+            }.onFailure { Log.w("BadgeViewModel", "读取设置失败, 使用默认值", it) }
         }
     }
 

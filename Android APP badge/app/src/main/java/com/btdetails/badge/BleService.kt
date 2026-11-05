@@ -32,8 +32,10 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.btdetails.badge.notify.BadgeNotificationListenerService
@@ -98,7 +100,12 @@ data class RssiLevel(val level: Int, val label: String) {
     }
 }
 
-val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "badge_settings")
+val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "badge_settings",
+    /* 配置文件损坏(断电写坏/磁盘满)时返回空 Preferences 并重建文件,
+     * 避免 data.first() 抛 CorruptionException 导致每次启动都崩。 */
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 private val KEY_LAST_MAC = stringPreferencesKey("last_connected_mac")
 private val KEY_LAST_NAME = stringPreferencesKey("last_connected_name")
 
