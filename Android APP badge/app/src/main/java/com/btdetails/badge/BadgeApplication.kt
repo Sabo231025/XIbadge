@@ -58,6 +58,9 @@ object CrashLogger {
     private const val TAG = "CrashLogger"
     private const val CRASH_DIR = "crash"
     private const val MAX_CRASH_FILES = 10
+    /** 崩溃文件最长保留天数：数量未超限时也按时间清理，避免"只增不减" */
+    private const val MAX_CRASH_AGE_DAYS = 7
+    private const val DAY_MS = 24L * 60 * 60 * 1000
 
     private lateinit var appContext: Context
     private var defaultHandler: Thread.UncaughtExceptionHandler? = null
@@ -122,13 +125,26 @@ object CrashLogger {
 
     private fun trimCrashFiles() = trimCrashFilesInternal(crashDir())
 
+    /**
+     * 按「数量上限 + 保留天数」裁剪崩溃文件。
+     *
+     * 注意不能写成 `while (files.size > MAX) files.first().delete()`：listFiles 返回的是
+     * 固定长度 List，删除元素后 size 不变，循环永不退出（且循环体无任何阻塞），
+     * 会分别在启动协程和 UncaughtExceptionHandler 里形成无限空转 —— 后者会让进程
+     * 永远走不到默认 handler 的退出路径，表现为崩溃后黑屏且不弹"应用已停止"。
+     * 因此这里先算出需要删除的条数，逐条删除后直接返回，删除失败也不重试。
+     */
     private fun trimCrashFilesInternal(dir: File) {
         if (!dir.exists()) return
-        val files = dir.listFiles { f -> f.isFile && f.name.startsWith("crash_") }
+        val files = dir.listFiles { f -> f.isFile && f.name.startsWith("crash_") && f.name.endsWith(".txt") }
             ?.sortedBy { it.lastModified() }
             ?: return
-        while (files.size > MAX_CRASH_FILES) {
-            runCatching { files.first().delete() }
+        val excess = (files.size - MAX_CRASH_FILES).coerceAtLeast(0)
+        val ageCutoff = System.currentTimeMillis() - MAX_CRASH_AGE_DAYS * DAY_MS
+        files.forEachIndexed { index, f ->
+            if (index < excess || f.lastModified() < ageCutoff) {
+                runCatching { f.delete() }
+            }
         }
     }
 
