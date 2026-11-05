@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import com.btdetails.badge.BleProtocol
 import com.btdetails.badge.BleService
 import com.btdetails.badge.ui.components.CardItem
+import com.btdetails.badge.ui.theme.BadgeSizes
 import com.btdetails.badge.ui.theme.BadgeSpacing
 import com.btdetails.badge.ui.theme.extendedColors
 import kotlinx.coroutines.delay
@@ -662,11 +663,11 @@ internal fun NfcEditorCard(
         // ── 高级编辑（直接改 CSV；COMBO/RANDOM/CHAIN 语法请在此编辑）──
         TextButton(
             onClick = { st.advOpen = !st.advOpen },
-            modifier = Modifier.fillMaxWidth().height(40.dp)
+            modifier = Modifier.fillMaxWidth().height(BadgeSizes.buttonHeight)
         ) {
             Text(
-                if (st.advOpen) "▾ 收高级编辑 (CSV)" else "▸ ⚙ 高级编辑 (COMBO/RANDOM/CHAIN 等语法)",
-                fontSize = 12.sp
+                if (st.advOpen) "收起高级编辑" else "高级编辑（CSV 语法）",
+                style = MaterialTheme.typography.labelLarge
             )
         }
         if (st.advOpen) {

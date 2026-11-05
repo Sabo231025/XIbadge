@@ -7,6 +7,7 @@ import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -295,7 +296,8 @@ fun VoicePageScreen(
                 modifier = Modifier
                     .height(64.dp)
                     .width(72.dp),
-                shape = BadgeRadius.innerShape
+                shape = BadgeRadius.innerShape,
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Outlined.TextFields, contentDescription = null, modifier = Modifier.size(BadgeSizes.iconInline))
