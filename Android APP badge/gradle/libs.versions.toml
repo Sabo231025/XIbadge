@@ -22,7 +22,6 @@ okhttp = "4.12.0"
 kotlinxSerialization = "1.7.3"
 kotlinxSerializationJson = "1.7.3"
 # 其他
-guava = "33.3.1-android"
 splashscreen = "1.0.1"
 # 静态分析
 detekt = "1.23.7"
@@ -51,12 +50,10 @@ lifecycle-service = { group = "androidx.lifecycle", name = "lifecycle-service", 
 coil-compose = { group = "io.coil-kt", name = "coil-compose", version.ref = "coil" }
 # 协程
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
-kotlinx-coroutines-okhttp = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-okhttp", version.ref = "coroutines" }
 # DataStore
 datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version.ref = "datastore" }
 # 网络
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
-okhttp-logging = { group = "com.squareup.okhttp3", name = "logging-interceptor", version.ref = "okhttp" }
 # 序列化
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
 

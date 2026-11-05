@@ -108,9 +108,10 @@ dependencies {
     implementation(libs.coil.compose)
     debugImplementation(libs.compose.ui.tooling)
 
-    // 网络：OkHttp + 协程适配（通义 DashScope HTTP / WebSocket）
+    // 网络：OkHttp（通义 DashScope HTTP / WebSocket）
+    // 注：未引入 logging-interceptor —— 本工程不使用 HttpLoggingInterceptor，
+    // 保留它只会在误开时把 Authorization/API Key 打进 logcat。
     implementation(libs.okhttp)
-    implementation(libs.okhttp.logging)
 
     // 序列化：DashScope API JSON
     implementation(libs.kotlinx.serialization.json)

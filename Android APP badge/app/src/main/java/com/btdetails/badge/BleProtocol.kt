@@ -24,6 +24,13 @@ object BleProtocol {
     /** 设备 BLE 广播名称 */
     val DEVICE_NAME = BleProtocolGen.DEVICE_NAME
 
+    /**
+     * 协议版本（**仅用于 UI 展示**，不参与任何帧结构）。
+     * 真源是 `BleProtocolGen` 头注释与固件 `program/main/ble/include/ble_protocol.h`
+     * 的同步关系；升级协议时两处一并更新。
+     */
+    const val VERSION: String = "1.4"
+
     // ================== 服务/特征 UUID (真源: BleProtocolGen) ==================
     /** 图片传输服务 UUID (16-bit 0x0B00) */
     val SERVICE_IMAGE: UUID = BleProtocolGen.SERVICE_IMAGE
