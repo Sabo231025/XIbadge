@@ -41,9 +41,6 @@ sealed class CloudAiEvent {
  */
 interface CloudAiPipeline {
 
-    /** 是否配置了 API Key */
-    val isConfigured: Boolean
-
     /** UI 观察的事件流 */
     val events: SharedFlow<CloudAiEvent>
 

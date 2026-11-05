@@ -34,8 +34,6 @@ sealed interface CloudError {
     data class RateLimited(val httpCode: Int, val body: String?) : CloudError
     /** 5xx: DashScope 服务端异常 */
     data class Server(val httpCode: Int, val body: String?) : CloudError
-    /** 响应解析失败 (JSON 格式/字段缺失) */
-    data class Parse(val cause: Throwable, val body: String?) : CloudError
     /** 业务失败 (DashScope 200 但 code != "") */
     data class Business(val dashCode: String, val message: String?) : CloudError
 
@@ -50,7 +48,6 @@ sealed interface CloudError {
         }
         is RateLimited -> "触发 DashScope 限流(HTTP $httpCode)，请稍后再试或升级套餐"
         is Server -> "DashScope 服务端错误 (HTTP $httpCode)，请稍后再试"
-        is Parse -> "响应解析失败，请检查 DashScope 订阅模型输出格式"
         is Business -> "DashScope 业务错误: $dashCode${message?.let{" ($it)"}?:""}"
     }
 }

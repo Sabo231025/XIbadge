@@ -1164,7 +1164,7 @@ scope.cancel()
         /**
          * CCC 描述符写入回调 —— 订阅是否真正生效的唯一可靠证据。
          *
-         * [enableNotify] 里 writeDescriptor 的返回值只表示"入队", 不代表对端接受。
+         * 旧实现的 writeDescriptor 返回值只表示"入队", 不代表对端接受。
          * 若服务端把 CCC 设为 WRITE_ENCRYPTED 而链路加密尚未就绪, 这里会返回
          * GATT_INSUFFICIENT_ENCRYPTION(15) / GATT_AUTH_FAIL(137), 表现就是
          * "APP 以为订阅了、固件却从不回传 notify"。
@@ -1744,7 +1744,6 @@ scope.cancel()
         }
         // P2: 先 reset, 保证 collectLatest 判断的是"本次请求"的结果
         _nfcCapturedUid.value = null
-        var ok = false
         scope.launch(gattDispatcher) {
             val st = g.safeWrite(ch, byteArrayOf(0x01),
                 BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
@@ -1753,8 +1752,7 @@ scope.cancel()
                 _nfcCapturedUid.value = ""   // 空串代表下发失败, UI 可区分"未抓到"
             }
         }
-        ok = true
-        return ok
+        return true
     }
 
     /**
@@ -2061,32 +2059,6 @@ scope.cancel()
     // OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），升级入口/主体/中止函数已删除。
 
     // -------------------- 语音对话 --------------------
-
-    /**
-     * 订阅特征通知: 打开本地 notify 开关并写入 CCC(0x2902) 描述符。
-     * 特征无 CCC 描述符(如旧固件)时静默跳过, 不阻断连接流程。
-     * (P0 修复: 该函数此前被调用但未定义, 编译期即失败)
-     */
-    /**
-     * @return 订阅是否真正生效(特征存在 CCC 且写入未抛异常)。
-     *   调用方据此判断"固件是否支持该路 notify": 旧固件无 CCC 时返回 false,
-     *   上层可降级为超时判定, 而不是永远等待一条不会到来的通知。
-     */
-    private fun enableNotify(g: BluetoothGatt, ch: BluetoothGattCharacteristic): Boolean {
-        runCatching { g.setCharacteristicNotification(ch, true) }
-            .onFailure { Log.w(TAG, "setCharacteristicNotification 失败: ${it.message}") }
-        val ccc = ch.getDescriptor(BleProtocol.DESC_CCC) ?: return false
-        return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                g.writeDescriptor(ccc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-            } else {
-                @Suppress("DEPRECATION")
-                ccc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                g.writeDescriptor(ccc)
-            }
-            true
-        }.onFailure { Log.w(TAG, "订阅通知失败 ${ch.uuid}: ${it.message}") }.getOrDefault(false)
-    }
 
     /** 兼容 API 28-32 的描述符写入; 返回 GATT 状态码 (GATT_SUCCESS=0 成功, 其余失败) */
     private fun BluetoothGatt.safeWriteDesc(

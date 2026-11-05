@@ -106,9 +106,6 @@ class DashScopeCloudPipeline : CloudAiPipeline {
     private val _events = MutableSharedFlow<CloudAiEvent>(extraBufferCapacity = 64)
     override val events: SharedFlow<CloudAiEvent> = _events.asSharedFlow()
 
-    override val isConfigured: Boolean
-        get() = true // 调用时会读取 DataStore 中的 Key；此处只是骨架判断
-
     /** P3.5: DashScope 错误两维判定 —— 先 HTTP 码分类, 再解析 JSON.code/message。
      * 返回 null 表示成功; 非 null 为 CloudError, 可 userHint() 给 UI。 */
     private fun classifyHttpOrBiz(code: Int, rawBody: String?): CloudError? {
