@@ -94,13 +94,23 @@ fun VoicePageScreen(
     var llmText by remember { mutableStateOf("") }
     var stageHint by remember { mutableStateOf<String?>(null) }
     var textDialog by remember { mutableStateOf(false) }
+    /** 本轮用户消息是否已上屏: 用于在 ASR 出结果时先插用户气泡, 避免 AllDone 时才插导致"先 Bot 后 User" */
+    var userLoggedThisTurn by remember { mutableStateOf(false) }
 
     LaunchedEffect(vm, ble) {
         vm.cloudPipeline.events.collectLatest { ev ->
             when (ev) {
                 CloudAiEvent.AsrStarted -> stageHint = "🎙️ 识别中…"
                 is CloudAiEvent.AsrResult -> {
-                    if (ev.final) { asrText = ev.text; stageHint = "已识别：${ev.text}" }
+                    if (ev.final) {
+                        asrText = ev.text
+                        stageHint = "已识别：${ev.text}"
+                        // 在 LLM 出结果之前先把用户消息入列, 保证聊天时间轴是 User → Bot
+                        if (!userLoggedThisTurn) {
+                            logs.add(ChatLog.User(nextChatLogId(), ev.text))
+                            userLoggedThisTurn = true
+                        }
+                    }
                 }
                 is CloudAiEvent.AsrFailed -> {
                     stageHint = "识别失败：${ev.reason}"
@@ -133,7 +143,9 @@ fun VoicePageScreen(
                     stageHint = null
                 }
                 is CloudAiEvent.AllDone -> {
-                    logs.add(ChatLog.User(nextChatLogId(), ev.userText))
+                    // 语音路径已在 AsrResult 入列、文本路径在点击时入列; 只在尚未入列时兜底补一条
+                    if (!userLoggedThisTurn) logs.add(ChatLog.User(nextChatLogId(), ev.userText))
+                    userLoggedThisTurn = false
                     asrText = null; llmText = ""
                     stageHint = "✅ 完成（${String.format(Locale.US, "%.1fs", ev.totalMs/1000.0)}s）"
                 }
@@ -166,6 +178,7 @@ fun VoicePageScreen(
                     if (input.isBlank()) return@TextButton
                     textDialog = false
                     logs.add(ChatLog.User(nextChatLogId(), "【文本】$input"))
+                    userLoggedThisTurn = true   // 已入列, AllDone 不再重复添加
                     runOnceCloud(apiKey, vm, userText = input, systemPrompt = systemPrompt, ttsVoice = ttsVoice)
                 }) { Text("朗读") }
             },
@@ -295,6 +308,7 @@ fun VoicePageScreen(
                                 }
                                 press = inter
                                 isPtt = true
+                                userLoggedThisTurn = false   // 新一轮语音, 用户气泡等 ASR 结果出来再插
                                 if (curEnableCloud) {
                                     synchronized(rawPcm) { rawPcm.reset() }   // 与录音回调并发, 必须锁内
                                 }
