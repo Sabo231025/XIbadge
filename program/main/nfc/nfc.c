@@ -205,6 +205,26 @@ int nfc_read_response(uint8_t *buf, size_t maxlen)
         /* 响应帧: 00 00 FF, LEN>0 */
         if (full[1] == 0x00 && full[2] == 0x00 && full[3] == 0xFF && full[4] > 0) {
             uint8_t len = full[4];
+            /* P3-42: 校验 LCS 与 DCS, 避免把噪声帧/错位帧当成有效响应解析。
+             * PN532 帧: [00 00 FF][LEN][LCS][TFI..data..DCS][00], LEN+LCS 为 0,
+             * 且 TFI 到 DCS 的累加和为 0。 */
+            if ((uint8_t)(len + full[5]) != 0) {
+                ESP_LOGW(TAG, "PN532 响应 LCS 校验失败: LEN=%u LCS=0x%02X", len, full[5]);
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            uint8_t dcs_pos = (uint8_t)(5 + len);
+            if (dcs_pos < sizeof(full)) {
+                uint8_t sum = 0;
+                for (uint8_t i = 6; i <= dcs_pos; i++) {
+                    sum += full[i];
+                }
+                if (sum != 0) {
+                    ESP_LOGW(TAG, "PN532 响应 DCS 校验失败: LEN=%u DCS=0x%02X", len, full[dcs_pos]);
+                    vTaskDelay(pdMS_TO_TICKS(20));
+                    continue;
+                }
+            }
             /* 调试: 转储完整帧前 24 字节 */
             char hex[120] = {0};
             int hp = 0;
@@ -848,20 +868,22 @@ static esp_err_t ndef_parse_message(const uint8_t *msg, uint8_t msg_len, ndef_re
         return ESP_ERR_INVALID_ARG;
     }
 
-    uint8_t idx = 0;
+    uint16_t idx = 0;   /* P3-42: 用 16bit 防止 type_len/id_len 累加时 uint8 回绕 */
     /* 记录头: MB ME CF SR IL TNF(3bit) */
     uint8_t header = msg[idx++];
     bool sr = (header & 0x10) != 0;   /* Short Record */
     bool il = (header & 0x08) != 0;   /* ID Length present */
-    uint8_t tnf = header & 0x07;      /* Type Name Format */
+    uint8_t tnf = header & 0x07;      /* Type Name Formant */
 
     uint8_t type_len = msg[idx++];
     uint8_t id_len = 0;
     if (il) {
+        if (idx >= msg_len) return ESP_ERR_INVALID_RESPONSE;
         id_len = msg[idx++];
     }
     uint32_t payload_len = 0;
     if (sr) {
+        if (idx >= msg_len) return ESP_ERR_INVALID_RESPONSE;
         payload_len = msg[idx++];
     } else {
         if (idx + 4 > msg_len) return ESP_ERR_INVALID_RESPONSE;
@@ -870,6 +892,10 @@ static esp_err_t ndef_parse_message(const uint8_t *msg, uint8_t msg_len, ndef_re
         idx += 4;
     }
 
+    /* P3-42: Type/ID 长度累加前先校验, 防止 idx 越过 msg_len 后继续读 */
+    if ((uint32_t)idx + type_len + id_len > msg_len) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
     /* Type */
     idx += type_len;
     /* ID */
@@ -1066,25 +1092,27 @@ esp_err_t ndef_read(ndef_record_t *out)
 /* 构建 NDEF Text 记录到 buf, 返回总长度 */
 static uint8_t ndef_build_text(const char *text, uint8_t *buf, uint8_t buf_size)
 {
-    /* Payload: status(1) + lang("en" 2) + text */
+    /* Payload: status(1) + lang("en" 2) + text
+     * P3-42: 用 size_t 计算, 超长时明确返回 0, 不再 uint8 静默截断 */
     uint8_t lang_len = 2;
-    uint8_t text_len = (uint8_t)strlen(text);
-    uint8_t payload_len = 1 + lang_len + text_len;
+    size_t text_len = strlen(text);
+    size_t payload_len = 1 + lang_len + text_len;
 
     /* Record: header(1) + type_len(1) + payload_len(1,SR) + type(1) + payload */
-    uint8_t total = 1 + 1 + 1 + 1 + payload_len;
+    size_t total = 1 + 1 + 1 + 1 + payload_len;
     if (total > buf_size) return 0;
+    uint8_t total_u8 = (uint8_t)total;
 
     uint8_t idx = 0;
     buf[idx++] = 0xD1;   /* MB=1 ME=1 CF=0 SR=1 IL=0 TNF=001(Well-Known) */
     buf[idx++] = 1;       /* Type length */
-    buf[idx++] = payload_len;
+    buf[idx++] = (uint8_t)payload_len;
     buf[idx++] = 0x54;    /* Type = 'T' */
     buf[idx++] = lang_len; /* Status: UTF-8, lang len=2 */
     buf[idx++] = 'e';
     buf[idx++] = 'n';
     memcpy(&buf[idx], text, text_len);
-    return total;
+    return total_u8;
 }
 
 /* 构建 NDEF URI 记录 */
@@ -1102,20 +1130,22 @@ static uint8_t ndef_build_uri(const char *uri, uint8_t *buf, uint8_t buf_size)
             break;
         }
     }
-    uint8_t uri_len = (uint8_t)strlen(suffix);
-    uint8_t payload_len = 1 + uri_len;
+    /* P3-42: 同 text, 用 size_t 计算避免 uint8 静默截断 */
+    size_t uri_len = strlen(suffix);
+    size_t payload_len = 1 + uri_len;
 
-    uint8_t total = 1 + 1 + 1 + 1 + payload_len;
+    size_t total = 1 + 1 + 1 + 1 + payload_len;
     if (total > buf_size) return 0;
+    uint8_t total_u8 = (uint8_t)total;
 
     uint8_t idx = 0;
     buf[idx++] = 0xD1;   /* MB=1 ME=1 CF=0 SR=1 IL=0 TNF=001 */
     buf[idx++] = 1;
-    buf[idx++] = payload_len;
+    buf[idx++] = (uint8_t)payload_len;
     buf[idx++] = 0x55;   /* Type = 'U' */
     buf[idx++] = prefix_code;
     memcpy(&buf[idx], suffix, uri_len);
-    return total;
+    return total_u8;
 }
 
 esp_err_t ndef_write_text(const char *text)
@@ -1130,13 +1160,8 @@ esp_err_t ndef_write_text(const char *text)
     uint8_t tlv[134];
     uint8_t tlv_len = 0;
     tlv[tlv_len++] = 0x03;
-    if (msg_len < 255) {
-        tlv[tlv_len++] = msg_len;
-    } else {
-        tlv[tlv_len++] = 0xFF;
-        tlv[tlv_len++] = (msg_len >> 8) & 0xFF;
-        tlv[tlv_len++] = msg_len & 0xFF;
-    }
+    /* P3-42: msg_len 是 uint8, 恒 <255, 原 else 分支永不可达; 直接写短格式 */
+    tlv[tlv_len++] = msg_len;
     memcpy(&tlv[tlv_len], ndef_msg, msg_len);
     tlv_len += msg_len;
     tlv[tlv_len++] = 0xFE;  /* Terminator */
@@ -1175,13 +1200,8 @@ esp_err_t ndef_write_uri(const char *uri)
     uint8_t tlv[134];
     uint8_t tlv_len = 0;
     tlv[tlv_len++] = 0x03;
-    if (msg_len < 255) {
-        tlv[tlv_len++] = msg_len;
-    } else {
-        tlv[tlv_len++] = 0xFF;
-        tlv[tlv_len++] = (msg_len >> 8) & 0xFF;
-        tlv[tlv_len++] = msg_len & 0xFF;
-    }
+    /* P3-42: msg_len 恒 <255, 删除不可达的长格式分支 */
+    tlv[tlv_len++] = msg_len;
     memcpy(&tlv[tlv_len], ndef_msg, msg_len);
     tlv_len += msg_len;
     tlv[tlv_len++] = 0xFE;
