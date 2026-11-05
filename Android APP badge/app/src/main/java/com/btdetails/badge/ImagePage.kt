@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -38,11 +40,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ElevatedButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -56,14 +58,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.btdetails.badge.permissions.PermissionManager
 import com.btdetails.badge.ui.components.EmptyState
+import com.btdetails.badge.ui.theme.BadgeRadius
 import com.btdetails.badge.ui.theme.BadgeSizes
 import com.btdetails.badge.ui.theme.BadgeSpacing
 import com.btdetails.badge.ui.theme.pageContentPadding
@@ -249,20 +252,19 @@ fun ImagePage(
 
         Card(
             Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceVariant
-            ),
-            shape = RoundedCornerShape(16.dp)
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = BadgeRadius.cardShape,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
         ) {
             Column(
-                Modifier.padding(16.dp),
+                Modifier.padding(BadgeSizes.cardPad),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(BadgeSpacing.sm)
             ) {
                 if (img == null) {
                     Box(
-                        Modifier.fillMaxWidth().aspectRatio(1f)
-                            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(12.dp)),
+                        Modifier.fillMaxWidth().aspectRatio(4f / 3f).heightIn(max = 320.dp)
+                            .background(MaterialTheme.colorScheme.surfaceVariant, BadgeRadius.innerShape),
                         contentAlignment = Alignment.Center
                     ) {
                         EmptyState(
@@ -274,30 +276,31 @@ fun ImagePage(
                 } else {
                     if (processing) {
                         Box(
-                            Modifier.fillMaxWidth().aspectRatio(1f),
+                            Modifier.fillMaxWidth().aspectRatio(4f / 3f).heightIn(max = 320.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CircularProgressIndicator(Modifier.size(56.dp))
-                                Spacer(Modifier.height(10.dp))
+                                CircularProgressIndicator(Modifier.size(48.dp))
+                                Spacer(Modifier.height(BadgeSpacing.sm))
                                 Text(
                                     "正在处理 360×360 JPEG…",
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    fontSize = 14.sp
                                 )
                             }
                         }
                     } else {
                         AsyncImage(
                             model = img,
-                            contentDescription = null,
-                            modifier = Modifier.fillMaxWidth().aspectRatio(1f),
+                            contentDescription = "已选择的图片预览",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxWidth().aspectRatio(4f / 3f).heightIn(max = 320.dp),
                         )
                         lastJpeg?.let { r ->
                             Text(
                                 "预览：${r.originalWidth}×${r.originalHeight} → 360×360  ${r.compressedKb} KB  质量Q${r.qualityUsed}",
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface,
-                                fontSize = 13.sp
                             )
                         }
                     }
@@ -343,9 +346,9 @@ fun ImagePage(
                         },
                         modifier = Modifier.weight(1f).height(48.dp)
                     ) {
-                        Icon(Icons.Outlined.FileOpen, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("选图", fontSize = 14.sp)
+                        Icon(Icons.Outlined.FileOpen, null, Modifier.size(BadgeSizes.iconInline))
+                        Spacer(Modifier.width(BadgeSpacing.xs))
+                        Text("选图", style = MaterialTheme.typography.labelLarge)
                     }
                     OutlinedButton(
                         enabled = img != null && !processing,
@@ -370,9 +373,9 @@ fun ImagePage(
                         },
                         modifier = Modifier.weight(1f).height(48.dp)
                     ) {
-                        Icon(Icons.Outlined.Cached, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("预处理", fontSize = 14.sp)
+                        Icon(Icons.Outlined.Cached, null, Modifier.size(BadgeSizes.iconInline))
+                        Spacer(Modifier.width(BadgeSpacing.xs))
+                        Text("预处理", style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
@@ -381,29 +384,34 @@ fun ImagePage(
         // ===== 通用文件上传卡片 =====
         Card(
             Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-            shape = RoundedCornerShape(16.dp)
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = BadgeRadius.cardShape,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
         ) {
             Column(
-                Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                Modifier.padding(BadgeSizes.cardPad),
+                verticalArrangement = Arrangement.spacedBy(BadgeSpacing.sm)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Outlined.UploadFile, null, Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("上传文件到吧唧", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Icon(Icons.Outlined.UploadFile, null, Modifier.size(BadgeSizes.iconInline))
+                    Spacer(Modifier.width(BadgeSpacing.xs))
+                    Text("上传文件到吧唧", style = MaterialTheme.typography.titleMedium)
                 }
                 Text(
                     "GIF→动态壁纸 · MP3/WAV→刷卡音频 · AVI→视频 · TXT→NFC映射表(nfc_map.txt 自动热重载) · 上限 5MB",
-                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 val pf = pendingFile
                 if (pf != null) {
-                    Text("待上传：${pf.first}（${pf.second.size / 1024}KB）", fontSize = 13.sp)
+                    Text(
+                        "待上传：${pf.first}（${pf.second.size / 1024}KB）",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
                 Row(
                     Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(BadgeSpacing.sm)
                 ) {
                     OutlinedButton(
                         onClick = {
@@ -411,21 +419,21 @@ fun ImagePage(
                                 filePicker.launch(arrayOf("image/gif", "audio/*", "video/*", "text/plain"))
                             }
                         },
-                        modifier = Modifier.weight(1f).height(48.dp)
+                        modifier = Modifier.weight(1f).height(BadgeSizes.buttonHeight)
                     ) {
-                        Icon(Icons.Outlined.FileOpen, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("选择文件", fontSize = 14.sp)
+                        Icon(Icons.Outlined.FileOpen, null, Modifier.size(BadgeSizes.iconInline))
+                        Spacer(Modifier.width(BadgeSpacing.xs))
+                        Text("选择文件", style = MaterialTheme.typography.labelLarge)
                     }
-                    ElevatedButton(
+                    OutlinedButton(
                         enabled = pf != null && state is BleState.Connected && !processing,
                         onClick = {
                             val f = pendingFile
                             if (f != null) ble?.sendImage(f.first, f.second)
                         },
-                        modifier = Modifier.weight(1f).height(48.dp)
+                        modifier = Modifier.weight(1f).height(BadgeSizes.buttonHeight)
                     ) {
-                        Text("上传", fontSize = 14.sp)
+                        Text("上传", style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
@@ -434,11 +442,11 @@ fun ImagePage(
         // 操作按钮区：推送到设备 / 切换到此图 / 删除设备端
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(BadgeSpacing.sm)
         ) {
-            ElevatedButton(
+            Button(
                 onClick = {
-                    if (processing) return@ElevatedButton   // P3-07: 防重复点击/并发解码
+                    if (processing) return@Button   // P3-07: 防重复点击/并发解码
                     scope.launch {
                         /* 统一兜底: ImageProcessor.processUri 对解码失败/过小图片会抛
                          * IllegalArgumentException / IllegalStateException, 未捕获会一路崩到
@@ -467,20 +475,16 @@ fun ImagePage(
                     }
                 },
                 enabled = state is BleState.Connected && img != null && name.isNotBlank() && !processing,
-                modifier = Modifier.fillMaxWidth().height(56.dp),
-                colors = ButtonDefaults.elevatedButtonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                )
+                modifier = Modifier.fillMaxWidth().height(BadgeSizes.buttonHeight),
             ) {
-                Icon(Icons.Outlined.PushPin, null, Modifier.size(22.dp))
-                Spacer(Modifier.width(10.dp))
-                Text("📤 推送到吧唧设备", fontSize = 16.sp, fontWeight = FontWeight.W600)
+                Icon(Icons.Outlined.PushPin, null, Modifier.size(BadgeSizes.iconInline))
+                Spacer(Modifier.width(BadgeSpacing.xs))
+                Text("推送到吧唧设备", style = MaterialTheme.typography.titleSmall)
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(BadgeSpacing.sm)
             ) {
                 OutlinedButton(
                     onClick = {
@@ -488,11 +492,11 @@ fun ImagePage(
                         vm.toast(if (ok) "已发送切图指令" else "发送失败：请检查连接/文件名")
                     },
                     enabled = state is BleState.Connected && name.isNotBlank(),
-                    modifier = Modifier.weight(1f).height(52.dp)
+                    modifier = Modifier.weight(1f).height(BadgeSizes.buttonHeight)
                 ) {
-                    Icon(Icons.Outlined.Check, null, Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("切换到此图", fontSize = 14.sp)
+                    Icon(Icons.Outlined.Check, null, Modifier.size(BadgeSizes.iconInline))
+                    Spacer(Modifier.width(BadgeSpacing.xs))
+                    Text("切换到此图", style = MaterialTheme.typography.labelLarge)
                 }
                 OutlinedButton(
                     onClick = {
@@ -500,25 +504,41 @@ fun ImagePage(
                         vm.toast(if (ok) "已发送删除指令" else "发送失败：请检查连接/文件名")
                     },
                     enabled = state is BleState.Connected && name.isNotBlank(),
-                    modifier = Modifier.weight(1f).height(52.dp),
+                    modifier = Modifier.weight(1f).height(BadgeSizes.buttonHeight),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
                 ) {
-                    Icon(Icons.Outlined.Delete, null, Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("删除设备端", fontSize = 14.sp)
+                    Icon(Icons.Outlined.Delete, null, Modifier.size(BadgeSizes.iconInline))
+                    Spacer(Modifier.width(BadgeSpacing.xs))
+                    Text("删除设备端", style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
 
-        Text(
-            text = "提示：图片先发送到设备存储；再次按「切换」才能出现在吧唧屏幕。\n" +
+        // 使用说明：从裸文本改为信息卡，避免与操作区混排
+        Surface(
+            shape = BadgeRadius.innerShape,
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                Modifier.padding(BadgeSpacing.md),
+                verticalArrangement = Arrangement.spacedBy(BadgeSpacing.xxs)
+            ) {
+                Text("使用说明", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "图片先发送到设备存储；再次按「切换」才能出现在吧唧屏幕。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
                     "若切图失败，请检查文件名及固件版本。",
-            fontSize = 13.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(vertical = 4.dp)
-        )
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(BadgeSpacing.xl))
     }
 }
 
