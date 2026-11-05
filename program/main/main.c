@@ -13,6 +13,7 @@
 #include "esp_core_dump.h"
 #include "nvs_flash.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 
 #include "lv_demos.h"
 #include "string.h"
@@ -290,6 +291,15 @@ void app_main(void)
      * 自动复位; 现场卡死需要物理复位或由其他异常源触发重启。若量产要求
      * "卡死自动重启", 必须显式打开 CONFIG_ESP_TASK_WDT_PANIC。 */
     static const char *MAIN_TAG = "MAIN";
+
+    /* P3-45: SPIRAM_IGNORE_NOTFOUND=y 时 PSRAM 缺失不 abort, 但后续 LVGL/GIF/
+     * 图传/音频大缓冲会隐性失败。启动时用 ERROR 级别显著告警(而非仅一行 WARN),
+     * 便于上板/产线第一时间发现"黑屏但无错误码"。 */
+#if CONFIG_SPIRAM
+    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) {
+        ESP_LOGE(MAIN_TAG, "PSRAM 未初始化: 壁纸/图传/音频大缓冲将退化到内部 RAM, 可能黑屏或 OOM");
+    }
+#endif
 
     if (i2c_init() != ESP_OK) {
         ESP_LOGE(MAIN_TAG, "I2C 初始化失败: 触摸/音频编解码/NFC 将不可用");
