@@ -16,13 +16,13 @@ CONFIG_BT_GATT_MAX_SR_ATTRIBUTES=120
 CONFIG_BT_BLE_50_FEATURES_SUPPORTED=n
 CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
 
-# 使用项目自定义分区表 (partitions.csv: nvs + phy_init + factory 12MB + coredump 16KB)
+# 使用项目自定义分区表 (partitions.csv: nvs + phy_init + factory 12MB + coredump 256KB)
 # 2026-11-04: OTA 双端下线, 已移除 ota_0/ota_1, 单 factory 应用分区
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
 
-# Flash 大小 16MB (分区表最高地址 0xC14000, 约 12.3MB)
+# Flash 大小 16MB (分区表最高地址 0xC50000, 约 12.3MB)
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
 
@@ -47,7 +47,7 @@ CONFIG_ESP_WIFI_STATIC_TX_BUFFER=y
 CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=10
 CONFIG_ESP_WIFI_TX_BA_WIN=6
 CONFIG_ESP_WIFI_RX_BA_WIN=6
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=128
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=32
 # 2026-11-02 回退超频: PSRAM 80MHz + CPU 240MHz 在手焊板上实测不稳
 # (I2C 从机整批掉线/帧缓冲写花), 且明显增加发热。锁回 40MHz/160MHz。
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
@@ -58,3 +58,38 @@ CONFIG_ESP32S3_DEFAULT_CPU_FREQ_MHZ=160
 # 蓝牙协议栈堆分配优先 PSRAM: 内部 RAM(250KB) 被 WiFi/BT/LVGL 占满,
 # 相册浏览等瞬态分配会耗尽内部堆 → SD 卡 DMA 分配失败掉卡 → NFC 崩溃
 CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST=y
+
+# =====================================================================
+# 2026-11-04 事故补齐: 以下为"只写进了 sdkconfig、没写进本文件"的手工项
+# 背景: VS Code ESP-IDF 扩展的 Set Target 会先 fullclean 再 set-target,
+#       旧 sdkconfig 被改名为 sdkconfig.old, 新配置只由本文件 + IDF 默认值
+#       生成, 这些项全部回落到 IDF 默认值(如 LV_USE_GIF 关闭), 直接导致
+#       gif_wallpaper.c 的 lv_gif_* 隐式声明而编译失败。
+# 约定: 改这些值时要同步改 sdkconfig, 否则下一次 set-target 又会覆盖回去。
+# =====================================================================
+
+# LVGL GIF 解码器 (GIF 壁纸必需)
+CONFIG_LV_USE_GIF=y
+
+# FAT 长文件名 (相册/视频路径依赖; 关闭后只能用 8.3 短名)
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+# 与既有 sdkconfig 保持一致 (IDF 默认是 UTF_8, 此处沿用 ANSI_OEM)
+CONFIG_FATFS_API_ENCODING_ANSI_OEM=y
+
+# Flash: 与现有构建产物实际生效值一致
+# (build/flasher_args.json: --flash_mode dio --flash_freq 20m)
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_20M=y
+
+# 编译优化: 性能优先 (IDF 默认是 Debug)
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# 中断看门狗 300ms (IDF 默认 800ms)
+CONFIG_ESP_INT_WDT_TIMEOUT_MS=300
+
+# P2-36 方案 A: coredump 落 flash (2026-11-05)
+# 崩溃现场写入 coredump 分区, ELF 格式可直接用 esp-coredump / GDB 解析。
+# 分区容量 256KB 已按 21 个任务栈合计约 117KB 估算 (16KB 不足)。
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
