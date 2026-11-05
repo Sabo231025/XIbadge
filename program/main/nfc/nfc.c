@@ -434,6 +434,7 @@ esp_err_t nfc_init(void)
 
 static void (*s_card_cb)(const uint8_t *uid, uint8_t uid_len) = NULL;
 static void (*s_leave_cb)(void) = NULL;   /* P2-37: 真离场回调(在检测任务上下文调用) */
+static esp_err_t (*s_manual_cb)(const char *uid_hex) = NULL;  /* APP 手动触发(在 nfc_card 任务上下文) */
 
 void nfc_set_card_callback(void (*cb)(const uint8_t *uid, uint8_t uid_len))
 {
@@ -452,6 +453,8 @@ void nfc_set_card_leave_callback(void (*cb)(void))
 typedef struct {
     uint8_t len;
     uint8_t uid[10];
+    bool manual;              /* true = APP 手动触发事件(uid 字段无效) */
+    char uid_hex[42];         /* 协议上限 41B(UID1+UID2), 留 1B NUL */
 } nfc_card_evt_t;
 
 /* 卡片处理任务栈: 原本 8KB 在播放音频时不够。
@@ -470,11 +473,32 @@ static void nfc_card_worker(void *arg)
     nfc_card_evt_t evt;
     while (1) {
         if (xQueueReceive(s_card_q, &evt, portMAX_DELAY) == pdTRUE) {
-            if (s_card_cb) {
+            if (evt.manual) {
+                /* APP 手动触发: 与真实刷卡同一个工作线程, 但走 nfc_action_execute_uid */
+                if (s_manual_cb) s_manual_cb(evt.uid_hex);
+            } else if (s_card_cb) {
                 s_card_cb(evt.uid, evt.len);
             }
         }
     }
+}
+
+void nfc_set_manual_uid_callback(esp_err_t (*cb)(const char *uid_hex))
+{
+    s_manual_cb = cb;
+}
+
+esp_err_t nfc_post_manual_uid(const char *uid_hex)
+{
+    if (uid_hex == NULL) return ESP_ERR_INVALID_ARG;
+    if (s_card_q == NULL) return ESP_ERR_INVALID_STATE;
+    size_t n = strlen(uid_hex);
+    if (n == 0 || n >= 42) return ESP_ERR_INVALID_ARG;
+    nfc_card_evt_t evt = {0};
+    evt.manual = true;
+    memcpy(evt.uid_hex, uid_hex, n + 1);
+    /* 非阻塞: BLE/GATTS 回调里绝不能再跑动作分发 */
+    return (xQueueSend(s_card_q, &evt, 0) == pdTRUE) ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 /**

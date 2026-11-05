@@ -3228,10 +3228,13 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 ESP_LOGI(CONN_TAG, "NFC capture_uid: 进入一次性捕获模式");
                 nfc_action_start_capture_ext(nfc_edit_on_captured);
             } else if (param->write.handle == nfc_edit_exec_handle) {
-                /* 0x1204 WRITE: 纯 ASCII UID (8/14/20 hex) 或 UID1+UID2 → 立即执行规则
+                /* 0x1204 WRITE: 纯 ASCII UID (8/14/20 hex) 或 UID1+UID2 → 执行规则
                  * 结果经 file_read notify 回 [0xFD][NFCEDIT_ERR_*]。
-                 * 并发策略: 与真实刷卡一致的"最新动作接管" —— 先取消当前动作再执行,
-                 * 不做设备忙拒绝 (GATTS 写回调串行, 不存在两个手动触发并行进入)。 */
+                 * 重要: 本回调运行在 BTC_TASK(栈约 4KB), 绝不能在这里直接调
+                 * nfc_action_execute_uid() —— 动作链会碰 audio/video/LVGL/fatfs,
+                 * 曾实测 BTC_TASK 栈溢出 PANIC 重启。
+                 * 这里只做"校验 + 投递": 同步校验 UID 格式与规则存在性(轻量),
+                 * 命中则投递给 nfc_card 工作任务(32KB 栈), 与真实刷卡同一条执行路径。 */
                 if (param->write.len == 0 || param->write.len > NFC_EXEC_PAYLOAD_MAX) {
                     ESP_LOGW(CONN_TAG, "NFC exec_uid: 长度非法 %u (上限 %d)",
                              (unsigned)param->write.len, NFC_EXEC_PAYLOAD_MAX);
@@ -3243,14 +3246,31 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 uidbuf[param->write.len] = '\0';
                 ESP_LOGI(CONN_TAG, "NFC exec_uid(来源=APP 手动触发): '%s' (%uB)",
                          uidbuf, (unsigned)param->write.len);
-                esp_err_t er = nfc_action_execute_uid(uidbuf);
-                uint8_t code = (er == ESP_OK) ? NFCEDIT_ERR_OK :
-                               (er == ESP_ERR_NOT_FOUND) ? NFCEDIT_ERR_NO_RULE :
-                               NFCEDIT_ERR_BAD_UID;
-                nfc_edit_notify_write_result(code);
-                if (er != ESP_OK) {
-                    ESP_LOGW(CONN_TAG, "NFC exec_uid 失败: %s (code=%u)",
-                             esp_err_to_name(er), (unsigned)code);
+
+                esp_err_t chk = nfc_action_check_uid(uidbuf);
+                if (chk == ESP_ERR_INVALID_ARG) {
+                    nfc_edit_notify_write_result(NFCEDIT_ERR_BAD_UID);
+                    ESP_LOGW(CONN_TAG, "NFC exec_uid 拒绝: UID 格式非法");
+                    break;
+                }
+                if (chk == ESP_ERR_NOT_FOUND) {
+                    nfc_edit_notify_write_result(NFCEDIT_ERR_NO_RULE);
+                    ESP_LOGW(CONN_TAG, "NFC exec_uid 拒绝: 未命中规则");
+                    break;
+                }
+                if (chk != ESP_OK) {
+                    nfc_edit_notify_write_result(NFCEDIT_ERR_FRAME);
+                    ESP_LOGW(CONN_TAG, "NFC exec_uid 校验失败: %s", esp_err_to_name(chk));
+                    break;
+                }
+
+                esp_err_t q = nfc_post_manual_uid(uidbuf);
+                if (q == ESP_OK) {
+                    nfc_edit_notify_write_result(NFCEDIT_ERR_OK);
+                    ESP_LOGI(CONN_TAG, "NFC exec_uid 已投递到 nfc_card 任务执行");
+                } else {
+                    nfc_edit_notify_write_result(NFCEDIT_ERR_BUSY);
+                    ESP_LOGW(CONN_TAG, "NFC exec_uid 投递失败: %s", esp_err_to_name(q));
                 }
             } else if (param->write.handle == notify_text_handle) {
                 /* 0x1101 WRITE: [cat 1B][text ≤199B UTF-8] → 上屏 + ACK */

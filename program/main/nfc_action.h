@@ -67,6 +67,14 @@ int nfc_action_count(void);
  */
 esp_err_t nfc_action_execute_uid(const char *uid_hex);
 
+/**
+ * @brief 仅校验 UID 格式与规则是否存在, 不执行任何动作 (BLE 0x1204 同步阶段用)
+ * @details 只做字符串处理 + 锁内查表, 栈开销小, 可在 BLE/GATTS 回调上下文安全调用。
+ *          真正的执行必须交给 nfc_post_manual_uid() → nfc_card 任务。
+ * @return ESP_OK=格式合法且命中规则; ESP_ERR_INVALID_ARG=格式非法; ESP_ERR_NOT_FOUND=未命中
+ */
+esp_err_t nfc_action_check_uid(const char *uid_hex);
+
 
 /** @brief 重置所有刷卡计数与组合记忆(不重新加载文件) */
 void nfc_action_reset_counters(void);

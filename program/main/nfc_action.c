@@ -1758,9 +1758,15 @@ static bool exec_uid_seg_ok(const char *s)
     return true;
 }
 
-esp_err_t nfc_action_execute_uid(const char *uid_hex)
+/* 校验 + 查规则(锁内查找, 锁外返回快照)。snap_out 可为 NULL, 只判"有没有"。
+ * 注意: 本函数不做任何动作分发, 可在 BLE 回调上下文安全调用(check)。 */
+static esp_err_t resolve_uid_rule(const char *uid_hex, action_snapshot_t *snap_out,
+                                  rule_type_t *rule_out, char *u1_out, size_t u1_sz,
+                                  char *u2_out, size_t u2_sz)
 {
-    if (uid_hex == NULL) return ESP_ERR_INVALID_ARG;
+    if (uid_hex == NULL || rule_out == NULL || u1_out == NULL || u2_out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
     char buf[NFC_EXEC_PAYLOAD_MAX + 1];
     size_t raw = strlen(uid_hex);
     if (raw == 0 || raw > NFC_EXEC_PAYLOAD_MAX) return ESP_ERR_INVALID_ARG;
@@ -1783,8 +1789,12 @@ esp_err_t nfc_action_execute_uid(const char *uid_hex)
         ESP_LOGW(TAG, "APP 手动触发: UID 格式非法 '%s'", uid_hex);
         return ESP_ERR_INVALID_ARG;
     }
+    if (strlen(u1) >= u1_sz || (u2 != NULL && strlen(u2) >= u2_sz)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    strcpy(u1_out, u1);
+    if (u2 != NULL) strcpy(u2_out, u2); else u2_out[0] = '\0';
 
-    action_snapshot_t snap;
     rule_type_t rule = RULE_NORMAL;
     bool hit = false;
 
@@ -1792,7 +1802,7 @@ esp_err_t nfc_action_execute_uid(const char *uid_hex)
     if (u2 != NULL) {
         const nfc_action_t *a = find_combo_action(u1, u2);
         if (a) {
-            action_snapshot(&snap, a);
+            if (snap_out) action_snapshot(snap_out, a);
             rule = RULE_COMBO;
             hit = true;
         }
@@ -1801,14 +1811,14 @@ esp_err_t nfc_action_execute_uid(const char *uid_hex)
          * (COUNT 手动触发不受次数门槛限制; 不回落默认规则, 未命中要明确报错) */
         const nfc_action_t *a = find_count_action(u1);
         if (a) {
-            action_snapshot(&snap, a);
+            if (snap_out) action_snapshot(snap_out, a);
             rule = RULE_COUNT;
             hit = true;
         }
         if (!hit) {
             a = find_carousel_action(u1);
             if (a) {
-                action_snapshot(&snap, a);
+                if (snap_out) action_snapshot(snap_out, a);
                 rule = RULE_CAROUSEL;
                 hit = true;
             }
@@ -1817,7 +1827,7 @@ esp_err_t nfc_action_execute_uid(const char *uid_hex)
             for (int i = 0; i < s_nactions && !hit; i++) {
                 if (s_actions[i].type == RULE_RANDOM && s_actions[i].uid_hex &&
                     strcmp(s_actions[i].uid_hex, u1) == 0) {
-                    action_snapshot(&snap, &s_actions[i]);
+                    if (snap_out) action_snapshot(snap_out, &s_actions[i]);
                     rule = RULE_RANDOM;
                     hit = true;
                 }
@@ -1827,7 +1837,7 @@ esp_err_t nfc_action_execute_uid(const char *uid_hex)
             for (int i = 0; i < s_nactions && !hit; i++) {
                 if (s_actions[i].type == RULE_WHEN && s_actions[i].uid_hex &&
                     strcmp(s_actions[i].uid_hex, u1) == 0) {
-                    action_snapshot(&snap, &s_actions[i]);
+                    if (snap_out) action_snapshot(snap_out, &s_actions[i]);
                     rule = RULE_WHEN;
                     hit = true;
                 }
@@ -1837,7 +1847,7 @@ esp_err_t nfc_action_execute_uid(const char *uid_hex)
             for (int i = 0; i < s_nactions && !hit; i++) {
                 if (s_actions[i].type == RULE_CHAIN && s_actions[i].uid_hex &&
                     strcmp(s_actions[i].uid_hex, u1) == 0) {
-                    action_snapshot(&snap, &s_actions[i]);
+                    if (snap_out) action_snapshot(snap_out, &s_actions[i]);
                     rule = RULE_CHAIN;
                     hit = true;
                 }
@@ -1847,7 +1857,7 @@ esp_err_t nfc_action_execute_uid(const char *uid_hex)
             for (int i = 0; i < s_nactions && !hit; i++) {
                 if (s_actions[i].type == RULE_NORMAL && s_actions[i].uid_hex &&
                     strcmp(s_actions[i].uid_hex, u1) == 0) {
-                    action_snapshot(&snap, &s_actions[i]);
+                    if (snap_out) action_snapshot(snap_out, &s_actions[i]);
                     rule = RULE_NORMAL;
                     hit = true;
                 }
@@ -1856,13 +1866,36 @@ esp_err_t nfc_action_execute_uid(const char *uid_hex)
     }
     action_unlock();
 
-    if (!hit) {
-        ESP_LOGW(TAG, "APP 手动触发: UID=%s%s%s 未命中规则", u1, u2 ? "+" : "", u2 ? u2 : "");
-        return ESP_ERR_NOT_FOUND;
-    }
+    if (!hit) return ESP_ERR_NOT_FOUND;
+    *rule_out = rule;
+    return ESP_OK;
+}
 
+/* BLE 0x1204 同步校验: 只查格式与是否存在规则, 不执行任何动作。
+ * 在 GATTS 回调里调用, 仅做字符串处理 + 锁内查表, 栈开销小。 */
+esp_err_t nfc_action_check_uid(const char *uid_hex)
+{
+    rule_type_t rule;
+    char u1[21], u2[21];
+    return resolve_uid_rule(uid_hex, NULL, &rule, u1, sizeof(u1), u2, sizeof(u2));
+}
+
+/* 实际执行: 只能在 nfc_card 工作任务(32KB 栈)里调用, 绝不能在 BLE 回调里调。
+ * 由 nfc_post_manual_uid() 入队后, nfc_card 任务出队时调用。 */
+esp_err_t nfc_action_execute_uid(const char *uid_hex)
+{
+    action_snapshot_t snap;
+    rule_type_t rule = RULE_NORMAL;
+    char u1[21], u2[21];
+    esp_err_t r = resolve_uid_rule(uid_hex, &snap, &rule, u1, sizeof(u1), u2, sizeof(u2));
+    if (r != ESP_OK) {
+        if (r == ESP_ERR_NOT_FOUND) {
+            ESP_LOGW(TAG, "APP 手动触发: UID=%s 未命中规则", uid_hex);
+        }
+        return r;
+    }
     ESP_LOGI(TAG, "APP 手动触发(来源=APP): UID=%s%s%s 规则=%d, 执行 (最新动作接管)",
-             u1, u2 ? "+" : "", u2 ? u2 : "", (int)rule);
+             u1, u2[0] ? "+" : "", u2, (int)rule);
     /* 与真实刷卡一致: 新动作立即接管, 打断正在播的音频/视频/GIF */
     nfc_action_cancel_current();
     dispatch_rule(rule, &snap, u1);
@@ -2142,6 +2175,8 @@ void nfc_action_init(void)
 
     nfc_set_card_callback(nfc_card_handler);
     nfc_set_card_leave_callback(nfc_action_on_card_leave);   /* P2-37: 仅记录在场时长, 不撤销媒体 */
+    /* APP 手动触发(0x1204): 投递到与刷卡同一个工作任务, 绝不在 BLE 回调里跑动作链 */
+    nfc_set_manual_uid_callback(nfc_action_execute_uid);
     nfc_start_task();
 }
 

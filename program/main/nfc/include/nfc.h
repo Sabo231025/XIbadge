@@ -79,6 +79,24 @@ void nfc_set_card_leave_callback(void (*cb)(void));
  */
 esp_err_t nfc_start_task(void);
 
+/**
+ * @brief 注册 "APP 手动按 UID 执行" 回调 (须在 nfc_start_task 之前调用)
+ *
+ * 回调运行在 nfc_card 工作任务(内部 RAM 32KB 栈)里, 而不是 BLE/GATTS 回调上下文,
+ * 与真实刷卡共用同一条执行路径; 回调内可安全调用 audio/video/LVGL/SD。
+ */
+void nfc_set_manual_uid_callback(esp_err_t (*cb)(const char *uid_hex));
+
+/**
+ * @brief 投递一次手动 UID 执行请求(非阻塞, 立即返回)
+ *
+ * 只做入队, 实际规则查找/动作分发由 nfc_card 任务执行。
+ * @param uid_hex  8/14/20 位十六进制, 或 "UID1+UID2" 组合串
+ * @return ESP_OK 已入队; ESP_ERR_INVALID_ARG 参数非法; ESP_ERR_INVALID_STATE 任务未启动;
+ *         ESP_ERR_TIMEOUT 队列满(上一次请求尚未取走)
+ */
+esp_err_t nfc_post_manual_uid(const char *uid_hex);
+
 /* NFC 子系统是否已初始化成功(芯片在线) */
 bool nfc_is_ready(void);
 
