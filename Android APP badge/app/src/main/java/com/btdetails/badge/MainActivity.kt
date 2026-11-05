@@ -231,9 +231,14 @@ class MainActivity : ComponentActivity() {
     private fun maybeStartBleService() {
         if (!hasStartedService) {
             if (!PermissionManager.hasBlePermissions(this)) return // 权限未就绪，等授权回调后再试
-            hasStartedService = true
-            val bleSvcIntent = Intent(this, BleService::class.java)
-            startForegroundService(bleSvcIntent)
+            // 启动成功才置位：startForegroundService 可能抛 SecurityException /
+            // ForegroundServiceStartNotAllowedException（或返回 null），若先置位会导致本进程内再也不重试。
+            val started = runCatching {
+                startForegroundService(Intent(this, BleService::class.java))
+            }.onFailure {
+                Log.w("MainActivity", "startForegroundService 失败, 等待下次重试", it)
+            }.getOrNull()
+            hasStartedService = started != null
         }
         if (!isBound) {
             isBound = bindService(Intent(this, BleService::class.java),
@@ -248,6 +253,8 @@ class MainActivity : ComponentActivity() {
         }
         override fun onServiceDisconnected(name: ComponentName?) {
             vm?.bleService?.value = null
+            // 服务进程异常终止时允许后续 onResume 重新 startForegroundService
+            hasStartedService = false
         }
     }
 
