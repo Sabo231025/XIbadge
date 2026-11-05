@@ -64,6 +64,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
@@ -132,11 +133,14 @@ fun VoicePageScreen(
                     // 设备扬声器固定 44.1k 立体声: TTS 输出(24k 单声道)必须先重采样,
                     // 否则按 44.1k 播放变调约 1.84 倍。PcmStreamResampler 输出恒为
                     // 4 字节倍数, 同时满足固件下行重组的对齐要求。
-                    val pcm = if (ev.channels == 1) {
-                        ttsResamplers.getOrPut(ev.sampleRate) { PcmStreamResampler(ev.sampleRate) }
-                            .monoToStereo(ev.pcm)
-                    } else ev.pcm
-                    ble?.sendVoicePcm(pcm)
+                    // 重采样逐 chunk 的线性插值 + copyOf 放到 Default 线程, 避免长回复时主线程抖动。
+                    withContext(Dispatchers.Default) {
+                        val pcm = if (ev.channels == 1) {
+                            ttsResamplers.getOrPut(ev.sampleRate) { PcmStreamResampler(ev.sampleRate) }
+                                .monoToStereo(ev.pcm)
+                        } else ev.pcm
+                        ble?.sendVoicePcm(pcm)
+                    }
                 }
                 CloudAiEvent.TtsFinished -> stageHint = null
                 is CloudAiEvent.TtsFailed -> {
