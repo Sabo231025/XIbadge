@@ -139,6 +139,10 @@ idf_component_register(
             "generated/setup_scr_image.c"
             "generated/widgets_init.c"
             "./custom/custom.c"
+            # 汐 Live2D 固件资源 + P0 真机自检页（tools/xi_l2d_render/pack.py 生成）
+            "./assets/xi_idle.c"
+            "./assets/xi_mouth.c"
+            "./xi_l2d_test/xi_l2d_test.c"
             # "./axis/axis.c"
         INCLUDE_DIRS 
             "."
@@ -158,6 +162,8 @@ idf_component_register(
             "./backlight/"
             "./power/"
             "./custom/"
+            "./assets/"
+            "./xi_l2d_test/include/"
             ${CMAKE_CURRENT_LIST_DIR}/generated
             ${CMAKE_CURRENT_LIST_DIR}/generated/guider_fonts  # 页面头文件路径
             ${CMAKE_CURRENT_LIST_DIR}/generated/images # 图片头文件路径

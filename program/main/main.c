@@ -35,6 +35,7 @@
 #include "nfc_action.h"
 #include "gif_wallpaper.h"
 #include "power.h"
+#include "xi_l2d_test.h"
 
 /* 1 = 开机打印 LCD 引脚电气自检 + QSPI 回读面板 ID(验证面板是否应答)。
  * 面板活着时 RDDID 会读出真实 ID; 全 00/全 FF = 面板没在响应。 */
@@ -157,6 +158,7 @@ static void ui_init_async_cb(void *arg)
     ui_setup_wizard_maybe_show(); /* 首次配置向导(WiFi+时间+配对) */
     voice_capture_set_state_cb(ui_voice_set_state);  /* 语音状态驱动浮层 */
     app_img_change();
+    xi_l2d_test_open();  /* P0 自检页: 待机+嘴型 12.5fps 直刷，串口打印耗时/堆 */
 }
 
 
