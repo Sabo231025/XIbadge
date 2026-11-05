@@ -261,11 +261,14 @@ fun ImagePage(
                             c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' ||
                             c == '-' || c == '_' || c == '.'
                         }
-                        name = (clean.take(BleProtocol.FILENAME_MAX - 4) + ".jpg")
-                            .take(BleProtocol.FILENAME_MAX)
+                        /* 只保留"基础名"再统一补 .jpg: 旧实现每次输入都追加, 输入 a.jpg 会变成
+                         * a.jpg.jpg, 删空则得到以 '.' 开头的非法名 .jpg。substringBeforeLast
+                         * 会剥掉用户自己输入的扩展名; 基础名为空时保持空串, 由发送侧明确报错。 */
+                        val base = clean.substringBeforeLast('.').take(BleProtocol.FILENAME_MAX - 4)
+                        name = if (base.isEmpty()) "" else "$base.jpg"
                         vm.selectedImageName.value = name
                     },
-                    label = { Text("存储文件名（≤23 ASCII 字符）", fontSize = 13.sp) },
+                    label = { Text("存储文件名（≤${BleProtocol.FILENAME_MAX} ASCII 字符，自动补 .jpg）", fontSize = 13.sp) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -411,7 +414,7 @@ fun ImagePage(
                         }
                     }
                 },
-                enabled = state is BleState.Connected && img != null,
+                enabled = state is BleState.Connected && img != null && name.isNotBlank(),
                 modifier = Modifier.fillMaxWidth().height(56.dp),
                 colors = ButtonDefaults.elevatedButtonColors(
                     containerColor = MaterialTheme.colorScheme.primary,

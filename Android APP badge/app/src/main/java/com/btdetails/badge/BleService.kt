@@ -1321,6 +1321,13 @@ scope.cancel()
      */
     fun sendImage(filename: String, imageData: ByteArray) {
         val safeFilename = filename.take(BleProtocol.FILENAME_MAX)
+        /* 发送侧兜底校验: 非法名(空串/以 '.' 开头/含空格等)固件 img_filename_valid() 会直接拒绝,
+         * 但回调只给"传输失败", 用户无从判断是名字问题。这里提前失败并给出明确原因。 */
+        if (!BleProtocol.isFilenameSafe(safeFilename)) {
+            _transferState.value = TransferState.Failed(
+                safeFilename, "文件名非法: ${safeFilename.ifBlank { "(空)" }} (仅允许字母/数字/_/-/. 且不能以 . 开头)")
+            return
+        }
         val g = gatt; val ch = charWrite
         if (g == null || ch == null) {
             _transferState.value = TransferState.Failed(safeFilename, "BLE 未连接")
