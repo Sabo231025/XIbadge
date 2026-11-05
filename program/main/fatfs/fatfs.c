@@ -721,6 +721,20 @@ esp_err_t fatfs_get_space(uint64_t *total_bytes, uint64_t *free_bytes)
     DWORD fre_clust = 0;
     /* "0:" 对应 esp_vfs_fat 注册的第一个卷(SD 卡) */
     FRESULT res = f_getfree("0:", &fre_clust, &fs);
+    /* P3-47: fs 指向 FatFs 内部卷对象, 解锁后 sd_monitor 可能 umount 释放它;
+     * 必须在锁内把用到的字段拷贝到局部变量, 之后不再解引用 fs。 */
+    uint32_t csize = 0;
+    uint32_t n_fatent = 0;
+#if FF_MAX_SS != FF_MIN_SS
+    uint32_t ssize = 0;
+#endif
+    if (res == FR_OK && fs != NULL) {
+        csize = fs->csize;
+        n_fatent = fs->n_fatent;
+#if FF_MAX_SS != FF_MIN_SS
+        ssize = fs->ssize;
+#endif
+    }
     fatfs_unlock();
 
     if (res != FR_OK || fs == NULL) {
@@ -728,12 +742,12 @@ esp_err_t fatfs_get_space(uint64_t *total_bytes, uint64_t *free_bytes)
     }
 
 #if FF_MAX_SS != FF_MIN_SS
-    uint32_t sector_size = fs->ssize;       /* 可变扇区大小 */
+    uint32_t sector_size = ssize;           /* 可变扇区大小(锁内已拷贝) */
 #else
     uint32_t sector_size = FF_MIN_SS;       /* 固定扇区大小(通常 512) */
 #endif
-    uint32_t cluster_size = fs->csize * sector_size;
-    uint64_t total = (uint64_t)(fs->n_fatent - 2) * cluster_size;
+    uint32_t cluster_size = csize * sector_size;
+    uint64_t total = (uint64_t)(n_fatent - 2) * cluster_size;
     uint64_t freeb = (uint64_t)fre_clust * cluster_size;
 
     *total_bytes = total;
