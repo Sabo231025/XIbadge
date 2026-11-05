@@ -28,7 +28,6 @@
 #include "gui_guider.h"
 #include "gpio.h"       /* LCD_WID, LCD_HIGH */
 #include "fatfs.h"      /* fatfs_lock/unlock (SD 卡互斥) */
-#include "power.h"      /* power_busy_lock/unlock */
 #include "pages.h"      /* ui_status_bar_set_visible */
 
 #include "esp_heap_caps.h"
@@ -241,7 +240,6 @@ static bool stop_locked(void)
     memset(&s_dsc, 0, sizeof(s_dsc));        /* magic 归零, 防止被误判为有效图源 */
     s_path[0] = '\0';
 
-    power_busy_unlock();                     /* 与 show 里的 lock 配对 */
     return true;
 }
 
@@ -443,8 +441,9 @@ esp_err_t gif_wallpaper_show(const char *path)
     s_gif   = obj;
     snprintf(s_path, sizeof(s_path), "%s", path);
 
-    /* 播放期间禁止闲置自动深睡; 锁自带 10 分钟僵死保护, 循环 GIF 也不会锁死 */
-    power_busy_lock();
+    /* P2-37 之后 GIF 壁纸会长期保持(直到再次刷卡/手动换壁纸/睡眠), 因此不再持
+     * power_busy 锁: 否则闲置自动睡眠会一直被压到 10 分钟的僵死保护才生效。
+     * 加载期短、且睡眠本身就是允许的停止点, 不需要用忙碌锁兜底。 */
 
     ESP_LOGI(TAG, "GIF 独立展示已显示: %s (%dx%d, scale=none, %u 字节, 长按切换UI)",
              path, w, h, (unsigned)size);

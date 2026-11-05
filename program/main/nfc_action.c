@@ -1347,8 +1347,11 @@ typedef struct {
 static void chain_cancel_pending(const char *why);
 
 /* ---- 取消当前刷卡动作 ----
- * 需求: 卡片贴上即触发(短贴也算), 触发后要能在动作播完之前把它掐掉,
- *       否则"贴一下就跑"的场景下 GIF/视频/音频会一直放到结束。
+ * 第二十一节起: 卡离场不再调用本函数(媒体自然播完, 壁纸保持)。
+ * 只有三类显式取消点会走到这里:
+ *   1) 再次刷卡触发新动作 (nfc_card_handler 开头)
+ *   2) 用户手动切换/停止壁纸 (相册应用、首页滑动、停止动态壁纸、APP 换图)
+ *   3) 关机/进入睡眠 (power_enter_deep_sleep 内的停播放步骤)
  * 三路并行收尾, 顺序按"先停显示、再停声音"排列:
  *   - 视频: 裸 blit 链路(lcd_blit_rgb565), 由 video_play_stop() 置中止标志
  *   - GIF : LVGL 对象, gif_wallpaper_stop() 内部持锁删除并恢复 image_img_1
@@ -1759,7 +1762,8 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
          * 1.5s 后误触"长贴彩蛋"蜂鸣(用户听到的刷卡"滴")。 */
         /* 用户需求: 只要"短贴", 去掉"卡片停留 stay_ms 后触发彩蛋(jump_img)"机制。
          * 保留定时器对象与 stay_ms/jump_img 的解析(不破坏已有 nfc_map.txt 格式),
-         * 但不再启动定时器 —— 刷卡即触发, 卡移走即停止, 不区分长按短按。 */
+         * 但不再启动定时器 —— 刷卡即触发, 不区分长按短按; 卡移走也不撤销(见
+         * nfc_action_on_card_leave), 画面与音视频保持到自然结束或显式取消。 */
         /* xTimerStart(s_stay_timer, 0); */
     }
 
@@ -1896,6 +1900,11 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
 
     /* --- 锁外: NDEF 副作用 → 打卡日志 → 规则副作用 --- */
 
+    /* 新刷卡 = 新动作, 立即接管: 先停掉上一次刷卡触发的视频/GIF/音频,
+     * 避免旧音频还在队列里把新动作的响应拖后。这是 P2-37 之后保留的
+     * "主动覆盖"入口之一(另外两处: 手动换壁纸、关机/睡眠)。 */
+    nfc_action_cancel_current();
+
     /* NDEF 内容触发 (先执行) */
     apply_ndef_side_effects(&ndef);
 
@@ -1940,12 +1949,12 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
     }
 }
 
-/* P2-37: 卡片离场回调 —— 由 nfc 轮询任务在"连续丢帧判定真离场"时调用。
- * 1) 冻结 N1 的在场时长: 离场后 s_last_card_in_ms 归零, 避免
- *    nfc_action_last_stay_ms() 在无卡状态下继续无限增长;
- * 2) 停掉本次刷卡触发的视频/GIF/音频, 实现"卡拿开就停"。
- * 运行在 NFC 检测任务上下文: 三个停止函数均幂等, 最长一处等视频任务退出(≤1s),
- * 期间暂停轮询是可接受的(卡已不在场)。 */
+/* P2-37(降级): 卡片离场回调 —— 由 nfc 轮询任务在"连续丢帧判定真离场"时调用。
+ * 旧实现会在这里 nfc_action_cancel_current(), 导致"卡一拿开 GIF/音频立即被掐"。
+ * 现按用户要求改为"只记录状态, 不撤销":
+ *   1) 冻结 N1 在场时长(s_last_card_in_ms 归零), 供 nfc_action_last_stay_ms() 使用;
+ *   2) 不打日志以外的副作用 —— 壁纸保持、音频/视频自然播完。
+ * 撤销责任改由: 再次刷卡(nfc_card_handler 开头) / 手动切换壁纸 / 关机与睡眠承担。 */
 static void nfc_action_on_card_leave(void)
 {
     uint32_t now = (uint32_t)esp_log_timestamp();
@@ -1954,8 +1963,9 @@ static void nfc_action_on_card_leave(void)
         s_last_stay_accum_ms = (now - s_last_card_in_ms) + s_last_stay_accum_ms;
         s_last_card_in_ms = 0;
     }
+    uint32_t stay = s_last_stay_accum_ms;
     action_unlock();
-    nfc_action_cancel_current();
+    ESP_LOGI(TAG, "卡片已离场: 在场累计=%lu ms (仅记录状态, 不撤销媒体)", (unsigned long)stay);
 }
 
 /* ---------------- 对外 API ---------------- */
@@ -2001,7 +2011,7 @@ void nfc_action_init(void)
     }
 
     nfc_set_card_callback(nfc_card_handler);
-    nfc_set_card_leave_callback(nfc_action_on_card_leave);   /* P2-37: 卡移走即停止 */
+    nfc_set_card_leave_callback(nfc_action_on_card_leave);   /* P2-37: 仅记录在场时长, 不撤销媒体 */
     nfc_start_task();
 }
 

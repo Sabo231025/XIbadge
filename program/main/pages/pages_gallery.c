@@ -1000,6 +1000,10 @@ void app_gallery_apply(void)
         return;
     }
 
+    /* 手动换壁纸 = 显式取消点: 停掉上一次刷卡动作的媒体, 再覆盖壁纸。
+     * (LVGL 锁是递归锁, 本线程持有锁时 gif_wallpaper_stop 仍可进入) */
+    nfc_action_cancel_current();
+
     nvs_change_img(gallery_selected);
     app_img_change();
     app_gallery_close();

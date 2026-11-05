@@ -1825,6 +1825,10 @@ static void home_wp_job_exec(void *arg)
     int dir = j->dir;
     free(j);
 
+    /* 手动滑动换壁纸 = 显式取消点: 停掉上一次刷卡动作的媒体(含音频/视频)。
+     * 在 worker 线程调用, 下面的 GIF 重试逻辑继续保证覆盖层确实被拆除。 */
+    nfc_action_cancel_current();
+
     if (gif_wallpaper_is_active()) {
         /* GIF 帧解码跑在 LVGL 线程里会长期持有 LVGL 锁, gif_wallpaper_stop
          * 单次尝试(300ms 超时)经常拿不到锁而"放弃拆除" —— 此前不重试,

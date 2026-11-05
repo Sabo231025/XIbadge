@@ -64,7 +64,8 @@ void nfc_set_card_callback(void (*cb)(const uint8_t *uid, uint8_t uid_len));
  *
  * 轮询任务在“曾经在场”的卡连续多次读不到(≈300ms)后判定为真实移走,
  * 并调用一次回调; 仅 PN532 偶发丢帧(同一张静置卡)不会触发。
- * 回调运行在 NFC 检测任务上下文, 应尽量短(停止媒体可接受 ≤1s)。
+ * 回调运行在 NFC 检测任务上下文, 必须短且无副作用(当前实现只累计在场时长并打日志,
+ * 媒体由自然播完或显式取消点收尾)。
  */
 void nfc_set_card_leave_callback(void (*cb)(void));
 

@@ -594,6 +594,8 @@ static void img_apply_stored_file(const char *fn)
 {
     const char *dot = strrchr(fn, '.');
     if (dot != NULL && (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0)) {
+        /* APP 手动换壁纸 = 显式取消点, 与相册/首页滑动同语义 */
+        nfc_action_cancel_current();
         nvs_change_img((char *)fn);
         app_img_change();
     } else if (dot != NULL && strcasecmp(dot, ".gif") == 0) {
@@ -2973,6 +2975,8 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     ESP_LOGE(CONN_TAG, "编辑包文件名非法: %s", imgName);
                     break;
                 } else if(type == IMG_TYPE_SWITCH){
+                    /* APP 手动切换壁纸 = 显式取消点 */
+                    nfc_action_cancel_current();
                     nvs_change_img(imgName);
                     app_img_change();
                 }else if(type == IMG_TYPE_DELETE){
