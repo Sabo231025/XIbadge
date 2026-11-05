@@ -25,6 +25,7 @@ import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.BluetoothDisabled
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.HorizontalDivider
@@ -274,7 +275,8 @@ fun BottomNav(
         listOf(
             Triple(Icons.Outlined.Image, "图片", 0),
             Triple(Icons.AutoMirrored.Outlined.Chat, "语音", 1),
-            Triple(Icons.Outlined.Settings, "设置", 2),
+            Triple(Icons.Outlined.AutoAwesome, "AI", 2),
+            Triple(Icons.Outlined.Settings, "设置", 3),
         ).forEach { (icon, label, i) ->
             NavigationBarItem(
                 selected = idx == i,
@@ -307,7 +309,8 @@ fun SideNav(
         listOf(
             Triple(Icons.Outlined.Image, "图片", 0),
             Triple(Icons.AutoMirrored.Outlined.Chat, "语音", 1),
-            Triple(Icons.Outlined.Settings, "设置", 2),
+            Triple(Icons.Outlined.AutoAwesome, "AI", 2),
+            Triple(Icons.Outlined.Settings, "设置", 3),
         ).forEach { (icon, label, i) ->
             NavigationRailItem(
                 selected = idx == i,

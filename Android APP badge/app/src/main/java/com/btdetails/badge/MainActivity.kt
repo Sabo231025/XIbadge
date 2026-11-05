@@ -61,6 +61,7 @@ import com.btdetails.badge.settings.SettingsPageScreen
 import com.btdetails.badge.ui.components.BleStatusBar
 import com.btdetails.badge.ui.components.BottomNav
 import com.btdetails.badge.ui.components.SideNav
+import com.btdetails.badge.ui.AiChatPageScreen
 import com.btdetails.badge.ui.theme.BadgeRadius
 import com.btdetails.badge.ui.theme.BadgeTheme
 import com.btdetails.badge.ui.theme.ThemeMode
@@ -121,10 +122,10 @@ class BadgeViewModel : ViewModel() {
     /** P2-14: 通知同步级别（默认仅标题），与通知监听服务共用同一 DataStore key */
     val settingsNotifySyncLevel = mutableStateOf(NotifySyncLevel.DEFAULT)
 
-    /** 当前底部 Tab：0 图片 / 1 语音 / 2 设置 */
+    /** 当前底部 Tab：0 图片 / 1 语音 / 2 AI / 3 设置 */
     private val _tabIndex = MutableStateFlow(0)
     val tabIndex: StateFlow<Int> = _tabIndex.asStateFlow()
-    fun switchTab(i: Int) { _tabIndex.value = i.coerceIn(0, 2) }
+    fun switchTab(i: Int) { _tabIndex.value = i.coerceIn(0, 3) }
 
     val selectedImage = MutableStateFlow<Uri?>(null)
     val selectedImageName = MutableStateFlow("badge.jpg")
@@ -381,6 +382,7 @@ class MainActivity : ComponentActivity() {
                                         when (idx) {
                                             0 -> "page_image"
                                             1 -> "page_voice"
+                                            2 -> "page_ai"
                                             else -> "page_settings"
                                         }
                                     )
@@ -388,7 +390,8 @@ class MainActivity : ComponentActivity() {
                                     when (idx) {
                                         0 -> ImagePage(vm = vm, permissions = permissions, modifier = Modifier.fillMaxSize())
                                         1 -> VoicePageScreen(vm = vm, modifier = Modifier.fillMaxSize())
-                                        2 -> SettingsPageScreen(vm = vm,
+                                        2 -> AiChatPageScreen(modifier = Modifier.fillMaxSize())
+                                        3 -> SettingsPageScreen(vm = vm,
                                             permissions = permissions, modifier = Modifier.fillMaxSize())
                                     }
                                 }
