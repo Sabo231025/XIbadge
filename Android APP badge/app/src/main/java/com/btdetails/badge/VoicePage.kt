@@ -188,6 +188,12 @@ fun VoicePageScreen(
             confirmButton = {
                 TextButton(onClick = {
                     if (input.isBlank()) return@TextButton
+                    // P3-05: 文本朗读最终是把 TTS PCM 推给设备, 未连接时会静默丢包,
+                    // 因此入口先拦一下, 给出明确提示而不是"AI 在思考但没声音"。
+                    if (bleState !is BleState.Connected) {
+                        vm.toast("请先连接吧唧设备")
+                        return@TextButton
+                    }
                     textDialog = false
                     logs.add(ChatLog.User(nextChatLogId(), "【文本】$input"))
                     userLoggedThisTurn = true   // 已入列, AllDone 不再重复添加
