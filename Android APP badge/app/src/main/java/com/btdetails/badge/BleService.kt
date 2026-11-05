@@ -316,6 +316,8 @@ class BleService : Service() {
     // Phase 2 NFC 编辑服务 (0x1200): 文件读写 + UID 捕获
     private var charFileRead: BluetoothGattCharacteristic? = null
     private var charFileWrite: BluetoothGattCharacteristic? = null
+    // v1.5 按 UID 执行规则
+    private var charExecUid: BluetoothGattCharacteristic? = null
     // v1.2 新增（OTA 已于 2026-11-04 下线，相关特征字段已删除）
     private var charConfigWrite: BluetoothGattCharacteristic? = null
 
@@ -361,6 +363,17 @@ class BleService : Service() {
      */
     private val _nfcCapturedUid = MutableStateFlow<String?>(null)
     val nfcCapturedUid: StateFlow<String?> = _nfcCapturedUid.asStateFlow()
+
+    /**
+     * 0x1204 exec_uid 结果：success = **已命中并开始执行**（不等于已执行完，长 CHAIN 会继续跑）；
+     * failure = 携带固件错误码文案（12 未命中 / 13 UID 非法）或本地校验/下发失败。
+     * 每次 execNfcUid() 前置 null。
+     */
+    private val _nfcExecResult = MutableStateFlow<Result<Unit>?>(null)
+    val nfcExecResult: StateFlow<Result<Unit>?> = _nfcExecResult.asStateFlow()
+
+    /** exec_uid 是否有请求在等 [0xFD, code]（该包与读写结果共用 0x1201 通道，靠它归位） */
+    private val nfcExecPending = AtomicBoolean(false)
 
     /** 0x1201 file_read 分片重组缓冲：按调用前 reset → append(piece) → EOF/错误 流程使用 */
     private var nfcReadBuffer: ByteArrayOutputStream? = null
@@ -804,6 +817,7 @@ class BleService : Service() {
                 charCaptureUid = it.getCharacteristic(BleProtocol.CHAR_CAPTURE_UID)
                 charFileRead = it.getCharacteristic(BleProtocol.CHAR_FILE_READ)
                 charFileWrite = it.getCharacteristic(BleProtocol.CHAR_FILE_WRITE)
+                charExecUid = it.getCharacteristic(BleProtocol.CHAR_EXEC_UID)
             }
             // === v1.2 新增：设备配置（OTA 服务已于 2026-11-04 下线） ===
             g.getService(BleProtocol.SERVICE_CONFIG)?.let {
@@ -964,6 +978,17 @@ class BleService : Service() {
                 val status = data[1].toInt() and 0xFF
                 val msg = svc.nfcStatusString(status)
                 Log.i(TAG, "NFC file_read status: 0xFD $msg")
+                /* v1.5 exec_uid: 结果复用同一 [0xFD][code] 通道，有挂起执行时优先归还，
+                 * 否则会被下面的读写结果分支当作"意外状态"污染 _nfcReadResult。 */
+                if (svc.nfcExecPending.get()) {
+                    svc.nfcExecPending.set(false)
+                    svc._nfcExecResult.value = if (status == 0) {
+                        Result.success(Unit)
+                    } else {
+                        Result.failure(IllegalStateException(svc.nfcExecStatusText(status)))
+                    }
+                    return
+                }
                 /* v1.4 分片会话: 所有状态(含成功)都交给发送协程统一处理,
                  * 因为 seq/错误的判定与"从 seq=0 重发"只发生在发送侧。
                  * 不能写进 _nfcWriteResult, 否则 UI 会先看到中间态失败。 */
@@ -1228,7 +1253,7 @@ class BleService : Service() {
         charWifiCfg = null; charTimeSync = null; charDevInfo = null
         charVoiceTx = null; charVoiceRx = null; charNotifyText = null
         charNotifyAck = null; charCaptureUid = null
-        charFileRead = null; charFileWrite = null
+        charFileRead = null; charFileWrite = null; charExecUid = null
         charConfigWrite = null
         _capabilities.value = emptySet()
         negotiatedMtu = 23             // 链路已断, 协商结果作废; 否则新连接 MTU 回调丢失时会沿用旧大值发包
@@ -1305,7 +1330,7 @@ class BleService : Service() {
         charWifiCfg = null; charTimeSync = null; charDevInfo = null
         charVoiceTx = null; charVoiceRx = null; charNotifyText = null
         charNotifyAck = null; charCaptureUid = null
-        charFileRead = null; charFileWrite = null
+        charFileRead = null; charFileWrite = null; charExecUid = null
         charConfigWrite = null
         // NFC 编辑器: 断开清理三路结构化结果与缓冲, 避免重连后读到旧值 (与固件 DISCONNECT_EVT 自动 stop_capture 对称)
         abortNfcChunkSession()   // 链路已断, 只唤醒协程退出, 不再写 ABORT
@@ -1314,6 +1339,8 @@ class BleService : Service() {
         _nfcReadResult.value = null
         _nfcWriteResult.value = null
         _nfcCapturedUid.value = null
+        _nfcExecResult.value = null
+        nfcExecPending.set(false)
         if (nfcReadBuffer != null) { try { nfcReadBuffer!!.reset() } finally { nfcReadBuffer = null } } else { nfcReadBuffer = null }
         rssiJob?.cancel()
     }
@@ -1780,6 +1807,58 @@ class BleService : Service() {
             }
         }
         return true
+    }
+
+    /**
+     * 按 UID 执行规则（0x1204 exec_uid，协议 v1.5）。
+     *
+     * 写入值：单卡 `UID`（8/14/20 位 HEX），COMBO `UID1+UID2`，纯 ASCII、无帧头。
+     * 固件查找优先级与真实刷卡一致（COMBO→COUNT→CAROUSEL→RANDOM→WHEN→CHAIN→NORMAL），
+     * 且会先取消当前动作（最新动作接管，会打断正在播放的音频/视频）。
+     * 结果通过 [nfcExecResult] 异步回传；0 仅表示"已触发"。
+     *
+     * @param uidField 规则头部 UID 段（可含 '+'）
+     * @return true=已下发；false=参数非法或服务不可用（原因已写入 [nfcExecResult]）
+     */
+    fun execNfcUid(uidField: String): Boolean {
+        // 先 reset：StateFlow 按相等性合并，同名错误连续两次若不清空就不会触发 UI 回调
+        _nfcExecResult.value = null
+        val payload = BleProtocol.buildExecUidPayloadFromRule(uidField)
+        if (payload == null) {
+            _nfcExecResult.value = Result.failure(
+                IllegalArgumentException("UID 格式非法（应为 8/14/20 位 HEX，COMBO 用 + 连接）")
+            )
+            return false
+        }
+        val g = gatt; val ch = charExecUid
+        if (g == null || ch == null) {
+            Log.w(TAG, "NFC 执行不可用：固件未暴露 0x1204 exec_uid 特征")
+            _nfcExecResult.value = Result.failure(
+                IllegalStateException("当前固件不支持按 UID 执行（需 v1.5 及以上）")
+            )
+            return false
+        }
+        _nfcExecResult.value = null
+        nfcExecPending.set(true)
+        scope.launch(gattDispatcher) {
+            val st = g.safeWrite(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            Log.i(TAG, "NFC exec_uid 请求 st=$st len=${payload.size}")
+            if (st != BluetoothGatt.GATT_SUCCESS) {
+                nfcExecPending.set(false)
+                _nfcExecResult.value = Result.failure(
+                    IllegalStateException("执行命令下发失败 (st=$st)")
+                )
+            }
+        }
+        return true
+    }
+
+    /** 0x1204 exec_uid 的错误码文案（0 表示已触发，不在此列） */
+    private fun nfcExecStatusText(code: Int): String = when (code) {
+        BleProtocolGen.NFCEDIT_ERR_NO_RULE -> "未命中规则，请先刷新规则列表"
+        BleProtocolGen.NFCEDIT_ERR_BAD_UID ->
+            "UID 格式非法（应为 8/14/20 位 HEX，COMBO 用 + 连接）"
+        else -> "执行失败（错误码 $code）"
     }
 
     /**

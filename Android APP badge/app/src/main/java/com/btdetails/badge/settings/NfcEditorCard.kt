@@ -15,8 +15,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.SmartButton
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -65,6 +67,10 @@ internal class NfcEditorState {
     var writeBusy by mutableStateOf(false)
     var lastStatus by mutableStateOf("等待操作")
 
+    // ── v1.5 按 UID 执行规则 ──
+    var execBusy by mutableStateOf(false)
+    var execLineIdx by mutableIntStateOf(-1)   // 正在执行的行号(-1=无)
+
     // ── 快速添加规则表单状态 ──
     var formOpen by mutableStateOf(false)
     var fKind by mutableIntStateOf(0)          // 0普通 1计数 2轮播 3时段
@@ -107,6 +113,8 @@ internal fun NfcEditorCard(
             ?: remember { MutableStateFlow<Result<ByteArray>?>(null) }).collectAsState()
         val nfcWriteResult by (ble?.nfcWriteResult
             ?: remember { MutableStateFlow<Result<Unit>?>(null) }).collectAsState()
+        val nfcExecResult by (ble?.nfcExecResult
+            ?: remember { MutableStateFlow<Result<Unit>?>(null) }).collectAsState()
 
 
 
@@ -148,6 +156,19 @@ internal fun NfcEditorCard(
                 st.lastStatus = "❌ 写入失败: ${it.message}"
             }
         }
+        // v1.5 按 UID 执行 → 等 [0xFD][code]
+        LaunchedEffect(nfcExecResult, st.execBusy) {
+            if (!st.execBusy) return@LaunchedEffect
+            val r = nfcExecResult ?: return@LaunchedEffect
+            st.execBusy = false
+            st.execLineIdx = -1
+            r.onSuccess {
+                // 0 只代表"已命中并开始执行"，长 CHAIN 不会立即结束
+                st.lastStatus = "▶️ 已触发（固件已命中规则并开始执行；长 CHAIN 会继续运行）"
+            }.onFailure {
+                st.lastStatus = "❌ ${it.message ?: "执行失败"}"
+            }
+        }
         /* 超时兜底（P2-04）：以下场景收不到任何回包，原先 busy 永不复位、按钮永久 disabled：
          *  - 抓卡 10s 内没有刷卡；
          *  - 读取空/不存在的 nfc_map.txt（固件只回空包 EOF，原解析在无缓冲时直接忽略）；
@@ -177,12 +198,24 @@ internal fun NfcEditorCard(
                 st.lastStatus = "❌ 写入超时（15 秒未收到固件结果），请重试"
             }
         }
+        // 执行是单次小写入，正常几十毫秒回包；6 秒无回包多为链路/固件异常
+        LaunchedEffect(st.execBusy) {
+            if (!st.execBusy) return@LaunchedEffect
+            delay(6_000)
+            if (st.execBusy) {
+                st.execBusy = false
+                st.execLineIdx = -1
+                st.lastStatus = "❌ 执行超时（6 秒未收到固件结果），请重试"
+            }
+        }
         // 断连时立即解锁三个操作：服务端只复位 NFC 缓冲，不感知 UI 的 busy 状态
         LaunchedEffect(connected) {
             if (!connected) {
                 st.captureBusy = false
                 st.readBusy = false
                 st.writeBusy = false
+                st.execBusy = false
+                st.execLineIdx = -1
                 st.lastStatus = "⚠️ 蓝牙已断开，操作已取消"
             }
         }
@@ -478,10 +511,17 @@ internal fun NfcEditorCard(
         val allNfcLines = st.mapText.lines()
         val ruleEntries = allNfcLines.withIndex().filter { it.value.isNotBlank() }
         Text(
-            "当前规则 (${ruleEntries.size} 条)，点 🗑 删除单条",
+            "当前规则 (${ruleEntries.size} 条)，点 ▶ 执行、点 🗑 删除单条",
             fontSize = 11.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             fontWeight = FontWeight.W600
+        )
+        Text(
+            if (nfcAvailable)
+                "执行等同于在该 UID 上刷一次卡：按固件相同优先级匹配并先取消当前动作；提示「已触发」只代表开始执行"
+            else "未连接设备或固件不支持 NFC 编辑服务，执行按钮不可用",
+            fontSize = 10.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(4.dp))
         if (ruleEntries.isEmpty()) {
@@ -496,6 +536,10 @@ internal fun NfcEditorCard(
                 ruleEntries.forEach { (lineIdx, line) ->
                     val rule = classifyNfcRule(line)
                     val rowErr = remember(line) { validateNfcRuleLine(line) }
+                    // 只有能解析出合法 8/14/20 位 UID（COMBO 为 UID1+UID2）的行才允许执行
+                    val execPayload = remember(line) {
+                        BleProtocol.buildExecUidPayloadFromRule(rule.uid)
+                    }
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(8.dp),
@@ -532,6 +576,38 @@ internal fun NfcEditorCard(
                                         fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
+                                if (rowErr == null && execPayload == null) {
+                                    Text(
+                                        "该行 UID 不是 8/14/20 位十六进制，无法按 UID 执行（可改用刷卡触发）",
+                                        fontSize = 9.sp,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                            // ▶ 执行：一次只发一条，发送期间转圈；失败可再点重试
+                            TextButton(
+                                onClick = {
+                                    if (!nfcAvailable || execPayload == null || st.execBusy) return@TextButton
+                                    st.execBusy = true
+                                    st.execLineIdx = lineIdx
+                                    st.lastStatus = "⏳ 正在触发 ${rule.uid}…"
+                                    // 结果（0/12/13/本地校验失败）统一由 nfcExecResult 回传
+                                    ble?.execNfcUid(rule.uid)
+                                },
+                                enabled = nfcAvailable && execPayload != null && !st.execBusy,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                if (st.execBusy && st.execLineIdx == lineIdx) {
+                                    CircularProgressIndicator(
+                                        Modifier.size(12.dp), strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Icon(Icons.Outlined.PlayArrow, contentDescription = "执行该规则",
+                                        modifier = Modifier.size(14.dp))
+                                }
+                                Spacer(Modifier.width(2.dp))
+                                Text("执行", fontSize = 11.sp, maxLines = 1)
                             }
                             IconButton(
                                 onClick = {

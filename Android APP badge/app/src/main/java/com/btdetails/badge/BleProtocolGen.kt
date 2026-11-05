@@ -7,7 +7,7 @@ import java.util.UUID
 /**
  * 本文件由 tools/gen_ble_protocol.py 从 tools/ble_protocol.json 自动生成。
  * !!! 禁止手动修改 !!! 协议变更请改 ble_protocol.json 后重新生成。
- * 与固件 program/main/ble/include/ble_protocol.h 严格同步 (协议版本: v1.4)。
+ * 与固件 program/main/ble/include/ble_protocol.h 严格同步 (协议版本: v1.5)。
  *
  * 帧构建逻辑(非常量)见 [BleProtocol]。
  */
@@ -39,6 +39,7 @@ object BleProtocolGen {
     val CHAR_NFCEDIT_FILE_READ: UUID = short128(0x1201)
     val CHAR_NFCEDIT_FILE_WRITE: UUID = short128(0x1202)
     val CHAR_NFCEDIT_CAPTURE_UID: UUID = short128(0x1203)
+    val CHAR_NFCEDIT_EXEC_UID: UUID = short128(0x1204)
     val SERVICE_CONFIG: UUID = short128(0x1400)
     val CHAR_CONFIG_WRITE: UUID = short128(0x1401)
     val DESC_CCC: UUID = short128(0x2902)            // CCC 描述符
@@ -109,6 +110,8 @@ object BleProtocolGen {
     const val NFCEDIT_ERR_NO_SESSION: Int = 9  // 无重组会话却收到 seq>0
     const val NFCEDIT_ERR_VER: Int = 10  // 分片版本不支持
     const val NFCEDIT_ERR_OVERFLOW: Int = 11  // 总长/累计长度越界
+    const val NFCEDIT_ERR_NO_RULE: Int = 12  // 未命中任何规则
+    const val NFCEDIT_ERR_BAD_UID: Int = 13  // uid_hex 格式非法
 
     // ================== NFC 0x1202 分片写入 v1 (v1.4) ==================
     const val NFC_CHUNK_MAGIC0: Int = 66   // 'B'
@@ -120,6 +123,11 @@ object BleProtocolGen {
     const val NFC_CHUNK_MAX_TOTAL: Int = 65604
     const val NFC_CHUNK_TIMEOUT_MS: Long = 10000L
     const val BLE_CAP_NFC_CHUNK: Int = 1   // dev_info JSON 'ble_caps' bit0
+
+    // ================== NFC 0x1204 按 UID 执行规则 (v1.5) ==================
+    const val NFC_EXEC_UID_MAX: Int = 20   // 单个 UID 十六进制长度上限
+    const val NFC_EXEC_SEP: Char = '+'   // COMBO 双 UID 分隔符
+    const val NFC_EXEC_PAYLOAD_MAX: Int = 41   // 写入值总长上限
 
     // ================== WiFi 配置 ==================
     const val WIFI_SSID_MAX: Int = 32

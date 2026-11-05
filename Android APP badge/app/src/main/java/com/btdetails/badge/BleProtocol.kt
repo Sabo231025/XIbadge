@@ -29,7 +29,7 @@ object BleProtocol {
      * 真源是 `BleProtocolGen` 头注释与固件 `program/main/ble/include/ble_protocol.h`
      * 的同步关系；升级协议时两处一并更新。
      */
-    const val VERSION: String = "1.4"
+    const val VERSION: String = "1.5"
 
     // ================== 服务/特征 UUID (真源: BleProtocolGen) ==================
     /** 图片传输服务 UUID (16-bit 0x0B00) */
@@ -70,6 +70,8 @@ object BleProtocol {
     val CHAR_FILE_READ:     UUID = BleProtocolGen.CHAR_NFCEDIT_FILE_READ
     val CHAR_FILE_WRITE:    UUID = BleProtocolGen.CHAR_NFCEDIT_FILE_WRITE
     val CHAR_CAPTURE_UID:   UUID = BleProtocolGen.CHAR_NFCEDIT_CAPTURE_UID
+    /** v1.5: 按 UID 执行规则（写入纯 ASCII UID / UID1+UID2） */
+    val CHAR_EXEC_UID:      UUID = BleProtocolGen.CHAR_NFCEDIT_EXEC_UID
 
     // OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），服务与特征定义已删除。
 
@@ -320,6 +322,54 @@ object BleProtocol {
         return name.all {
             it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' ||
             it == '.' || it == '_' || it == '-'
+        }
+    }
+
+    // ==================== NFC 0x1204 exec_uid（协议 v1.5） ====================
+
+    /**
+     * exec_uid 允许的单段 UID 十六进制长度：4/7/10 字节 UID → 8/14/20 位。
+     * 上界与 [BleProtocolGen.NFC_EXEC_UID_MAX] 对齐；8/14 为 ISO14443 常见 4/7 字节 UID。
+     */
+    private val EXEC_UID_HEX_LENGTHS = intArrayOf(8, 14, 20)
+
+    /** 单段 UID 是否为合法的 8/14/20 位十六进制（大小写均可） */
+    fun isExecUid(hex: String): Boolean =
+        hex.length in EXEC_UID_HEX_LENGTHS &&
+            hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+    /**
+     * 构造 0x1204 exec_uid 的写入值（**纯 ASCII，无帧头/长度/flags**）。
+     *
+     * @param uid1 单卡 UID，或 COMBO 的第一段
+     * @param uid2 COMBO 第二段；null 表示单卡
+     * @return 合法时返回 ASCII 字节；非十六进制、长度不在 8/14/20、总长超
+     *         [BleProtocolGen.NFC_EXEC_PAYLOAD_MAX] 或空串时返回 null（固件回 13 BAD_UID 的本地前置拦截）
+     */
+    fun buildExecUidPayload(uid1: String, uid2: String? = null): ByteArray? {
+        val a = uid1.trim()
+        if (a.isEmpty() || !isExecUid(a)) return null
+        val text = if (uid2 == null) {
+            a
+        } else {
+            val b = uid2.trim()
+            if (b.isEmpty() || !isExecUid(b)) return null
+            "$a${BleProtocolGen.NFC_EXEC_SEP}$b"
+        }
+        if (text.length > BleProtocolGen.NFC_EXEC_PAYLOAD_MAX) return null
+        return text.toByteArray(Charsets.US_ASCII)
+    }
+
+    /**
+     * 从规则头部 UID 段构造 exec 载荷：支持单卡 `UID` 与 COMBO `UID1+UID2`
+     * （与 nfc_map.txt 中 COMBO 规则的头部写法一致）。非法返回 null。
+     */
+    fun buildExecUidPayloadFromRule(uidField: String): ByteArray? {
+        val parts = uidField.trim().split(BleProtocolGen.NFC_EXEC_SEP)
+        return when (parts.size) {
+            1 -> buildExecUidPayload(parts[0])
+            2 -> buildExecUidPayload(parts[0], parts[1])
+            else -> null
         }
     }
 
