@@ -105,11 +105,14 @@ object ImageProcessor {
         }
     }
 
-    /** 将任意文件名转换为安全的 23 字节以内 ASCII 文件名 (.jpg) */
+    /** 将任意文件名转换为不超过 FILENAME_MAX 字节的安全 ASCII 文件名 (.jpg) */
     fun safeJpegName(originalName: String, index: Int): String {
+        // 后缀长度随序号位数变化, 先算后缀再截基础名, 避免总长超过 22 字节导致
+        // 下游 `take(FILENAME_MAX)` 把 ".jpg" 截掉 (固件按扩展名判类型会拒绝)。
+        val suffix = "_${index and 0xFFFF}.jpg"
         val clean = originalName.filter { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' || it == '-' || it == '_' }
             .ifBlank { "img" }
-            .take(BleProtocol.FILENAME_MAX - 4)
-        return "${clean}_${index and 0xFFFF}.jpg"
+            .take((BleProtocol.FILENAME_MAX - suffix.length).coerceAtLeast(1))
+        return clean + suffix
     }
 }
