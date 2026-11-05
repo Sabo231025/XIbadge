@@ -205,22 +205,26 @@ int nfc_read_response(uint8_t *buf, size_t maxlen)
         /* 响应帧: 00 00 FF, LEN>0 */
         if (full[1] == 0x00 && full[2] == 0x00 && full[3] == 0xFF && full[4] > 0) {
             uint8_t len = full[4];
-            /* P3-42: 校验 LCS 与 DCS, 避免把噪声帧/错位帧当成有效响应解析。
-             * PN532 帧: [00 00 FF][LEN][LCS][TFI..data..DCS][00], LEN+LCS 为 0,
-             * 且 TFI 到 DCS 的累加和为 0。 */
+            /* 校验 LCS 与 DCS, 避免把噪声帧/错位帧当成有效响应解析。
+             * PN532 帧: [00 00 FF][LEN][LCS][TFI..data][DCS][00]。LEN **不含 DCS**,
+             * 只统计 TFI 到最后一个数据字节(与 nfc_write_command() 的
+             * len_field = TFI + cmd 口径一致)。因此 DCS 下标 = 6 + LEN。
+             * (原实现写成 5 + LEN, 把最后一个数据字节当成 DCS, 求和区间也少了
+             *  DCS 本身 → 所有合法帧必然校验失败, 2026-11-05 修正。) */
             if ((uint8_t)(len + full[5]) != 0) {
                 ESP_LOGW(TAG, "PN532 响应 LCS 校验失败: LEN=%u LCS=0x%02X", len, full[5]);
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
-            uint8_t dcs_pos = (uint8_t)(5 + len);
+            uint8_t dcs_pos = (uint8_t)(6 + len);
             if (dcs_pos < sizeof(full)) {
                 uint8_t sum = 0;
                 for (uint8_t i = 6; i <= dcs_pos; i++) {
                     sum += full[i];
                 }
                 if (sum != 0) {
-                    ESP_LOGW(TAG, "PN532 响应 DCS 校验失败: LEN=%u DCS=0x%02X", len, full[dcs_pos]);
+                    ESP_LOGW(TAG, "PN532 响应 DCS 校验失败: LEN=%u DCS=0x%02X 累加和=0x%02X",
+                             len, full[dcs_pos], sum);
                     vTaskDelay(pdMS_TO_TICKS(20));
                     continue;
                 }
