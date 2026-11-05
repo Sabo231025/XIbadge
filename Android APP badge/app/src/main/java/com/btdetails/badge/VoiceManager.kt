@@ -40,6 +40,8 @@ class VoiceManager {
     @Volatile private var queuedBytes: Int = 0
     private val queuedLock = Any()
     @Volatile private var isPlaying = false
+    /** 串行化 AudioTrack 的创建/销毁：BLE 回调线程与录音线程可能并发调用 feedUplinkPcm */
+    private val playLock = Any()
 
     fun startRecording() {
         if (isRecording) return
@@ -128,59 +130,75 @@ class VoiceManager {
     }
 
     private fun ensurePlaybackStarted() {
-        if (isPlaying && playJob?.isActive == true) return
-        val sr = BleProtocol.VOICE_UPLINK_SR // 16000
-        val chConfig = AudioFormat.CHANNEL_OUT_MONO
-        val fmt = AudioFormat.ENCODING_PCM_16BIT
-        val minBuf = AudioTrack.getMinBufferSize(sr, chConfig, fmt).coerceAtLeast(8192)
-        val bufferSize = max(minBuf, sr * 2 * 2 / 10)  // 100ms 缓冲
-        try {
-            val track = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        android.media.AudioAttributes.Builder()
-                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build())
-                    .setAudioFormat(AudioFormat.Builder()
-                        .setEncoding(fmt).setSampleRate(sr).setChannelMask(chConfig).build())
-                    .setBufferSizeInBytes(bufferSize)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
-            track.play()
-            audioTrack = track
-            isPlaying = true
-            playJob = scope.launch {
-                /* 带超时的 poll 替代阻塞 take(): take() 不响应 job.cancel(),
-                 * stopPlayback 后协程会永久挂在 take() 上成为"僵尸消费者",
-                 * 下次播放时与新 playJob 抢队列导致随机丢块。 */
-                while (isPlaying && audioTrack === track) {
-                    val chunk = playBuffer.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS)
-                        ?: continue
-                    synchronized(queuedLock) {
-                        queuedBytes = (queuedBytes - chunk.size).coerceAtLeast(0)
+        // 状态判断与 AudioTrack 创建必须原子, 否则并发调用会创建两个 track 并互相覆盖引用,
+        // 前一个失去引用后无法 release, 造成 native 资源泄漏。
+        synchronized(playLock) {
+            if (isPlaying && playJob?.isActive == true) return
+            val sr = BleProtocol.VOICE_UPLINK_SR // 16000
+            val chConfig = AudioFormat.CHANNEL_OUT_MONO
+            val fmt = AudioFormat.ENCODING_PCM_16BIT
+            val minBuf = AudioTrack.getMinBufferSize(sr, chConfig, fmt).coerceAtLeast(8192)
+            val bufferSize = max(minBuf, sr * 2 * 2 / 10)  // 100ms 缓冲
+            var created: AudioTrack? = null
+            try {
+                val track = AudioTrack.Builder()
+                        .setAudioAttributes(
+                            android.media.AudioAttributes.Builder()
+                                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build())
+                        .setAudioFormat(AudioFormat.Builder()
+                            .setEncoding(fmt).setSampleRate(sr).setChannelMask(chConfig).build())
+                        .setBufferSizeInBytes(bufferSize)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                created = track
+                track.play()
+                audioTrack = track
+                isPlaying = true
+                playJob = scope.launch {
+                    /* 带超时的 poll 替代阻塞 take(): take() 不响应 job.cancel(),
+                     * stopPlayback 后协程会永久挂在 take() 上成为"僵尸消费者",
+                     * 下次播放时与新 playJob 抢队列导致随机丢块。 */
+                    while (isPlaying && audioTrack === track) {
+                        val chunk = playBuffer.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            ?: continue
+                        synchronized(queuedLock) {
+                            queuedBytes = (queuedBytes - chunk.size).coerceAtLeast(0)
+                        }
+                        if (audioTrack !== track) break   // 已被 stopPlayback 释放
+                        /* 上面的引用检查与 write 之间, stopPlayback 可能在另一线程 release,
+                         * write 会抛 IllegalStateException; 协程无异常处理器 → 进程崩溃。
+                         * 这里兜底并退出循环。 */
+                        val n = runCatching { track.write(chunk, 0, chunk.size) }.getOrDefault(-1)
+                        if (n < 0) break
                     }
-                    if (audioTrack !== track) break   // 已被 stopPlayback 释放
-                    track.write(chunk, 0, chunk.size)
                 }
+            } catch (t: Throwable) {
+                isPlaying = false
+                audioTrack = null
+                // 原实现只置 isPlaying=false, 已创建的 track 没有引用入口 → AudioTrack 泄漏
+                runCatching { created?.release() }
             }
-        } catch (t: Throwable) {
-            isPlaying = false
         }
     }
 
     fun stopPlayback() {
-        isPlaying = false
-        playJob?.cancel()
-        playJob = null
+        val track: AudioTrack?
+        synchronized(playLock) {
+            isPlaying = false
+            playJob?.cancel()
+            playJob = null
+            track = audioTrack
+            audioTrack = null
+        }
         synchronized(queuedLock) {
             playBuffer.clear()
             queuedBytes = 0
         }
-        runCatching {
-            audioTrack?.stop()
-            audioTrack?.release()
-        }
-        audioTrack = null
+        // 释放放在锁外: 已取消的写循环靠 runCatching 兜底, 不阻塞并发 feedUplinkPcm
+        runCatching { track?.stop() }
+        runCatching { track?.release() }
     }
 
     fun release() {
