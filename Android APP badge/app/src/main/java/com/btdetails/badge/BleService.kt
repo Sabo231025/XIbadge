@@ -1196,6 +1196,7 @@ scope.cancel()
         charFileRead = null; charFileWrite = null
         charConfigWrite = null
         _capabilities.value = emptySet()
+        negotiatedMtu = 23             // 链路已断, 协商结果作废; 否则新连接 MTU 回调丢失时会沿用旧大值发包
         imageResultSupported = false   // 重连后需重新订阅图传结果通知
         voiceRxExpectedTotal = 0
         voiceRxGot = 0
@@ -1273,6 +1274,7 @@ scope.cancel()
         charConfigWrite = null
         // NFC 编辑器: 断开清理三路结构化结果与缓冲, 避免重连后读到旧值 (与固件 DISCONNECT_EVT 自动 stop_capture 对称)
         abortNfcChunkSession()   // 链路已断, 只唤醒协程退出, 不再写 ABORT
+        negotiatedMtu = 23                        // 同 handleUnexpectedDisconnect: 协商结果随连接失效
         bleCaps = -1                              // 能力位随连接失效, 重连后重新读 0x1001
         _nfcReadResult.value = null
         _nfcWriteResult.value = null
@@ -2116,6 +2118,10 @@ scope.cancel()
 
     /** 串行 MTU 协商: 发起 → 等 onMtuChanged → 失败重试一次 */
     private suspend fun BluetoothGatt.negotiateMtu(): Int {
+        /* 进入协商即回到默认 23, 只有 onMtuChanged 确认成功才由回调写入新值。
+         * 否则回调丢失/被 ROM 吞掉时会沿用上一次连接的值, 上层按 512 生成
+         * mtu-2 的有效载荷, 实际链路只有 23 → 全包写失败。 */
+        negotiatedMtu = 23
         for (attempt in 0..1) {
             val d = CompletableDeferred<Int>()
             mtuCb = d
