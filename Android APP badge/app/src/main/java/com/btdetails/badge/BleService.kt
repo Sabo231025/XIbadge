@@ -198,6 +198,22 @@ class BleService : Service() {
         private const val NFC_CHUNK_BUSY_BACKOFF_MS = 1_000L
         /** 会话作废后留给固件回包的静默窗口，避免上一轮的迟到状态被误判为新一轮结果 */
         private const val NFC_CHUNK_RETRY_SETTLE_MS = 80L
+        /** 0x1204 exec_uid 写入等待 onCharacteristicWrite 的上限（超时视为"无回调"，继续等 notify） */
+        private const val NFC_EXEC_WRITE_ACK_MS = 1_000L
+        /** 逐包写入的特征：写日志过密，只在失败时记录（诊断日志降噪） */
+        private val QUIET_WRITE_UUIDS = setOf(
+            BleProtocol.CHAR_IMAGE_WRITE, BleProtocol.CHAR_VOICE_TX
+        )
+
+        /**
+         * 是否需要"清空 GATT 缓存 + 重新发现服务"：
+         * 0x1200 已发现但 0x1204 缺失，且本次连接尚未重试过（防止 refresh/discover 无限循环）。
+         */
+        private fun shouldRefreshGattCache(
+            nfcServiceFound: Boolean,
+            execUidFound: Boolean,
+            alreadyRetried: Boolean
+        ): Boolean = nfcServiceFound && !execUidFound && !alreadyRetried
 
         // APP 侧失败码（<0，不会与固件 NFCEDIT_ERR_* 冲突）
         private const val NFC_LOCAL_ABORT = -1
@@ -277,6 +293,12 @@ class BleService : Service() {
         data: ByteArray,
         writeType: Int
     ): Int = runCatching {
+        /* 诊断日志: 点击执行/订阅/配置写入时, 打印手机栈实际使用的 uuid/instanceId/handle,
+         * 便于与固件串口侧 "gatts_write_attr_perm_check - GATT_WRITE_NOT_PERMIT, handle ..."
+         * 对照, 直接判断是否写到了错误句柄。图传/语音逐包特征不打印(仅失败时由回调记录)。 */
+        if (ch.uuid !in QUIET_WRITE_UUIDS) {
+            Log.i(TAG, "GATT 写请求 ${gattTarget(ch)} writeType=$writeType len=${data.size}")
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             writeCharacteristic(ch, data, writeType)   // API 33+: 返回状态码
         } else {
@@ -458,6 +480,14 @@ class BleService : Service() {
     private var cccWriteCb: CompletableDeferred<Int>? = null
     /** 挂起的 MTU 协商回调（由 [gattCallback.onMtuChanged] 完成） */
     private var mtuCb: CompletableDeferred<Int>? = null
+    /** 挂起的 0x1204 exec_uid 写回调（由 [gattCallback.onCharacteristicWrite] 完成，用于写失败快速反馈） */
+    @Volatile private var execWriteCb: CompletableDeferred<Int>? = null
+
+    /**
+     * 本次连接是否已因"0x1204 缺失"触发过 GATT 缓存刷新。
+     * 每连接只允许一次，避免 refresh/discover 无限循环。
+     */
+    @Volatile private var cacheRefreshRetried = false
 
     /**
      * 固件是否支持图传结果回传（0x0B02 具备 CCC 且订阅成功）。
@@ -704,10 +734,52 @@ class BleService : Service() {
         }
     }
 
+    /** 诊断日志用: 反射读取 GATT 对象的协议栈句柄(公开 API 不暴露, 取不到返回 -1) */
+    private fun handleOf(target: Any): Int = runCatching {
+        target.javaClass.getDeclaredField("mHandle").apply { isAccessible = true }.getInt(target)
+    }.getOrElse { -1 }
+
+    private fun gattTarget(ch: BluetoothGattCharacteristic): String =
+        "uuid=${ch.uuid} iid=${ch.instanceId} handle=${handleOf(ch)}"
+
+    private fun gattTarget(d: BluetoothGattDescriptor): String =
+        "desc=${d.uuid} owner=${d.characteristic?.uuid} handle=${handleOf(d)}"
+
+    /**
+     * 清空手机端 GATT 服务缓存(隐藏 API `BluetoothGatt#refresh`)。
+     *
+     * 固件升级新增特征后句柄布局整体变化, 但 Android 蓝牙栈按 MAC 缓存了上一次的服务表:
+     *  - `getCharacteristic(0x1204)` 返回 null(现场日志 "未暴露 0x1204");
+     *  - CCC/配置写入落到旧句柄, 被固件协议栈在进回调前拒绝
+     *    (串口 "GATT_WRITE_NOT_PERMIT, handle 0060 / 006b")。
+     * refresh 只丢弃缓存, 必须随后重新 `discoverServices()` 才能拿到新表。
+     * 部分 ROM 在非 SDK 接口名单里屏蔽该隐藏方法, 此时返回 false 并交给用户侧重新配对。
+     */
+    private fun BluetoothGatt.refreshGattCache(): Boolean = runCatching {
+        val m = BluetoothGatt::class.java.getDeclaredMethod("refresh")
+        m.isAccessible = true
+        m.invoke(this) as Boolean
+    }.getOrElse {
+        Log.w(TAG, "GATT 缓存刷新不可用: ${it.javaClass.simpleName}: ${it.message}")
+        false
+    }
+
+    /** 服务表刷新后旧 characteristic 对象全部失效, 统一清空等待重新发现 */
+    private fun clearDiscoveredCharacteristics() {
+        charWrite = null; charEdit = null; charMediaCtrl = null
+        charWifiCfg = null; charTimeSync = null; charDevInfo = null
+        charVoiceTx = null; charVoiceRx = null; charNotifyText = null
+        charNotifyAck = null; charCaptureUid = null
+        charFileRead = null; charFileWrite = null; charExecUid = null
+        charConfigWrite = null
+        _capabilities.value = emptySet()
+    }
+
     private fun connectToDevice(device: BluetoothDevice, isReconnect: Boolean = false) {
         _state.value = BleState.Connecting
         if (!isReconnect) reconnectCount.set(0)   /* 仅新扫描连接清零; 重连路径保持退避计数 */
         lastTargetMac = device.address
+        cacheRefreshRetried = false   // 新链路: 允许一次缓存自愈
         // TRANSPORT_LE：强制 BLE，部分手机默认BREDR会失败
         gatt = device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
@@ -823,6 +895,29 @@ class BleService : Service() {
             g.getService(BleProtocol.SERVICE_CONFIG)?.let {
                 charConfigWrite = it.getCharacteristic(BleProtocol.CHAR_CONFIG_WRITE)
             }
+            /* ---- 陈旧 GATT 缓存自愈 (2026-11-05 上机问题) ----
+             * 固件新增 0x1204 后句柄表整体变化, 但 Android 蓝牙栈按 MAC 缓存了旧服务表:
+             * 这里会查不到 0x1204, 且随后的 CCC/配置写会落到旧句柄, 被固件在回调前拒绝
+             * (串口 GATT_WRITE_NOT_PERMIT handle 0060/006b)。仅在"0x1200 存在但 0x1204
+             * 缺失"时 refresh 一次并重新发现, 每连接最多一次, 不会无限循环。 */
+            val nfcService = g.getService(BleProtocol.SERVICE_NFC_EDIT)
+            if (shouldRefreshGattCache(nfcService != null, charExecUid != null, cacheRefreshRetried)) {
+                cacheRefreshRetried = true
+                Log.w(TAG, "0x1200 已发现但 0x1204 缺失: 疑似手机端 GATT 缓存陈旧, 尝试 refresh + 重新发现")
+                if (g.refreshGattCache()) {
+                    clearDiscoveredCharacteristics()
+                    Log.i(TAG, "已清空旧服务表, 重新发起服务发现")
+                    val restarted = runCatching { g.discoverServices() }.getOrDefault(false)
+                    Log.i(TAG, "refresh 后 discoverServices: started=$restarted")
+                    return
+                }
+                Log.e(TAG, "GATT 缓存刷新失败, 无法自愈: 请在系统蓝牙设置里取消配对本设备后重连")
+            }
+            // 诊断: 手机栈实际使用的 instanceId/句柄, 与固件启动日志(服务/特征句柄)可直接对照
+            Log.i(TAG, "特征发现: exec=${charExecUid?.let { "${it.instanceId}/${handleOf(it)}" } ?: "null"}, " +
+                "file_read=${charFileRead?.let { "${it.instanceId}/${handleOf(it)}" } ?: "null"}, " +
+                "capture=${charCaptureUid?.let { "${it.instanceId}/${handleOf(it)}" } ?: "null"}, " +
+                "config=${charConfigWrite?.let { "${it.instanceId}/${handleOf(it)}" } ?: "null"}")
             // 能力集上报：记录固件实际暴露的服务
             _capabilities.value = setOfNotNull(
                 charWrite?.let { BleProtocol.shortOf(BleProtocol.SERVICE_IMAGE) },
@@ -1195,8 +1290,17 @@ class BleService : Service() {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            /* 诊断: 记录每次非逐包特征的写完成状态, 是"写请求是否真正被固件接受"的唯一 APP 侧证据。
+             * 固件侧返回 GATT_WRITE_NOT_PERMIT 时, 这里会拿到 status=3。 */
+            if (characteristic.uuid != BleProtocol.CHAR_IMAGE_WRITE || status != BluetoothGatt.GATT_SUCCESS) {
+                Log.i(TAG, "GATT 写回调 ${gattTarget(characteristic)} status=$status")
+            }
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.w(TAG, "特征写入失败: ${characteristic.uuid} status=$status")
+            }
+            // 0x1204 执行写: 单独唤醒等待方, 写被拒可立即反馈, 不必等 6s 超时
+            if (characteristic.uuid == BleProtocol.CHAR_EXEC_UID) {
+                execWriteCb?.complete(status)
             }
             // 只回给当前注册令牌的特征, 避免并发的配置/时间同步写入误触发图传/NFC 分片的确认
             if (characteristic.uuid == activeWriteChar) {
@@ -1249,13 +1353,7 @@ class BleService : Service() {
 
     private fun handleUnexpectedDisconnect(reason: String) {
         // 清空引用
-        charWrite = null; charEdit = null; charMediaCtrl = null
-        charWifiCfg = null; charTimeSync = null; charDevInfo = null
-        charVoiceTx = null; charVoiceRx = null; charNotifyText = null
-        charNotifyAck = null; charCaptureUid = null
-        charFileRead = null; charFileWrite = null; charExecUid = null
-        charConfigWrite = null
-        _capabilities.value = emptySet()
+        clearDiscoveredCharacteristics()
         negotiatedMtu = 23             // 链路已断, 协商结果作废; 否则新连接 MTU 回调丢失时会沿用旧大值发包
         imageResultSupported = false   // 重连后需重新订阅图传结果通知
         voiceRxExpectedTotal = 0
@@ -1326,12 +1424,8 @@ class BleService : Service() {
             runCatching { it.close() }
         }
         gatt = null
-        charWrite = null; charEdit = null; charMediaCtrl = null
-        charWifiCfg = null; charTimeSync = null; charDevInfo = null
-        charVoiceTx = null; charVoiceRx = null; charNotifyText = null
-        charNotifyAck = null; charCaptureUid = null
-        charFileRead = null; charFileWrite = null; charExecUid = null
-        charConfigWrite = null
+        clearDiscoveredCharacteristics()
+        cacheRefreshRetried = false
         // NFC 编辑器: 断开清理三路结构化结果与缓冲, 避免重连后读到旧值 (与固件 DISCONNECT_EVT 自动 stop_capture 对称)
         abortNfcChunkSession()   // 链路已断, 只唤醒协程退出, 不再写 ABORT
         negotiatedMtu = 23                        // 同 handleUnexpectedDisconnect: 协商结果随连接失效
@@ -1832,22 +1926,42 @@ class BleService : Service() {
         }
         val g = gatt; val ch = charExecUid
         if (g == null || ch == null) {
-            Log.w(TAG, "NFC 执行不可用：固件未暴露 0x1204 exec_uid 特征")
+            val nfcSvcPresent = g?.getService(BleProtocol.SERVICE_NFC_EDIT) != null
+            Log.w(TAG, "NFC 执行不可用: 0x1204 未发现 (gatt=${g != null}, 0x1200 存在=$nfcSvcPresent)")
             _nfcExecResult.value = Result.failure(
-                IllegalStateException("当前固件不支持按 UID 执行（需 v1.5 及以上）")
+                IllegalStateException(
+                    "未发现执行特征 0x1204：固件可能未升级到 v1.5；若已升级，请到系统蓝牙设置里" +
+                        "「取消配对」本设备后重新连接（手机缓存了旧服务表）"
+                )
             )
             return false
         }
-        _nfcExecResult.value = null
         nfcExecPending.set(true)
         scope.launch(gattDispatcher) {
-            val st = g.safeWrite(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
-            Log.i(TAG, "NFC exec_uid 请求 st=$st len=${payload.size}")
-            if (st != BluetoothGatt.GATT_SUCCESS) {
-                nfcExecPending.set(false)
-                _nfcExecResult.value = Result.failure(
-                    IllegalStateException("执行命令下发失败 (st=$st)")
-                )
+            val ack = CompletableDeferred<Int>()
+            execWriteCb = ack
+            try {
+                val st = g.safeWrite(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                Log.i(TAG, "NFC exec_uid 写请求 ${gattTarget(ch)} st=$st len=${payload.size}")
+                if (st != BluetoothGatt.GATT_SUCCESS) {
+                    nfcExecPending.set(false)
+                    _nfcExecResult.value = Result.failure(
+                        IllegalStateException("执行命令下发失败 (st=$st)")
+                    )
+                    return@launch
+                }
+                val cb = withTimeoutOrNull(NFC_EXEC_WRITE_ACK_MS) { ack.await() }
+                Log.i(TAG, "NFC exec_uid 写回调 status=${cb ?: "无回调(继续等 notify)"}")
+                /* 固件拒写(如 GATT_WRITE_NOT_PERMIT=3/INSUFFICIENT_ENCRYPTION=15)时立即反馈，
+                 * 不必让用户干等 UI 的 6s 超时；cb==null 表示部分 ROM 不回调，继续等 [0xFD][code]。 */
+                if (cb != null && cb != BluetoothGatt.GATT_SUCCESS) {
+                    nfcExecPending.set(false)
+                    _nfcExecResult.value = Result.failure(
+                        IllegalStateException("执行命令被设备拒绝 (GATT status=$cb)")
+                    )
+                }
+            } finally {
+                if (execWriteCb === ack) execWriteCb = null
             }
         }
         return true
@@ -2171,6 +2285,8 @@ class BleService : Service() {
         d: BluetoothGattDescriptor,
         value: ByteArray
     ): Int = runCatching {
+        // 诊断: CCC 写落到哪个句柄, 是排查"订阅成功但固件报 NOT_PERMIT"的关键证据
+        Log.i(TAG, "GATT 写描述符 ${gattTarget(d)} len=${value.size}")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             writeDescriptor(d, value)   // API 33+: 返回状态码
         } else {

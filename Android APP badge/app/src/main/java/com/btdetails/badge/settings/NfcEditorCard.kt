@@ -56,6 +56,28 @@ import kotlinx.coroutines.flow.MutableStateFlow
 private val CAP_NFC_EDIT = BleProtocol.shortOf(BleProtocol.SERVICE_NFC_EDIT)
 
 /**
+ * ▶ 执行结果 → UI 状态（纯函数，便于单测）。
+ * 返回 null 表示"还没有结果"，此时保持 busy 不动，由 6s 超时兜底。
+ * 任何失败都必须复位 busy 并给出可见文案，否则就是"点了没反应"。
+ */
+internal data class NfcExecUiState(val busy: Boolean, val lineIdx: Int, val status: String)
+
+internal fun reduceNfcExecResult(r: Result<Unit>?): NfcExecUiState? = r?.let {
+    it.fold(
+        onSuccess = {
+            // 0 只代表"已命中并开始执行"，长 CHAIN 不会立即结束
+            NfcExecUiState(
+                busy = false, lineIdx = -1,
+                status = "▶️ 已触发（固件已命中规则并开始执行；长 CHAIN 会继续运行）"
+            )
+        },
+        onFailure = { e ->
+            NfcExecUiState(busy = false, lineIdx = -1, status = "❌ ${e.message ?: "执行失败"}")
+        }
+    )
+}
+
+/**
  * NFC 编辑器页面内状态(原先分散在 SettingsPage 各 remember 变量中, 集中到一个类)。
  * 仅承载 UI 输入与操作进度, 不参与协议。
  */
@@ -159,15 +181,10 @@ internal fun NfcEditorCard(
         // v1.5 按 UID 执行 → 等 [0xFD][code]
         LaunchedEffect(nfcExecResult, st.execBusy) {
             if (!st.execBusy) return@LaunchedEffect
-            val r = nfcExecResult ?: return@LaunchedEffect
-            st.execBusy = false
-            st.execLineIdx = -1
-            r.onSuccess {
-                // 0 只代表"已命中并开始执行"，长 CHAIN 不会立即结束
-                st.lastStatus = "▶️ 已触发（固件已命中规则并开始执行；长 CHAIN 会继续运行）"
-            }.onFailure {
-                st.lastStatus = "❌ ${it.message ?: "执行失败"}"
-            }
+            val next = reduceNfcExecResult(nfcExecResult) ?: return@LaunchedEffect
+            st.execBusy = next.busy
+            st.execLineIdx = next.lineIdx
+            st.lastStatus = next.status
         }
         /* 超时兜底（P2-04）：以下场景收不到任何回包，原先 busy 永不复位、按钮永久 disabled：
          *  - 抓卡 10s 内没有刷卡；
@@ -300,7 +317,7 @@ internal fun NfcEditorCard(
             },
             fontSize = 13.sp,
             color = when {
-                st.captureBusy || st.readBusy || st.writeBusy -> extendedColor.warning
+                st.captureBusy || st.readBusy || st.writeBusy || st.execBusy -> extendedColor.warning
                 st.lastStatus.startsWith("❌") -> MaterialTheme.colorScheme.error
                 st.lastStatus.startsWith("✅") || st.lastStatus.startsWith("📄") || st.lastStatus.startsWith("🎴") -> extendedColor.success
                 else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -588,11 +605,17 @@ internal fun NfcEditorCard(
                             TextButton(
                                 onClick = {
                                     if (!nfcAvailable || execPayload == null || st.execBusy) return@TextButton
+                                    val svc = ble
+                                    if (svc == null) {
+                                        // 服务为空时不会有任何异步回调, 必须当场复位并提示, 否则只能干等 6s 超时
+                                        st.lastStatus = "❌ 执行失败：BLE 服务未就绪，请返回重连后再试"
+                                        return@TextButton
+                                    }
                                     st.execBusy = true
                                     st.execLineIdx = lineIdx
                                     st.lastStatus = "⏳ 正在触发 ${rule.uid}…"
                                     // 结果（0/12/13/本地校验失败）统一由 nfcExecResult 回传
-                                    ble?.execNfcUid(rule.uid)
+                                    svc.execNfcUid(rule.uid)
                                 },
                                 enabled = nfcAvailable && execPayload != null && !st.execBusy,
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
