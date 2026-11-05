@@ -1,5 +1,6 @@
 package com.btdetails.badge
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
@@ -17,10 +18,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.TextFields
@@ -28,11 +30,11 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -49,14 +51,19 @@ import androidx.lifecycle.viewModelScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.btdetails.badge.cloud.CloudAiEvent
 import com.btdetails.badge.cloud.CloudDefaults
 import com.btdetails.badge.permissions.PermissionManager
 import com.btdetails.badge.ui.components.PttButton
+import com.btdetails.badge.ui.theme.BadgeRadius
+import com.btdetails.badge.ui.theme.BadgeSizes
+import com.btdetails.badge.ui.theme.BadgeSpacing
 import com.btdetails.badge.ui.theme.extendedColors
 import com.btdetails.badge.ui.theme.pageContentPadding
 import kotlinx.coroutines.CoroutineScope
@@ -105,11 +112,13 @@ fun VoicePageScreen(
     var textDialog by remember { mutableStateOf(false) }
     /** 本轮用户消息是否已上屏: 用于在 ASR 出结果时先插用户气泡, 避免 AllDone 时才插导致"先 Bot 后 User" */
     var userLoggedThisTurn by remember { mutableStateOf(false) }
+    /** 最近一次云端请求的可重试动作，失败气泡上的「重试」复用同一参数 */
+    var lastRetry by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     LaunchedEffect(vm, ble) {
         vm.cloudPipeline.events.collectLatest { ev ->
             when (ev) {
-                CloudAiEvent.AsrStarted -> stageHint = "🎙️ 识别中…"
+                CloudAiEvent.AsrStarted -> stageHint = "识别中…"
                 is CloudAiEvent.AsrResult -> {
                     if (ev.final) {
                         asrText = ev.text
@@ -123,19 +132,19 @@ fun VoicePageScreen(
                 }
                 is CloudAiEvent.AsrFailed -> {
                     stageHint = "识别失败：${ev.reason}"
-                    logs.add(ChatLog.Sys(nextChatLogId(), "❌ ASR ${ev.reason}"))
+                    logs.add(ChatLog.Sys(nextChatLogId(), "ASR 失败：${ev.reason}", failed = true))
                 }
-                CloudAiEvent.LlmThinking -> stageHint = "🤔 思考中…"
+                CloudAiEvent.LlmThinking -> stageHint = "思考中…"
                 is CloudAiEvent.LlmDelta -> llmText += ev.deltaText
                 is CloudAiEvent.LlmFinished -> {
                     logs.add(ChatLog.Bot(nextChatLogId(), llmText))
                     stageHint = null
                 }
                 is CloudAiEvent.LlmFailed -> {
-                    logs.add(ChatLog.Sys(nextChatLogId(), "❌ 模型失败：${ev.reason}"))
+                    logs.add(ChatLog.Sys(nextChatLogId(), "模型失败：${ev.reason}", failed = true))
                     stageHint = null; llmText = ""
                 }
-                CloudAiEvent.TtsStarted -> stageHint = "🔊 播放中…"
+                CloudAiEvent.TtsStarted -> stageHint = "播放中…"
                 is CloudAiEvent.TtsPcmChunk -> {
                     // 设备扬声器固定 44.1k 立体声: TTS 输出(24k 单声道)必须先重采样,
                     // 否则按 44.1k 播放变调约 1.84 倍。PcmStreamResampler 输出恒为
@@ -151,7 +160,7 @@ fun VoicePageScreen(
                 }
                 CloudAiEvent.TtsFinished -> stageHint = null
                 is CloudAiEvent.TtsFailed -> {
-                    logs.add(ChatLog.Sys(nextChatLogId(), "❌ TTS 失败：${ev.reason}"))
+                    logs.add(ChatLog.Sys(nextChatLogId(), "TTS 失败：${ev.reason}", failed = true))
                     stageHint = null
                     // 本轮 LLM 文本已入列, 但 TTS 失败时不会有 AllDone 收尾;
                     // 不清空会让下一轮的 delta 追加到上一轮, 气泡出现重复文本。
@@ -162,10 +171,10 @@ fun VoicePageScreen(
                     if (!userLoggedThisTurn) logs.add(ChatLog.User(nextChatLogId(), ev.userText))
                     userLoggedThisTurn = false
                     asrText = null; llmText = ""
-                    stageHint = "✅ 完成（${String.format(Locale.US, "%.1fs", ev.totalMs/1000.0)}s）"
+                    stageHint = "完成（${String.format(Locale.US, "%.1fs", ev.totalMs/1000.0)}s）"
                 }
                 is CloudAiEvent.AllFailed -> {
-                    logs.add(ChatLog.Sys(nextChatLogId(), "❌ 失败(${ev.stage})：${ev.reason}"))
+                    logs.add(ChatLog.Sys(nextChatLogId(), "失败(${ev.stage})：${ev.reason}", failed = true))
                     asrText = null; llmText = ""; stageHint = null
                 }
             }
@@ -179,7 +188,7 @@ fun VoicePageScreen(
     LaunchedEffect(ble) {
         ble?.pttAutoStop?.collect {
             isPtt = false
-            logs.add(ChatLog.Sys(nextChatLogId(), "⏱ 已达单次最长 60 秒，录音已自动结束"))
+            logs.add(ChatLog.Sys(nextChatLogId(), "已达单次最长 60 秒，录音已自动结束"))
         }
     }
 
@@ -208,6 +217,9 @@ fun VoicePageScreen(
                     textDialog = false
                     logs.add(ChatLog.User(nextChatLogId(), "【文本】$input"))
                     userLoggedThisTurn = true   // 已入列, AllDone 不再重复添加
+                    lastRetry = {
+                        runOnceCloud(apiKey, vm, userText = input, systemPrompt = systemPrompt, ttsVoice = ttsVoice)
+                    }
                     runOnceCloud(apiKey, vm, userText = input, systemPrompt = systemPrompt, ttsVoice = ttsVoice)
                 }) { Text("朗读") }
             },
@@ -219,93 +231,76 @@ fun VoicePageScreen(
 
     val extended = extendedColors()
     Column(modifier.padding(pageContentPadding())) {
-        Card(
-            colors = CardDefaults.cardColors(
-                containerColor = if (enableCloud) MaterialTheme.colorScheme.primaryContainer
-                                 else MaterialTheme.colorScheme.tertiaryContainer),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth()
+        // 模式条：整宽彩色卡片改为 Chip + 说明，降低视觉重量
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(BadgeSpacing.xs)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(10.dp)) {
-                Icon(
-                    if (enableCloud) Icons.Outlined.SmartToy else Icons.Outlined.Mic,
-                    contentDescription = null,
-                    tint = if (enableCloud) MaterialTheme.colorScheme.onPrimaryContainer
-                           else MaterialTheme.colorScheme.onTertiaryContainer,
-                    modifier = Modifier.size(22.dp)
+            ModeChip(
+                label = if (enableCloud) "AI 模式" else "对讲模式",
+                icon = if (enableCloud) Icons.Outlined.SmartToy else Icons.Outlined.Mic,
+                container = if (enableCloud) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.tertiaryContainer,
+                content = if (enableCloud) MaterialTheme.colorScheme.onPrimaryContainer
+                else MaterialTheme.colorScheme.onTertiaryContainer,
+            )
+            stageHint?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.width(8.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        if (enableCloud) "AI模式：ASR→千问→CosyVoice（流式推吧唧扬声器）"
-                        else "对讲模式：PTT 将 PCM 下传到吧唧扬声器（直通，无云端处理）",
-                        fontWeight = FontWeight.W500, fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    stageHint?.let {
-                        Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
             }
         }
+        Text(
+            if (enableCloud) "ASR → 千问 → CosyVoice，流式推送到吧唧扬声器"
+            else "PTT 将录音 PCM 直传吧唧扬声器（无云端处理）",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = BadgeSpacing.xxs, start = BadgeSpacing.xxs),
+        )
 
-        Spacer(Modifier.height(10.dp))
-        Card(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().weight(1f)) {
+        Spacer(Modifier.height(BadgeSpacing.sm))
+        Card(
+            shape = BadgeRadius.cardShape,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier.fillMaxWidth().weight(1f)
+        ) {
             LazyColumn(
                 state = scroll,
-                modifier = Modifier.fillMaxSize().padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                modifier = Modifier.fillMaxSize().padding(BadgeSpacing.md),
+                verticalArrangement = Arrangement.spacedBy(BadgeSpacing.sm)
             ) {
                 items(logs, key = { it.id }) { l ->
                     when (l) {
-                        is ChatLog.Sys -> Row(Modifier.fillMaxWidth().animateItem(),
-                            horizontalArrangement = Arrangement.Center) {
-                            Text(l.text, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        is ChatLog.User -> Row(Modifier.fillMaxWidth().animateItem(),
-                            horizontalArrangement = Arrangement.End) {
-                            Card(
-                                shape = RoundedCornerShape(14.dp),
-                                colors = CardDefaults.cardColors(MaterialTheme.colorScheme.primary)) {
-                                Text(l.text, Modifier.padding(10.dp),
-                                    color = MaterialTheme.colorScheme.onPrimary, fontSize = 13.sp)
-                            }
-                        }
-                        is ChatLog.Bot -> Row(Modifier.fillMaxWidth().animateItem()) {
-                            Card(
-                                shape = RoundedCornerShape(14.dp),
-                                colors = CardDefaults.cardColors(MaterialTheme.colorScheme.surfaceVariant)) {
-                                Row(verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(10.dp)) {
-                                    Icon(Icons.Outlined.SmartToy, contentDescription = null,
-                                        tint = extended.success, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(l.text, color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp)
-                                }
-                            }
-                        }
+                        is ChatLog.Sys -> SystemBubble(l, onRetry = lastRetry)
+                        is ChatLog.User -> UserBubble(l)
+                        is ChatLog.Bot -> BotBubble(l)
                     }
                 }
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(BadgeSpacing.sm))
 
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            horizontalArrangement = Arrangement.spacedBy(BadgeSpacing.sm)) {
             // 文本朗读
             FilledTonalButton(
                 onClick = { textDialog = true },
                 modifier = Modifier
                     .height(64.dp)
-                    .width(80.dp),
-                shape = RoundedCornerShape(16.dp)
+                    .width(72.dp),
+                shape = BadgeRadius.innerShape
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Outlined.TextFields, contentDescription = null, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.height(2.dp))
-                    Text("文本", fontSize = 13.sp)
+                    Icon(Icons.Outlined.TextFields, contentDescription = null, modifier = Modifier.size(BadgeSizes.iconInline))
+                    Spacer(Modifier.height(BadgeSpacing.xxs))
+                    Text("文本", style = MaterialTheme.typography.labelMedium)
                 }
             }
 
@@ -377,6 +372,14 @@ fun VoicePageScreen(
                                     if (curEnableCloud) {
                                         val audio = synchronized(rawPcm) { rawPcm.toByteArray() }
                                         if (audio.size >= MIN_PTT_AUDIO_BYTES && curApiKey.isNotBlank()) {
+                                            lastRetry = {
+                                                runOnceCloud(
+                                                    apiKey = curApiKey, vm = vm,
+                                                    audioPcm = audio,
+                                                    systemPrompt = curSystemPrompt,
+                                                    ttsVoice = curTtsVoice
+                                                )
+                                            }
                                             launch {
                                                 runOnceCloud(
                                                     apiKey = curApiKey, vm = vm,
@@ -416,17 +419,18 @@ fun VoicePageScreen(
                     onClick = {},
                 )
             }
-            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(80.dp)) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(72.dp)) {
                 Text(
                     if (bleState is BleState.Connected) "BLE:已连接" else "BLE:未连",
-                    fontSize = 13.sp,
+                    style = MaterialTheme.typography.labelMedium,
                     color = if (bleState is BleState.Connected) extended.success
                            else MaterialTheme.colorScheme.error
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(BadgeSpacing.xxs))
                 Text(
                     if (enableCloud) "云端AI开" else "对讲模式",
-                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -445,7 +449,7 @@ private fun runOnceCloud(
         vm.toast("未设置通义 DashScope API Key，前往设置页配置")
         return
     }
-    vm.toast("🧠 开始AI处理…")
+    vm.toast("开始 AI 处理…")
     // 使用 viewModelScope 确保 Activity 销毁时自动取消，避免内存泄漏
     // 事件由 VoicePageScreen 内 LaunchedEffect(events) 统一收集分发
     vm.viewModelScope.launch(Dispatchers.IO) {
@@ -465,9 +469,137 @@ private fun runOnceCloud(
 
 sealed interface ChatLog {
     val id: Long
-    data class Sys(override val id: Long, val text: String) : ChatLog
-    data class User(override val id: Long, val text: String) : ChatLog
-    data class Bot(override val id: Long, val text: String) : ChatLog
+    val time: String
+
+    data class Sys(
+        override val id: Long,
+        val text: String,
+        val failed: Boolean = false,
+        override val time: String = chatClock(),
+    ) : ChatLog
+
+    data class User(
+        override val id: Long,
+        val text: String,
+        override val time: String = chatClock(),
+    ) : ChatLog
+
+    data class Bot(
+        override val id: Long,
+        val text: String,
+        override val time: String = chatClock(),
+    ) : ChatLog
+}
+
+/** 气泡时间戳（HH:mm），机内时区 */
+private fun chatClock(): String =
+    java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date())
+
+@Composable
+private fun ModeChip(label: String, icon: ImageVector, container: Color, content: Color) {
+    Surface(shape = BadgeRadius.pillShape, color = container) {
+        Row(
+            Modifier.padding(horizontal = BadgeSpacing.sm, vertical = BadgeSpacing.xs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(BadgeSpacing.xxs)
+        ) {
+            Icon(icon, contentDescription = null, tint = content, modifier = Modifier.size(16.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium, color = content)
+        }
+    }
+}
+
+@Composable
+private fun ChatAvatar(isBot: Boolean) {
+    Box(
+        Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .background(
+                if (isBot) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.secondaryContainer
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            if (isBot) Icons.Outlined.SmartToy else Icons.Outlined.Person,
+            contentDescription = if (isBot) "吧唧 AI" else "我",
+            tint = if (isBot) MaterialTheme.colorScheme.onPrimaryContainer
+            else MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
+@Composable
+private fun BotBubble(l: ChatLog.Bot) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+        ChatAvatar(isBot = true)
+        Spacer(Modifier.width(BadgeSpacing.xs))
+        Column(Modifier.weight(1f), horizontalAlignment = Alignment.Start) {
+            Surface(shape = BadgeRadius.cardShape, color = MaterialTheme.colorScheme.surfaceVariant) {
+                Text(
+                    text = l.text,
+                    modifier = Modifier.padding(horizontal = BadgeSpacing.md, vertical = BadgeSpacing.sm),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            Text(
+                text = l.time,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = BadgeSpacing.xxs, start = BadgeSpacing.xxs),
+            )
+        }
+    }
+}
+
+@Composable
+private fun UserBubble(l: ChatLog.User) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+        Spacer(Modifier.weight(1f))
+        Column(horizontalAlignment = Alignment.End) {
+            Surface(shape = BadgeRadius.cardShape, color = MaterialTheme.colorScheme.primary) {
+                Text(
+                    text = l.text,
+                    modifier = Modifier.padding(horizontal = BadgeSpacing.md, vertical = BadgeSpacing.sm),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+            }
+            Text(
+                text = l.time,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = BadgeSpacing.xxs, end = BadgeSpacing.xxs),
+            )
+        }
+        Spacer(Modifier.width(BadgeSpacing.xs))
+        ChatAvatar(isBot = false)
+    }
+}
+
+@Composable
+private fun SystemBubble(l: ChatLog.Sys, onRetry: (() -> Unit)?) {
+    Column(
+        Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(BadgeSpacing.xxs)
+    ) {
+        Text(
+            text = l.text,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (l.failed) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        if (l.failed && onRetry != null) {
+            TextButton(onClick = onRetry, modifier = Modifier.height(BadgeSizes.buttonHeight)) {
+                Text("重试", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
 }
 
 /** 单调递增的会话日志 id 生成器, 用于 LazyColumn item key 防抖动 */
