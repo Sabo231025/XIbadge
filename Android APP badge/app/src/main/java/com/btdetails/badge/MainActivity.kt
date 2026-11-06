@@ -390,7 +390,7 @@ class MainActivity : ComponentActivity() {
                                     when (idx) {
                                         0 -> ImagePage(vm = vm, permissions = permissions, modifier = Modifier.fillMaxSize())
                                         1 -> VoicePageScreen(vm = vm, modifier = Modifier.fillMaxSize())
-                                        2 -> AiChatPageScreen(modifier = Modifier.fillMaxSize())
+                                        2 -> AiChatPageScreen(vm = vm, modifier = Modifier.fillMaxSize())
                                         3 -> SettingsPageScreen(vm = vm,
                                             permissions = permissions, modifier = Modifier.fillMaxSize())
                                     }
