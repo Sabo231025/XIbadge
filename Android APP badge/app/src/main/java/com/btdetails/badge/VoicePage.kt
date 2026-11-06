@@ -86,6 +86,8 @@ fun VoicePageScreen(
     val ctx = LocalContext.current
     val ble by vm.bleService.collectAsState()
     val bleState by (ble?.state ?: remember { MutableStateFlow(BleState.Idle) }).collectAsState()
+    /* v1.6: 设备 AI 会话独占 0x0C02, 期间语音页 PTT/文本朗读必须让路 */
+    val aiActive by (ble?.aiSessionActive ?: remember { MutableStateFlow(false) }).collectAsState()
     val enableCloud by vm.enableCloud.collectAsState()
     val apiKey by vm.apiKey.collectAsState()
     val systemPrompt by vm.systemPrompt.collectAsState()
@@ -215,6 +217,10 @@ fun VoicePageScreen(
                         vm.toast("请先连接吧唧设备")
                         return@TextButton
                     }
+                    if (aiActive) {
+                        vm.toast("设备正在 AI 对话中，请先退出设备 AI 页")
+                        return@TextButton
+                    }
                     textDialog = false
                     logs.add(ChatLog.User(nextChatLogId(), "【文本】$input"))
                     userLoggedThisTurn = true   // 已入列, AllDone 不再重复添加
@@ -318,6 +324,7 @@ fun VoicePageScreen(
                 val curEnableCloud by rememberUpdatedState(enableCloud)
                 val curApiKey by rememberUpdatedState(apiKey)
                 val curBle by rememberUpdatedState(ble)
+                val curAiActive by rememberUpdatedState(aiActive)
                 // LaunchedEffect(pttInteraction) 只创建一次，直接用组合期捕获值会永远用第一次进入页面时的配置
                 val curSystemPrompt by rememberUpdatedState(systemPrompt)
                 val curTtsVoice by rememberUpdatedState(ttsVoice)
@@ -335,13 +342,23 @@ fun VoicePageScreen(
                                     vm.toast("请先在图片页连接吧唧设备")
                                     return@collect
                                 }
+                                if (curAiActive) {
+                                    vm.toast("设备正在 AI 对话中，请先退出设备 AI 页")
+                                    return@collect
+                                }
                                 press = inter
                                 isPtt = true
                                 userLoggedThisTurn = false   // 新一轮语音, 用户气泡等 ASR 结果出来再插
                                 if (curEnableCloud) {
                                     synchronized(rawPcm) { rawPcm.reset() }   // 与录音回调并发, 必须锁内
                                 }
-                                curBle?.startPtt()
+                                if (curBle?.startPtt() == false) {
+                                    // AI 会话刚抢占 0x0C02: 回弹 UI, 不进入录音态
+                                    press = null
+                                    isPtt = false
+                                    vm.toast("设备正在 AI 对话中，请先退出设备 AI 页")
+                                    return@collect
+                                }
                                 if (curBle != null) {
                                     val b = curBle!!
                                     // startPtt 会先安装默认的下行转发回调, 这里把它存档,

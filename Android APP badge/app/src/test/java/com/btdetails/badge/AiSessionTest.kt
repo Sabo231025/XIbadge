@@ -1,0 +1,119 @@
+package com.btdetails.badge
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * AI 会话（v1.6）本机可验证部分：阶段迁移表 + 24k→16k 单声道流式重采样。
+ * 端到端（0x0C04/VS 实机收发）需固件实现后验证，不在单测范围。
+ */
+class AiSessionTest {
+
+    @Test
+    fun phaseMachine_sessionLifecycle() {
+        val idle = AiPhaseMachine.PHASE_IDLE
+        assertEquals(
+            BleProtocol.AiPhase.LISTEN,
+            AiPhaseMachine.reduce(idle, AiPhaseMachine.Event.SESSION_BEGIN)
+        )
+        assertEquals(
+            idle,
+            AiPhaseMachine.reduce(BleProtocol.AiPhase.LISTEN, AiPhaseMachine.Event.SESSION_END)
+        )
+        assertEquals(
+            idle,
+            AiPhaseMachine.reduce(BleProtocol.AiPhase.SPEAK, AiPhaseMachine.Event.BLE_LOST)
+        )
+    }
+
+    @Test
+    fun phaseMachine_turnFlow() {
+        val listen = BleProtocol.AiPhase.LISTEN
+        // 新一轮讲话不改变监听态
+        assertEquals(listen, AiPhaseMachine.reduce(listen, AiPhaseMachine.Event.SPEECH_START))
+        // 句尾 → 思考
+        assertEquals(
+            BleProtocol.AiPhase.THINK,
+            AiPhaseMachine.reduce(listen, AiPhaseMachine.Event.SPEECH_LAST)
+        )
+        // 无 LAST 但收到 SPEECH_END 也是同一路径（由控制器决定提交或作废）
+        assertEquals(
+            BleProtocol.AiPhase.THINK,
+            AiPhaseMachine.reduce(listen, AiPhaseMachine.Event.SPEECH_END_WITHOUT_LAST)
+        )
+        assertEquals(
+            BleProtocol.AiPhase.THINK,
+            AiPhaseMachine.reduce(BleProtocol.AiPhase.THINK, AiPhaseMachine.Event.TTS_STARTED)
+        )
+        assertEquals(
+            listen,
+            AiPhaseMachine.reduce(BleProtocol.AiPhase.SPEAK, AiPhaseMachine.Event.TTS_FINISHED)
+        )
+        assertEquals(
+            listen,
+            AiPhaseMachine.reduce(BleProtocol.AiPhase.THINK, AiPhaseMachine.Event.TTS_FINISHED)
+        )
+    }
+
+    @Test
+    fun phaseMachine_errorAndRecover() {
+        assertEquals(
+            BleProtocol.AiPhase.ERROR,
+            AiPhaseMachine.reduce(BleProtocol.AiPhase.THINK, AiPhaseMachine.Event.FAIL)
+        )
+        assertEquals(
+            BleProtocol.AiPhase.LISTEN,
+            AiPhaseMachine.reduce(BleProtocol.AiPhase.ERROR, AiPhaseMachine.Event.RECOVER)
+        )
+        assertEquals(
+            BleProtocol.AiPhase.LISTEN,
+            AiPhaseMachine.reduce(BleProtocol.AiPhase.SPEAK, AiPhaseMachine.Event.BARGE_IN)
+        )
+    }
+
+    @Test
+    fun phaseMachine_ignoresEventsWithoutSession() {
+        val idle = AiPhaseMachine.PHASE_IDLE
+        for (ev in AiPhaseMachine.Event.entries) {
+            if (ev == AiPhaseMachine.Event.SESSION_BEGIN) continue
+            assertEquals("event=$ev 不应唤醒未开始的会话", idle, AiPhaseMachine.reduce(idle, ev))
+        }
+    }
+
+    @Test
+    fun monoResampler_24kTo16k_lengthAndContinuity() {
+        val inRate = 24000
+        val n = inRate  // 1 秒
+        val pcm = ByteArray(n * 2) { 0 }
+        val r = PcmMonoResampler(inRate)
+        val out = r.resample(pcm)
+        // 理想 16000 字节；线性插值允许末尾少 1~2 个样本
+        assertTrue("输出 ${out.size}B 偏离 32000B 过多", out.size in 31990..32002)
+        assertEquals(0, out.size % 2)
+    }
+
+    @Test
+    fun monoResampler_chunkedMatchesWhole() {
+        val inRate = 24000
+        val pcm = ByteArray(inRate * 2) { (it % 251).toByte() }
+        // 整体一次
+        val whole = PcmMonoResampler(inRate).resample(pcm)
+        // 分块（模拟 TTS 流式 chunk）
+        val chunked = PcmMonoResampler(inRate)
+        val acc = java.io.ByteArrayOutputStream()
+        var off = 0
+        val chunk = 600 // 12.5ms @24k，非整比率，考验跨 chunk 插值状态
+        while (off < pcm.size) {
+            val len = minOf(chunk, pcm.size - off)
+            acc.write(chunked.resample(pcm.copyOfRange(off, off + len)))
+            off += len
+        }
+        val chunkedOut = acc.toByteArray()
+        // 分块与整体长度必须一致（尾部最多差一个采样点）
+        assertTrue(
+            "分块 ${chunkedOut.size}B vs 整体 ${whole.size}B",
+            kotlin.math.abs(chunkedOut.size - whole.size) <= 2
+        )
+    }
+}

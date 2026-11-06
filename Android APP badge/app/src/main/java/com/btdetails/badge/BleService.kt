@@ -38,6 +38,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.btdetails.badge.cloud.CloudDefaults
 import com.btdetails.badge.notify.BadgeNotificationListenerService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -111,6 +112,11 @@ val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
 )
 private val KEY_LAST_MAC = stringPreferencesKey("last_connected_mac")
 private val KEY_LAST_NAME = stringPreferencesKey("last_connected_name")
+/* AI 会话配置：与 MainActivity.BadgeViewModel 的 DataStore 键名保持一致（同一份 settings） */
+private val KEY_AI_API_KEY = stringPreferencesKey("dashscope_api_key")
+private val KEY_AI_SYSTEM_PROMPT = stringPreferencesKey("dashscope_system_prompt")
+private val KEY_AI_TTS_VOICE = stringPreferencesKey("dashscope_tts_voice")
+private val KEY_AI_ENABLE = stringPreferencesKey("enable_cloud_ai") // "1"/"0"
 
 /**
  * BLE 前台服务（v1.1 重构版）
@@ -437,6 +443,41 @@ class BleService : Service() {
     /** 由 AiSessionController 在 SESSION_BEGIN/SESSION_END 时更新（唯一写入点） */
     fun setAiSessionActive(active: Boolean) {
         _aiSessionActive.value = active
+    }
+
+    // ---- AI 会话控制器（v1.6，设备发起）: 0x0C04 状态 + 0x0C02 VS 上行 → 云端 → 下行 ----
+    private val aiController = AiSessionController(
+        scope = scope,
+        transport = object : AiSessionController.Transport {
+            override fun sendCtrl(frame: ByteArray) = sendAiCtrl(frame)
+            override fun sendPcm(sessionId: Int, pcm: ByteArray, last: Boolean) =
+                sendAiPcm(sessionId, pcm, last)
+            override fun flush() = flushAiTx()
+            override fun setSessionActive(active: Boolean) = setAiSessionActive(active)
+            override val supportsAi: Boolean
+                get() = charAiCtrl != null && charAiState != null
+            override val mtu: Int get() = negotiatedMtu
+        },
+        loadConfig = { loadAiConfig() }
+    )
+
+    /** APP AI 页可观察的会话状态（设备页由 STATE 消息驱动，两者一致） */
+    val aiSessionUi: StateFlow<AiSessionController.UiState> get() = aiController.uiState
+
+    private suspend fun loadAiConfig(): AiSessionController.AiConfig {
+        val p = settingsDataStore.data.first()
+        val stored = p[KEY_AI_API_KEY].orEmpty()
+        val apiKey = if (stored.startsWith(CryptoManager.PREFIX)) {
+            CryptoManager.decrypt(stored).orEmpty()
+        } else {
+            stored
+        }
+        return AiSessionController.AiConfig(
+            enabled = p[KEY_AI_ENABLE] == "1",
+            apiKey = apiKey,
+            systemPrompt = p[KEY_AI_SYSTEM_PROMPT].orEmpty().ifBlank { CloudDefaults.SYSTEM_PROMPT },
+            ttsVoice = p[KEY_AI_TTS_VOICE].orEmpty().ifBlank { CloudDefaults.TTS_VOICE }
+        )
     }
 
     // ---- 上行语音重组状态（固件 voice_send_audio：首包带 VA 头，续传包为纯 PCM）----
@@ -1051,7 +1092,15 @@ class BleService : Service() {
 
         private fun handleNotify(uuid: UUID, value: ByteArray) {
             when (uuid) {
-                BleProtocol.CHAR_VOICE_TX -> parseVoiceFrame(value)
+                /* v1.6: 0x0C04 AI 状态消息 → 控制器消费者协程; 0x0C02 上按 magic 分流
+                 * VS(AI 上行) / VA(旧语音链路)，旧路径行为不变。 */
+                BleProtocol.CHAR_VOICE_AI_STATE -> aiController.onStateNotify(value)
+                BleProtocol.CHAR_VOICE_TX ->
+                    if (BleProtocol.isVoiceStreamFrame(value)) {
+                        aiController.onAudioNotify(value)
+                    } else {
+                        parseVoiceFrame(value)
+                    }
                 BleProtocol.CHAR_NOTIFY_ACK -> parseNotifyAck(value)
                 BleProtocol.CHAR_IMAGE_EDIT -> parseImageResult(value)
                 BleProtocol.CHAR_FILE_READ -> parseNfcFileReadNotify(value)
@@ -1387,6 +1436,8 @@ class BleService : Service() {
         // 链路已断: 分片会话不可能再收到回包, 立刻唤醒发送协程退出并释放互斥锁
         abortNfcChunkSession()
         bleCaps = -1
+        // 链路已断: AI 会话不可达, 直接回 Idle（重连后由设备重新 SESSION_BEGIN）
+        runCatching { aiController.onBleDisconnected() }
         voiceManager.stopRecording()
         voiceManager.stopPlayback()
         startForegroundCompat()

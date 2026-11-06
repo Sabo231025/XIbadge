@@ -454,6 +454,9 @@ object BleProtocol {
     /** 0x0C04 payload 读取工具（controller 用，避免重复手写位运算） */
     fun aiMsgSessionId(m: AiStateMessage): Int = readLe32(m.payload, 0)
     fun aiMsgTurnId(m: AiStateMessage): Int = readLe16(m.payload, 4)
+    /** SPEECH_END 的已收帧数（payload: sid u32, turn u16, frames u16, dur u16, reason u8） */
+    fun aiMsgFrames(m: AiStateMessage): Int =
+        if (m.payload.size >= 8) readLe16(m.payload, 6) else 0
     fun aiMsgMode(m: AiStateMessage): Int = m.payload[4].toInt() and 0xFF
     fun aiMsgVer(m: AiStateMessage): Int = m.payload[5].toInt() and 0xFF
 
