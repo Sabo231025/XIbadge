@@ -633,7 +633,10 @@ static void ptt_task(void *arg)
 
 esp_err_t voice_capture_start_ptt_task(void)
 {
-    BaseType_t r = xTaskCreate(ptt_task, "ptt", 2048, NULL, 5, NULL);
+    /* 栈 4096 B：本任务在按键事件里要直接打 ESP_LOGI 并调用 UI 回调
+     * (ai_page_on_key → ui_async_call/lvgl_port_lock)。2048 B 实测在第一个
+     * PRESS 事件就触发 "A stack overflow in task ptt" → PANIC 重启（rst:0xc）。 */
+    BaseType_t r = xTaskCreate(ptt_task, "ptt", 4096, NULL, 5, NULL);
     if (r != pdPASS) {
         ESP_LOGE(TAG, "PTT 任务创建失败 (free heap=%lu, block=%lu, internal=%lu)",
                  (unsigned long)esp_get_free_heap_size(),
