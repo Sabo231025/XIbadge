@@ -37,6 +37,7 @@ static QueueHandle_t s_vc_play_q = NULL;
 static uint32_t s_play_drop_cnt = 0;
 static vc_rx_asm_t   s_rx_asm = {false, 0, 0, NULL};
 static voice_state_cb_t s_state_cb = NULL;   /* 语音状态回调(UI 经 voice_capture_set_state_cb 订阅) */
+static vc_key_event_cb_t s_key_cb = NULL;    /* KEY 手势回调(未注册=保留旧短按 PTT 行为) */
 
 /* P2-31: PTT 在途门闩。物理按键与 UI 悬浮按钮都会调用
  * voice_capture_trigger_ptt(); 无门闩时并发触发会创建多个任务, 每个都申请
@@ -508,6 +509,39 @@ esp_err_t voice_capture_trigger_ptt(void)
     return ESP_OK;
 }
 
+void voice_capture_set_key_event_cb(vc_key_event_cb_t cb)
+{
+    s_key_cb = cb;
+}
+
+/* 手势阈值（与方案 9.2 一致；不改采样/极性，只在上层加计时判定） */
+#define KEY_DEBOUNCE_MS     30    /* 小于此值视为抖动 */
+#define KEY_SHORT_MAX_MS    800   /* 短按上限 */
+#define KEY_LONG_MS         800   /* 长按判定 */
+#define KEY_VERY_LONG_MS    3000  /* 超长按（仅日志，深睡仍由 power.c 处理） */
+#define KEY_DOUBLE_GAP_MS   350   /* 两次短按的最大间隔 */
+
+static const char *key_ev_name(int ev)
+{
+    switch (ev) {
+    case VC_KEY_PRESS:     return "PRESS";
+    case VC_KEY_SHORT:     return "SHORT";
+    case VC_KEY_DOUBLE:    return "DOUBLE";
+    case VC_KEY_LONG:      return "LONG";
+    case VC_KEY_RELEASE:   return "RELEASE";
+    case VC_KEY_VERY_LONG: return "VERY_LONG";
+    default:               return "?";
+    }
+}
+
+static void key_emit(int ev, uint32_t dur)
+{
+    ESP_LOGI(TAG, "KEY %s dur=%ums", key_ev_name(ev), (unsigned)dur);
+    if (s_key_cb) {
+        s_key_cb(ev, dur);
+    }
+}
+
 static void ptt_task(void *arg)
 {
     (void)arg;
@@ -520,25 +554,79 @@ static void ptt_task(void *arg)
 #endif
 
     int64_t press_start = -1;
+    bool long_fired = false;
+    bool very_long_fired = false;
+    bool short_pending = false;          /* 等双击窗口结束才发 SHORT */
+    int64_t short_deadline = 0;
+    int64_t last_short_rel = 0;
+
     while (1) {
 #ifdef CONFIG_ESP_TASK_WDT_EN
         esp_task_wdt_reset();
 #endif
-        int lvl = gpio_get_level(PIN_KEY);   /* 0 = 按下 */
+        int64_t now = esp_timer_get_time();
+        int lvl = gpio_get_level(PIN_KEY);   /* 0 = 按下（现有实测有效，不改） */
+
         if (lvl == 0) {
-            if (press_start < 0) press_start = esp_timer_get_time();
-        } else {
-            if (press_start >= 0) {
-                int64_t dur = (esp_timer_get_time() - press_start) / 1000;
-                press_start = -1;
+            if (press_start < 0) {
+                press_start = now;
+                long_fired = very_long_fired = false;
+                if (s_key_cb) key_emit(VC_KEY_PRESS, 0);
+            } else {
+                uint32_t dur = (uint32_t)((now - press_start) / 1000);
+                if (s_key_cb && !long_fired && dur >= KEY_LONG_MS) {
+                    long_fired = true;
+                    key_emit(VC_KEY_LONG, dur);
+                }
+                if (s_key_cb && !very_long_fired && dur >= KEY_VERY_LONG_MS) {
+                    very_long_fired = true;
+                    key_emit(VC_KEY_VERY_LONG, dur);
+                }
+            }
+        } else if (press_start >= 0) {
+            uint32_t dur = (uint32_t)((now - press_start) / 1000);
+            press_start = -1;
+            bool was_long = long_fired;
+            long_fired = very_long_fired = false;
+
+            if (s_key_cb == NULL) {
+                /* 旧行为：未注册手势回调时，短按仍触发一次 5 秒 PTT */
                 if (dur >= 80 && dur < VC_KEY_SHORT_MAX_MS) {
-                    /* 录音(5s 固定窗) + 重采样 + BLE 上行耗时远超一个看门狗周期,
-                     * 交给一次性任务执行; 本任务只做按键检测, 保持 20ms 循环可喂狗。 */
                     voice_capture_trigger_ptt();
                 }
                 /* dur >= 3s 交给 power.c 处理深度睡眠，本任务不介入 */
+            } else {
+                if (dur >= KEY_DEBOUNCE_MS) {
+                    key_emit(VC_KEY_RELEASE, dur);
+                }
+                if (dur >= KEY_DEBOUNCE_MS && dur < KEY_SHORT_MAX_MS) {
+                    if (short_pending &&
+                        (now - last_short_rel) <= (int64_t)KEY_DOUBLE_GAP_MS * 1000) {
+                        short_pending = false;
+                        key_emit(VC_KEY_DOUBLE, dur);
+                    } else {
+                        short_pending = true;
+                        short_deadline = now + (int64_t)KEY_DOUBLE_GAP_MS * 1000;
+                        last_short_rel = now;
+                    }
+                } else if (dur >= KEY_SHORT_MAX_MS) {
+                    if (short_pending) {   /* 先补发上一拍的短按，避免被长按吞掉 */
+                        short_pending = false;
+                        key_emit(VC_KEY_SHORT, 0);
+                    }
+                    if (!was_long) {
+                        key_emit(VC_KEY_LONG, dur);   /* 轮询错过 800ms 边沿时补发 */
+                    }
+                }
             }
         }
+
+        /* 双击窗口到期：上一拍是单击，发 SHORT */
+        if (short_pending && now >= short_deadline) {
+            short_pending = false;
+            key_emit(VC_KEY_SHORT, 0);
+        }
+
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }

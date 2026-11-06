@@ -63,6 +63,23 @@ typedef enum {
 typedef void (*voice_state_cb_t)(int state, const char *text);
 void voice_capture_set_state_cb(voice_state_cb_t cb);
 
+/* ---- KEY(GPIO0) 手势 ---- 
+ * 只做「读电平 + 计时」叠加，不改现有采样/极性（现行 0=按下 已实测有反应）。 */
+typedef enum {
+    VC_KEY_PRESS = 0,     /* 按下瞬间（PTT 立即起录用） */
+    VC_KEY_SHORT,         /* 30..800ms 释放，且双击窗口(350ms)已过 */
+    VC_KEY_DOUBLE,        /* 两次短按，间隔 <=350ms */
+    VC_KEY_LONG,          /* 按住到 800ms（只发一次） */
+    VC_KEY_RELEASE,       /* 松开，dur_ms 为本次按住时长 */
+    VC_KEY_VERY_LONG,     /* 按住到 3000ms（只发一次，仅日志） */
+} vc_key_event_t;
+
+typedef void (*vc_key_event_cb_t)(int ev, uint32_t dur_ms);
+
+/* 注册后：短按不再触发旧 PTT 流程，改由回调决定（AI 页使用）。
+ * 未注册时保持原行为（80..1500ms 触发一次 5 秒 PTT）。 */
+void voice_capture_set_key_event_cb(vc_key_event_cb_t cb);
+
 esp_err_t voice_capture_start_ptt_task(void);
 
 /**

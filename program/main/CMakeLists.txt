@@ -143,6 +143,7 @@ idf_component_register(
             "./assets/xi_idle.c"
             "./assets/xi_mouth.c"
             "./xi_l2d_test/xi_l2d_test.c"
+            "./ai_companion/ai_page.c"
             # "./axis/axis.c"
         INCLUDE_DIRS 
             "."
@@ -164,6 +165,7 @@ idf_component_register(
             "./custom/"
             "./assets/"
             "./xi_l2d_test/include/"
+            "./ai_companion/include/"
             ${CMAKE_CURRENT_LIST_DIR}/generated
             ${CMAKE_CURRENT_LIST_DIR}/generated/guider_fonts  # 页面头文件路径
             ${CMAKE_CURRENT_LIST_DIR}/generated/images # 图片头文件路径
