@@ -1,7 +1,7 @@
 /* =====================================================================
  * 本文件由 tools/gen_ble_protocol.py 从 tools/ble_protocol.json 自动生成。
  * !!! 禁止手动修改 !!! 协议变更请改 ble_protocol.json 后重新生成。
- * 与 APP 端 BleProtocolGen.kt 严格同步 (协议版本: v1.5)。
+ * 与 APP 端 BleProtocolGen.kt 严格同步 (协议版本: v1.6)。
  * ===================================================================== */
 #pragma once
 
@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 /* ---- 基本信息 ---- */
-#define BLE_PROTO_VERSION      "v1.5"
+#define BLE_PROTO_VERSION      "v1.6"
 #define BLE_DEVICE_NAME        "XI-BADGE"
 
 /* ---- 服务/特征 UUID (16-bit) ---- */
@@ -23,6 +23,8 @@ extern "C" {
 #define VOICE_SERVICE_INSTID 0x0C
 #define VOICE_TX_UUID      0x0C01
 #define VOICE_RX_UUID      0x0C02
+#define VOICE_AI_CTRL_UUID      0x0C03
+#define VOICE_AI_STATE_UUID      0x0C04
 
 #define MEDIA_SERVICE_UUID   0x0D00
 #define MEDIA_SERVICE_INSTID 0x0D
@@ -92,6 +94,75 @@ extern "C" {
 #define VOICE_DOWNLINK_CH      2
 #define VOICE_MAX_PAYLOAD      509   /* MTU 512 - 3B notify 头 */
 #define VOICE_RX_BUF_CAP       1048576   /* 下行重组缓冲上限 1MB */
+
+/* ---- AI 对话流式语音 0x0C01/0x0C02 (v1.6) ---- */
+#define VS_MAGIC0              0x56   /* 'V' */
+#define VS_MAGIC1              0x53   /* 'S', 与旧 VA(0x41) 区分 */
+#define VS_HDR_SIZE            16   /* magic 2 + session 4 + seq 2 + flags + len 2 + sr 2 + ch + codec + rsv */
+#define VS_FLAG_FIRST          1   /* bit0 本句首帧 */
+#define VS_FLAG_LAST           2   /* bit1 本句末帧 */
+#define VS_SAMPLE_RATE         16000
+#define VS_CHANNELS            1
+#define VS_CODEC_PCM16         0
+#define VS_MAX_PAYLOAD         493   /* MTU 512 - 3B ATT - 16B VS 头 */
+#define AI_TURN_MAX_MS         30000   /* 单句上限 30s */
+#define AI_TURN_MAX_BYTES      983040   /* 单句上限 960KB */
+
+/* ---- AI 会话 0x0C03 ai_ctrl / 0x0C04 ai_state (v1.6) ---- */
+#define AI_MSG_HDR_SIZE        2   /* [type 1B][len 1B] */
+#define AI_PAYLOAD_MAX         238
+#define AI_CTRL_SESSION_ACK    0x01
+#define AI_CTRL_STATE          0x02
+#define AI_CTRL_TTS_BEGIN      0x03
+#define AI_CTRL_TTS_END        0x04
+#define AI_CTRL_INTERRUPT      0x05
+#define AI_CTRL_SESSION_END    0x06
+#define AI_CTRL_ERROR          0x07
+#define AI_STATE_SESSION_BEGIN  0x87
+#define AI_STATE_SESSION_END    0x88
+#define AI_STATE_SPEECH_START   0x89
+#define AI_STATE_SPEECH_END     0x8A
+#define AI_STATE_MODE_CHANGED   0x8B
+#define AI_STATE_BARGE_IN       0x8C
+#define AI_STATE_ERROR          0x8D
+#define AI_STATE_TTS_DONE       0x8E
+#define AI_MODE_REALTIME        0
+#define AI_MODE_PTT             1
+#define AI_PHASE_LISTEN         0
+#define AI_PHASE_THINK          1
+#define AI_PHASE_SPEAK          2
+#define AI_PHASE_ERROR          3
+#define AI_ACK_OK               0
+#define AI_ACK_UNSUPPORTED      1
+#define AI_ACK_BUSY             2
+#define AI_ACK_MTU_TOO_SMALL    3
+#define AI_SESSION_END_USER_EXIT 0
+#define AI_SESSION_END_DISCONNECT 1
+#define AI_SESSION_END_ERROR    2
+#define AI_SPEECH_END_VAD       0
+#define AI_SPEECH_END_PTT_RELEASE 1
+#define AI_SPEECH_END_MAX_DURATION 2
+#define AI_SPEECH_END_ABORTED   3
+#define AI_TTS_END_OK           0
+#define AI_TTS_END_INTERRUPTED  1
+#define AI_TTS_END_FAILED       2
+#define AI_TTS_END_TIMEOUT      3
+#define AI_BARGE_KEY           0
+#define AI_BARGE_TOUCH         1
+#define AI_ERR_NONE            0
+#define AI_ERR_MIC_FAIL        1
+#define AI_ERR_ASR_FAIL        2
+#define AI_ERR_LLM_FAIL        3
+#define AI_ERR_TTS_FAIL        4
+#define AI_ERR_TIMEOUT         5
+#define AI_ERR_STREAM_LOSS     6
+#define AI_ERR_BAD_FRAME       7
+#define AI_ERR_NO_SPEECH       8
+#define AI_ERR_BUSY            9
+#define AI_ERR_UNSUPPORTED     10
+#define AI_THINK_TIMEOUT_MS    20000
+#define AI_SPEAK_STALL_MS      1500
+#define AI_CAPTURE_TAIL_MS     2000
 
 /* ---- 媒体控制 ---- */
 #define MEDIA_CMD_PLAY         0xF2

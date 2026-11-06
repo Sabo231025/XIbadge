@@ -7,7 +7,7 @@ import java.util.UUID
 /**
  * 本文件由 tools/gen_ble_protocol.py 从 tools/ble_protocol.json 自动生成。
  * !!! 禁止手动修改 !!! 协议变更请改 ble_protocol.json 后重新生成。
- * 与固件 program/main/ble/include/ble_protocol.h 严格同步 (协议版本: v1.5)。
+ * 与固件 program/main/ble/include/ble_protocol.h 严格同步 (协议版本: v1.6)。
  *
  * 帧构建逻辑(非常量)见 [BleProtocol]。
  */
@@ -23,6 +23,8 @@ object BleProtocolGen {
     val SERVICE_VOICE: UUID = short128(0x0C00)
     val CHAR_VOICE_TX: UUID = short128(0x0C01)
     val CHAR_VOICE_RX: UUID = short128(0x0C02)
+    val CHAR_VOICE_AI_CTRL: UUID = short128(0x0C03)
+    val CHAR_VOICE_AI_STATE: UUID = short128(0x0C04)
     val SERVICE_MEDIA: UUID = short128(0x0D00)
     val CHAR_MEDIA_CTRL: UUID = short128(0x0D01)
     val SERVICE_WIFICFG: UUID = short128(0x0E00)
@@ -90,6 +92,75 @@ object BleProtocolGen {
     const val VOICE_DOWNLINK_SR: Int = 44100
     const val VOICE_DOWNLINK_CH: Int = 2
     const val VOICE_RX_BUFFER_MAX: Int = 1048576  // 下行重组缓冲上限 1MB
+
+    // ================== AI 对话流式语音 0x0C01/0x0C02 (v1.6) ==================
+    const val VS_MAGIC0: Int = 86   // 'V'
+    const val VS_MAGIC1: Int = 83   // 'S', 与旧 VA(0x41) 区分
+    const val VS_HDR_SIZE: Int = 16
+    const val VS_FLAG_FIRST: Int = 1   // bit0 本句首帧
+    const val VS_FLAG_LAST: Int = 2   // bit1 本句末帧
+    const val VS_SAMPLE_RATE: Int = 16000
+    const val VS_CHANNELS: Int = 1
+    const val VS_CODEC_PCM16: Int = 0
+    const val VS_MAX_PAYLOAD: Int = 493   // MTU 512 - 3B ATT - 16B VS 头
+    const val AI_TURN_MAX_MS: Long = 30000L
+    const val AI_TURN_MAX_BYTES: Int = 983040
+
+    // ================== AI 会话 0x0C03 ai_ctrl / 0x0C04 ai_state (v1.6) ==================
+    const val AI_MSG_HDR_SIZE: Int = 2   // [type 1B][len 1B]
+    const val AI_PAYLOAD_MAX: Int = 238
+    const val AI_CTRL_SESSION_ACK: Int = 1
+    const val AI_CTRL_STATE: Int = 2
+    const val AI_CTRL_TTS_BEGIN: Int = 3
+    const val AI_CTRL_TTS_END: Int = 4
+    const val AI_CTRL_INTERRUPT: Int = 5
+    const val AI_CTRL_SESSION_END: Int = 6
+    const val AI_CTRL_ERROR: Int = 7
+    const val AI_STATE_SESSION_BEGIN: Int = 135
+    const val AI_STATE_SESSION_END: Int = 136
+    const val AI_STATE_SPEECH_START: Int = 137
+    const val AI_STATE_SPEECH_END: Int = 138
+    const val AI_STATE_MODE_CHANGED: Int = 139
+    const val AI_STATE_BARGE_IN: Int = 140
+    const val AI_STATE_ERROR: Int = 141
+    const val AI_STATE_TTS_DONE: Int = 142
+    const val AI_MODE_REALTIME: Int = 0
+    const val AI_MODE_PTT: Int = 1
+    const val AI_PHASE_LISTEN: Int = 0
+    const val AI_PHASE_THINK: Int = 1
+    const val AI_PHASE_SPEAK: Int = 2
+    const val AI_PHASE_ERROR: Int = 3
+    const val AI_ACK_OK: Int = 0
+    const val AI_ACK_UNSUPPORTED: Int = 1
+    const val AI_ACK_BUSY: Int = 2
+    const val AI_ACK_MTU_TOO_SMALL: Int = 3
+    const val AI_SESSION_END_USER_EXIT: Int = 0
+    const val AI_SESSION_END_DISCONNECT: Int = 1
+    const val AI_SESSION_END_ERROR: Int = 2
+    const val AI_SPEECH_END_VAD: Int = 0
+    const val AI_SPEECH_END_PTT_RELEASE: Int = 1
+    const val AI_SPEECH_END_MAX_DURATION: Int = 2
+    const val AI_SPEECH_END_ABORTED: Int = 3
+    const val AI_TTS_END_OK: Int = 0
+    const val AI_TTS_END_INTERRUPTED: Int = 1
+    const val AI_TTS_END_FAILED: Int = 2
+    const val AI_TTS_END_TIMEOUT: Int = 3
+    const val AI_BARGE_KEY: Int = 0
+    const val AI_BARGE_TOUCH: Int = 1
+    const val AI_ERR_NONE: Int = 0
+    const val AI_ERR_MIC_FAIL: Int = 1
+    const val AI_ERR_ASR_FAIL: Int = 2
+    const val AI_ERR_LLM_FAIL: Int = 3
+    const val AI_ERR_TTS_FAIL: Int = 4
+    const val AI_ERR_TIMEOUT: Int = 5
+    const val AI_ERR_STREAM_LOSS: Int = 6
+    const val AI_ERR_BAD_FRAME: Int = 7
+    const val AI_ERR_NO_SPEECH: Int = 8
+    const val AI_ERR_BUSY: Int = 9
+    const val AI_ERR_UNSUPPORTED: Int = 10
+    const val AI_THINK_TIMEOUT_MS: Long = 20000L
+    const val AI_SPEAK_STALL_MS: Long = 1500L
+    const val AI_CAPTURE_TAIL_MS: Long = 2000L
 
     // ================== 媒体控制 ==================
     const val MEDIA_CMD_PLAY: Int = 242

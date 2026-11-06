@@ -95,6 +95,7 @@ def gen_c(p):
             L.append(f"#define {cname}_{ch.upper()}_UUID      {c_hex(parse_num(cuuid))}")
         L.append("")
     img, voi, med = p["image"], p["voice"], p["media"]
+    vst, ai = p["voice_stream"], p["ai"]
     w, t = p["wifi_cfg"], p["time_sync"]
     cfg, cat = p["config"], p["notify_categories"]
     ned = p["nfc_edit_errs"]
@@ -135,6 +136,36 @@ def gen_c(p):
         f"#define VOICE_DOWNLINK_CH      {voi['downlink_channels']}",
         f"#define VOICE_MAX_PAYLOAD      {voi['max_payload']}   /* MTU 512 - 3B notify 头 */",
         f"#define VOICE_RX_BUF_CAP       {voi['rx_buffer_max']}   /* 下行重组缓冲上限 1MB */",
+        "",
+        "/* ---- AI 对话流式语音 0x0C01/0x0C02 (v1.6) ---- */",
+        f"#define VS_MAGIC0              {c_hex(parse_num(vst['magic0']))}   /* 'V' */",
+        f"#define VS_MAGIC1              {c_hex(parse_num(vst['magic1']))}   /* 'S', 与旧 VA(0x41) 区分 */",
+        f"#define VS_HDR_SIZE            {vst['hdr_size']}   /* magic 2 + session 4 + seq 2 + flags + len 2 + sr 2 + ch + codec + rsv */",
+        f"#define VS_FLAG_FIRST          {vst['flag_first']}   /* bit0 本句首帧 */",
+        f"#define VS_FLAG_LAST           {vst['flag_last']}   /* bit1 本句末帧 */",
+        f"#define VS_SAMPLE_RATE         {vst['sample_rate']}",
+        f"#define VS_CHANNELS            {vst['channels']}",
+        f"#define VS_CODEC_PCM16         {vst['codec_pcm16']}",
+        f"#define VS_MAX_PAYLOAD         {vst['max_payload']}   /* MTU 512 - 3B ATT - 16B VS 头 */",
+        f"#define AI_TURN_MAX_MS         {vst['turn_max_ms']}   /* 单句上限 30s */",
+        f"#define AI_TURN_MAX_BYTES      {vst['turn_max_bytes']}   /* 单句上限 960KB */",
+        "",
+        "/* ---- AI 会话 0x0C03 ai_ctrl / 0x0C04 ai_state (v1.6) ---- */",
+        f"#define AI_MSG_HDR_SIZE        {ai['msg_hdr_size']}   /* [type 1B][len 1B] */",
+        f"#define AI_PAYLOAD_MAX         {ai['payload_max']}",
+        *[f"#define AI_CTRL_{k.upper():<14} {c_hex(parse_num(v))}" for k, v in ai["ctrl"].items()],
+        *[f"#define AI_STATE_{k.upper():<14} {c_hex(parse_num(v))}" for k, v in ai["state"].items()],
+        *[f"#define AI_MODE_{k.upper():<15} {v}" for k, v in ai["mode"].items()],
+        *[f"#define AI_PHASE_{k.upper():<14} {v}" for k, v in ai["phase"].items()],
+        *[f"#define AI_ACK_{k.upper():<16} {v}" for k, v in ai["session_ack_reason"].items()],
+        *[f"#define AI_SESSION_END_{k.upper():<8} {v}" for k, v in ai["session_end_reason"].items()],
+        *[f"#define AI_SPEECH_END_{k.upper():<9} {v}" for k, v in ai["speech_end_reason"].items()],
+        *[f"#define AI_TTS_END_{k.upper():<12} {v}" for k, v in ai["tts_end_reason"].items()],
+        *[f"#define AI_BARGE_{k.upper():<13} {v}" for k, v in ai["barge_trigger"].items()],
+        *[f"#define AI_ERR_{k.upper():<15} {v}" for k, v in ai["err"].items()],
+        f"#define AI_THINK_TIMEOUT_MS    {ai['think_timeout_ms']}",
+        f"#define AI_SPEAK_STALL_MS      {ai['speak_stall_ms']}",
+        f"#define AI_CAPTURE_TAIL_MS     {ai['capture_tail_ms']}",
         "",
         "/* ---- 媒体控制 ---- */",
         f"#define MEDIA_CMD_PLAY         {c_hex(parse_num(med['cmd_play']))}",
@@ -238,6 +269,7 @@ def gen_kt(p):
     L.append("    fun shortOf(uuid: UUID): Int = ((uuid.mostSignificantBits shr 32) and 0xFFFF).toInt()")
     L.append("")
     img, voi, med = p["image"], p["voice"], p["media"]
+    vst, ai = p["voice_stream"], p["ai"]
     w, t = p["wifi_cfg"], p["time_sync"]
     cfg, cat = p["config"], p["notify_categories"]
     ned = p["nfc_edit_errs"]
@@ -277,6 +309,36 @@ def gen_kt(p):
         f"    const val VOICE_DOWNLINK_SR: Int = {voi['downlink_sample_rate']}",
         f"    const val VOICE_DOWNLINK_CH: Int = {voi['downlink_channels']}",
         f"    const val VOICE_RX_BUFFER_MAX: Int = {voi['rx_buffer_max']}  // 下行重组缓冲上限 1MB",
+        "",
+        "    // ================== AI 对话流式语音 0x0C01/0x0C02 (v1.6) ==================",
+        f"    const val VS_MAGIC0: Int = {parse_num(vst['magic0'])}   // 'V'",
+        f"    const val VS_MAGIC1: Int = {parse_num(vst['magic1'])}   // 'S', 与旧 VA(0x41) 区分",
+        f"    const val VS_HDR_SIZE: Int = {vst['hdr_size']}",
+        f"    const val VS_FLAG_FIRST: Int = {vst['flag_first']}   // bit0 本句首帧",
+        f"    const val VS_FLAG_LAST: Int = {vst['flag_last']}   // bit1 本句末帧",
+        f"    const val VS_SAMPLE_RATE: Int = {vst['sample_rate']}",
+        f"    const val VS_CHANNELS: Int = {vst['channels']}",
+        f"    const val VS_CODEC_PCM16: Int = {vst['codec_pcm16']}",
+        f"    const val VS_MAX_PAYLOAD: Int = {vst['max_payload']}   // MTU 512 - 3B ATT - 16B VS 头",
+        f"    const val AI_TURN_MAX_MS: Long = {vst['turn_max_ms']}L",
+        f"    const val AI_TURN_MAX_BYTES: Int = {vst['turn_max_bytes']}",
+        "",
+        "    // ================== AI 会话 0x0C03 ai_ctrl / 0x0C04 ai_state (v1.6) ==================",
+        f"    const val AI_MSG_HDR_SIZE: Int = {ai['msg_hdr_size']}   // [type 1B][len 1B]",
+        f"    const val AI_PAYLOAD_MAX: Int = {ai['payload_max']}",
+        *[f"    const val AI_CTRL_{k.upper()}: Int = {parse_num(v)}" for k, v in ai["ctrl"].items()],
+        *[f"    const val AI_STATE_{k.upper()}: Int = {parse_num(v)}" for k, v in ai["state"].items()],
+        *[f"    const val AI_MODE_{k.upper()}: Int = {v}" for k, v in ai["mode"].items()],
+        *[f"    const val AI_PHASE_{k.upper()}: Int = {v}" for k, v in ai["phase"].items()],
+        *[f"    const val AI_ACK_{k.upper()}: Int = {v}" for k, v in ai["session_ack_reason"].items()],
+        *[f"    const val AI_SESSION_END_{k.upper()}: Int = {v}" for k, v in ai["session_end_reason"].items()],
+        *[f"    const val AI_SPEECH_END_{k.upper()}: Int = {v}" for k, v in ai["speech_end_reason"].items()],
+        *[f"    const val AI_TTS_END_{k.upper()}: Int = {v}" for k, v in ai["tts_end_reason"].items()],
+        *[f"    const val AI_BARGE_{k.upper()}: Int = {v}" for k, v in ai["barge_trigger"].items()],
+        *[f"    const val AI_ERR_{k.upper()}: Int = {v}" for k, v in ai["err"].items()],
+        f"    const val AI_THINK_TIMEOUT_MS: Long = {ai['think_timeout_ms']}L",
+        f"    const val AI_SPEAK_STALL_MS: Long = {ai['speak_stall_ms']}L",
+        f"    const val AI_CAPTURE_TAIL_MS: Long = {ai['capture_tail_ms']}L",
         "",
         "    // ================== 媒体控制 ==================",
         f"    const val MEDIA_CMD_PLAY: Int = {parse_num(med['cmd_play'])}",

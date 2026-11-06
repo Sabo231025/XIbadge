@@ -1,6 +1,6 @@
 {
   "_comment": "电子吧唧 BLE 协议单一真源 (Single Source of Truth)。双端常量由此文件生成: tools/gen_ble_protocol.py -> 固件 ble_protocol.h + APP BleProtocolGen.kt。修改协议时只改这里, 然后运行生成脚本, 禁止手改生成文件。",
-  "protocol_version": "1.5",
+  "protocol_version": "1.6",
   "device_name": "XI-BADGE",
   "services": {
     "image": {
@@ -16,7 +16,9 @@
       "inst_id": "0x0C",
       "chars": {
         "tx": "0x0C01",
-        "rx": "0x0C02"
+        "rx": "0x0C02",
+        "ai_ctrl": "0x0C03",
+        "ai_state": "0x0C04"
       }
     },
     "media": {
@@ -107,7 +109,7 @@
     "_ext_comment": "通用文件上传按扩展名分派: .jpg/.jpeg=切壁纸 .gif=切动态壁纸 .mp3/.wav/.avi/.mjpeg=仅存储(供NFC规则/媒体播放) .txt=存储(nfc_map.txt 自动热重载); 其他扩展名 result=8 拒绝"
   },
   "voice": {
-    "_comment": "语音帧双向一致: [magic 'VA' 2B][total_len 4B LE][codec 1B][sr 2B LE][ch 1B] + PCM",
+    "_comment": "旧语音帧(保留不动, 零回归): 双向 VA [magic 'VA' 2B][total_len 4B LE][codec 1B][sr 2B LE][ch 1B] + PCM。仅 VoicePage 文本朗读/旧 PTT 回传使用; AI 对话改走 voice_stream。",
     "magic": "0x4156",
     "hdr_size": 10,
     "uplink_sample_rate": 16000,
@@ -117,6 +119,106 @@
     "max_payload": 509,
     "_max_payload_comment": "MTU 512 - 3B notify 头",
     "rx_buffer_max": 1048576
+  },
+  "voice_stream": {
+    "_comment": "AI 对话流式语音帧 (v1.6): 16B 头 [magic 'VS' 2B][session_id u32 LE][seq u16 LE][flags 1B][payload_len u16 LE][sr u16 LE][ch 1B][codec 1B][rsv 1B] + PCM。上行 0x0C01 notify(设备麦克风→APP), 下行 0x0C02 write(APP TTS→设备扬声器)。与旧 VA 头按 magic 第二位区分; 不再需要预给 total_len。",
+    "magic0": "0x56",
+    "magic1": "0x53",
+    "_magic_comment": "magic0='V'(0x56), magic1='S'(0x53); 旧 VA 为 0x56/0x41",
+    "hdr_size": 16,
+    "flag_first": 1,
+    "flag_last": 2,
+    "_flag_comment": "bit0=FIRST 本句首帧, bit1=LAST 本句末帧, 其余保留 0",
+    "sample_rate": 16000,
+    "channels": 1,
+    "codec_pcm16": 0,
+    "max_payload": 493,
+    "_max_payload_comment": "MTU 512 - 3B ATT 头 - 16B VS 头 = 493; 10ms@16k/16bit/单声道 = 320B, 单帧可容纳",
+    "turn_max_ms": 30000,
+    "turn_max_bytes": 983040,
+    "_turn_comment": "单句上限 30s / 960KB(30s*32KB/s); 超限整句作废并回 AI_ERR_TIMEOUT",
+    "reserved": 0
+  },
+  "ai": {
+    "_comment": "AI 对话会话协议 (v1.6): 0x0C03 ai_ctrl(APP→设备, Write 有响应) / 0x0C04 ai_state(设备→APP, Notify)。消息头 2B [type 1B][len 1B](len 为负载字节数, 不含信封)。会话由设备在 0x0C04 发 session_begin 发起, APP 回 session_ack; 断句在设备 VAD。",
+    "msg_hdr_size": 2,
+    "payload_max": 238,
+    "_payload_comment": "2B 信封 + 负载; 控制包实际最大 10B, 238 为留白上限",
+    "ctrl": {
+      "session_ack": "0x01",
+      "state": "0x02",
+      "tts_begin": "0x03",
+      "tts_end": "0x04",
+      "interrupt": "0x05",
+      "session_end": "0x06",
+      "error": "0x07"
+    },
+    "_ctrl_comment": "APP→设备: session_ack(session_id u32, ok u8, reason u8) / state(session_id u32, turn_id u16, phase u8, code u8) / tts_begin(session_id, turn_id) / tts_end(session_id, turn_id, reason u8) / interrupt(session_id, turn_id, reason u8) / session_end(session_id, reason u8) / error(session_id, code u8)",
+    "state": {
+      "session_begin": "0x87",
+      "session_end": "0x88",
+      "speech_start": "0x89",
+      "speech_end": "0x8A",
+      "mode_changed": "0x8B",
+      "barge_in": "0x8C",
+      "error": "0x8D",
+      "tts_done": "0x8E"
+    },
+    "_state_comment": "设备→APP: session_begin(session_id u32, mode u8, ver u8) / session_end(session_id, reason u8) / speech_start(session_id, turn_id u16) / speech_end(session_id, turn_id, frames u16, dur_ms u16, reason u8) / mode_changed(session_id, mode u8) / barge_in(session_id, turn_id, trigger u8) / error(session_id, code u8) / tts_done(session_id, turn_id, played_ms u16)。v1.6 不做 TEXT 字幕。",
+    "mode": {
+      "realtime": 0,
+      "ptt": 1
+    },
+    "phase": {
+      "listen": 0,
+      "think": 1,
+      "speak": 2,
+      "error": 3
+    },
+    "session_ack_reason": {
+      "ok": 0,
+      "unsupported": 1,
+      "busy": 2,
+      "mtu_too_small": 3
+    },
+    "session_end_reason": {
+      "user_exit": 0,
+      "disconnect": 1,
+      "error": 2
+    },
+    "speech_end_reason": {
+      "vad": 0,
+      "ptt_release": 1,
+      "max_duration": 2,
+      "aborted": 3
+    },
+    "tts_end_reason": {
+      "ok": 0,
+      "interrupted": 1,
+      "failed": 2,
+      "timeout": 3
+    },
+    "barge_trigger": {
+      "key": 0,
+      "touch": 1
+    },
+    "err": {
+      "none": 0,
+      "mic_fail": 1,
+      "asr_fail": 2,
+      "llm_fail": 3,
+      "tts_fail": 4,
+      "timeout": 5,
+      "stream_loss": 6,
+      "bad_frame": 7,
+      "no_speech": 8,
+      "busy": 9,
+      "unsupported": 10
+    },
+    "think_timeout_ms": 20000,
+    "speak_stall_ms": 1500,
+    "capture_tail_ms": 2000,
+    "_timing_comment": "think_timeout: 从 speech_end 到首个 TTS PCM 的上限; speak_stall: 说话态两段 PCM 的最大间隔; capture_tail: 收到 VS LAST 后等待 speech_end 的上限"
   },
   "media": {
     "cmd_play": "0xF2",
