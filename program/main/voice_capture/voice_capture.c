@@ -559,6 +559,7 @@ static void ptt_task(void *arg)
     bool short_pending = false;          /* 等双击窗口结束才发 SHORT */
     int64_t short_deadline = 0;
     int64_t last_short_rel = 0;
+    bool second_tap = false;             /* 当前这次按压是双击的第二拍 */
 
     while (1) {
 #ifdef CONFIG_ESP_TASK_WDT_EN
@@ -571,7 +572,19 @@ static void ptt_task(void *arg)
             if (press_start < 0) {
                 press_start = now;
                 long_fired = very_long_fired = false;
-                if (s_key_cb) key_emit(VC_KEY_PRESS, 0);
+                /* 双击窗口按「第一次松开 → 第二次按下」计。原来按「松 → 松」计，
+                 * 第二拍只要按住超过窗口，待发 SHORT 就会中途先发出去，于是双击
+                 * 退化成一前一后两次 SHORT（进页 + 退出/不切模式）。这里只要第二
+                 * 次在窗口内按下，就取消待发 SHORT，等这次松开统一发 DOUBLE。
+                 * 第二拍不再补发 PRESS（按键语义已由上一拍确定）。 */
+                if (short_pending &&
+                    (now - last_short_rel) <= (int64_t)KEY_DOUBLE_GAP_MS * 1000) {
+                    short_pending = false;
+                    second_tap = true;
+                } else {
+                    second_tap = false;
+                }
+                if (s_key_cb && !second_tap) key_emit(VC_KEY_PRESS, 0);
             } else {
                 uint32_t dur = (uint32_t)((now - press_start) / 1000);
                 if (s_key_cb && !long_fired && dur >= KEY_LONG_MS) {
@@ -587,6 +600,8 @@ static void ptt_task(void *arg)
             uint32_t dur = (uint32_t)((now - press_start) / 1000);
             press_start = -1;
             bool was_long = long_fired;
+            bool was_second = second_tap;
+            second_tap = false;
             long_fired = very_long_fired = false;
 
             if (s_key_cb == NULL) {
@@ -599,21 +614,18 @@ static void ptt_task(void *arg)
                 if (dur >= KEY_DEBOUNCE_MS) {
                     key_emit(VC_KEY_RELEASE, dur);
                 }
-                if (dur >= KEY_DEBOUNCE_MS && dur < KEY_SHORT_MAX_MS) {
-                    if (short_pending &&
-                        (now - last_short_rel) <= (int64_t)KEY_DOUBLE_GAP_MS * 1000) {
-                        short_pending = false;
+                if (was_second) {
+                    /* 第二拍松开 = 双击；第二拍若被按住超过短按上限，按长按处理 */
+                    if (dur < KEY_SHORT_MAX_MS) {
                         key_emit(VC_KEY_DOUBLE, dur);
-                    } else {
-                        short_pending = true;
-                        short_deadline = now + (int64_t)KEY_DOUBLE_GAP_MS * 1000;
-                        last_short_rel = now;
+                    } else if (!was_long) {
+                        key_emit(VC_KEY_LONG, dur);
                     }
+                } else if (dur >= KEY_DEBOUNCE_MS && dur < KEY_SHORT_MAX_MS) {
+                    short_pending = true;
+                    short_deadline = now + (int64_t)KEY_DOUBLE_GAP_MS * 1000;
+                    last_short_rel = now;
                 } else if (dur >= KEY_SHORT_MAX_MS) {
-                    if (short_pending) {   /* 先补发上一拍的短按，避免被长按吞掉 */
-                        short_pending = false;
-                        key_emit(VC_KEY_SHORT, 0);
-                    }
                     if (!was_long) {
                         key_emit(VC_KEY_LONG, dur);   /* 轮询错过 800ms 边沿时补发 */
                     }

@@ -314,11 +314,13 @@ static void key_apply(int ev, uint32_t dur)
         break;
     case VC_KEY_RELEASE:
         if (s_mode == AI_MODE_PTT) {
-            s_key_guard_until = now + 600000;   /* 600ms：吞掉本次按键补发的 SHORT/DOUBLE */
             if (dur < 300) {
-                ESP_LOGI(TAG, "PTT 松开 %ums（过短，按短按处理）-> 退出", (unsigned)dur);
-                ai_page_close();
+                /* 过短的一拍不立刻退出：留待 350ms 后的 SHORT（退出）或第二拍
+                 * 到达时的 DOUBLE（切模式）。否则双击的第一拍就把页面关掉，
+                 * 双击永远无法切换模式。 */
+                ESP_LOGI(TAG, "PTT 松开 %ums（过短）-> 等待短按判定", (unsigned)dur);
             } else {
+                s_key_guard_until = now + 600000;   /* 600ms：吞掉本次按键补发的 SHORT/DOUBLE */
                 set_state_text("长按  待说话");
                 ESP_LOGI(TAG, "PTT 松开 %ums -> 提交（P0 壳无音频）", (unsigned)dur);
             }
