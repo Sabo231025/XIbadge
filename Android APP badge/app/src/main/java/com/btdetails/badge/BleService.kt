@@ -271,16 +271,17 @@ class BleService : Service() {
      * 现象是"数据明明全发完了, 固件却等 3s 收不到尾包 → 降级按无校验落盘"。 */
     private suspend fun BluetoothGatt.writeWithBackoff(
         ch: BluetoothGattCharacteristic,
-        data: ByteArray
+        data: ByteArray,
+        writeType: Int = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
     ): Int {
-        var st = safeWrite(ch, data, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+        var st = safeWrite(ch, data, writeType)
         var retry = 0
         while ((st == GATT_STATUS_WRITE_BUSY || st == GATT_STATUS_CONGESTED) &&
             retry < WRITE_BUSY_RETRY_MAX
         ) {
             retry++
             delay(WRITE_BUSY_BACKOFF_MS * retry)
-            st = safeWrite(ch, data, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+            st = safeWrite(ch, data, writeType)
         }
         if (retry > 0) {
             Log.w(TAG, "写入遇忙(${WRITE_BUSY_RETRY_MAX} 上限内重试 $retry 次), 最终 status=$st")
@@ -331,6 +332,9 @@ class BleService : Service() {
     private var charDevInfo: BluetoothGattCharacteristic? = null
     private var charVoiceTx: BluetoothGattCharacteristic? = null
     private var charVoiceRx: BluetoothGattCharacteristic? = null
+    /** v1.6 AI 会话控制（APP→设备）与状态（设备→APP） */
+    private var charAiCtrl: BluetoothGattCharacteristic? = null
+    private var charAiState: BluetoothGattCharacteristic? = null
     // Phase 2 预留（发现后即可用）
     private var charNotifyText: BluetoothGattCharacteristic? = null
     private var charNotifyAck: BluetoothGattCharacteristic? = null
@@ -424,6 +428,16 @@ class BleService : Service() {
     /** 设备能力集：固件实际暴露的 16-bit 服务 UUID 短值集合（UI 据此隐藏未实现的功能入口） */
     private val _capabilities = MutableStateFlow<Set<Int>>(emptySet())
     val capabilities: StateFlow<Set<Int>> = _capabilities.asStateFlow()
+
+    /* ---- AI 对话会话 (v1.6) ---- */
+    /** 设备 AI 会话是否占用 0x0C02 下行；为 true 时旧语音页的 PTT/文本朗读必须让路 */
+    private val _aiSessionActive = MutableStateFlow(false)
+    val aiSessionActive: StateFlow<Boolean> = _aiSessionActive.asStateFlow()
+
+    /** 由 AiSessionController 在 SESSION_BEGIN/SESSION_END 时更新（唯一写入点） */
+    fun setAiSessionActive(active: Boolean) {
+        _aiSessionActive.value = active
+    }
 
     // ---- 上行语音重组状态（固件 voice_send_audio：首包带 VA 头，续传包为纯 PCM）----
     @Volatile private var voiceRxExpectedTotal = 0
@@ -769,6 +783,7 @@ class BleService : Service() {
         charWrite = null; charEdit = null; charMediaCtrl = null
         charWifiCfg = null; charTimeSync = null; charDevInfo = null
         charVoiceTx = null; charVoiceRx = null; charNotifyText = null
+        charAiCtrl = null; charAiState = null
         charNotifyAck = null; charCaptureUid = null
         charFileRead = null; charFileWrite = null; charExecUid = null
         charConfigWrite = null
@@ -869,6 +884,8 @@ class BleService : Service() {
             g.getService(BleProtocol.SERVICE_VOICE)?.let {
                 charVoiceTx = it.getCharacteristic(BleProtocol.CHAR_VOICE_TX)
                 charVoiceRx = it.getCharacteristic(BleProtocol.CHAR_VOICE_RX)
+                charAiCtrl = it.getCharacteristic(BleProtocol.CHAR_VOICE_AI_CTRL)
+                charAiState = it.getCharacteristic(BleProtocol.CHAR_VOICE_AI_STATE)
             }
             // === 可选服务：WiFi / 时间 / 设备信息（固件未实现则为null，调用处null安全降级） ===
             g.getService(BleProtocol.SERVICE_WIFI_CFG)?.let {
@@ -948,6 +965,7 @@ class BleService : Service() {
                 Log.i(TAG, "图传结果回传: ${if (imageResultSupported) "已订阅" else "订阅失败，将按超时判定"}")
                 g.negotiateMtu()
                 charVoiceTx?.let { g.subscribeNotify(it) }
+                charAiState?.let { g.subscribeNotify(it) }
                 finishConnection(g)
             }
         }
@@ -2398,6 +2416,11 @@ class BleService : Service() {
 
     fun sendVoicePcm(pcm: ByteArray) {
         if (pcm.isEmpty()) return
+        // v1.6: 设备 AI 会话独占 0x0C02, 旧链路(语音页 PTT/文本朗读)让路避免两路音频交错
+        if (_aiSessionActive.value) {
+            Log.d(TAG, "AI 会话进行中, 旧语音下行丢弃 ${pcm.size}B")
+            return
+        }
         if (voiceTxCh.trySend(pcm).isFailure) {
             Log.w(TAG, "语音下行队列已满, 丢弃 ${pcm.size}B")
             return
@@ -2475,13 +2498,176 @@ class BleService : Service() {
         }
     }
 
+    /* -------------------- AI 会话下行 (v1.6) --------------------
+     * 与旧 voiceTxCh 分离: AI 的 ai_ctrl(0x0C03) 与 VS PCM(0x0C02) 走同一个串行队列,
+     * 保证 TTS_BEGIN → PCM → TTS_END 的发送顺序; 旧链路(VA@44.1k)完全不动。
+     * flushAiTx() 用于打断: 清空排队 + 递增代次, 在途累积块按代次丢弃。 */
+    private sealed class AiTxMsg(val epoch: Int) {
+        class Ctrl(val frame: ByteArray, epoch: Int) : AiTxMsg(epoch)
+        /** pcm 为空且 last=true 时表示"本句结束，把已累积的尾部打上 LAST" */
+        class Pcm(val sessionId: Int, val pcm: ByteArray, val last: Boolean, epoch: Int) : AiTxMsg(epoch)
+    }
+
+    private val aiTxCh = Channel<AiTxMsg>(Channel.UNLIMITED)
+    private val aiTxPumpOn = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var aiTxEpoch = 0
+    /** 下行合并目标: 约 100ms @16k/16bit/单声道 = 3200B */
+    private val AI_PCM_MERGE_BYTES = 3200
+
+    /** 控制帧（0x0C03）：小包、低频，用 Write 有响应保证可靠 */
+    fun sendAiCtrl(frame: ByteArray) {
+        aiTxCh.trySend(AiTxMsg.Ctrl(frame, aiTxEpoch))
+        startAiTxPump()
+    }
+
+    /**
+     * 下行 TTS PCM（0x0C02, VS@16k mono）。
+     * @param last 本句最后一个数据块；控制器在 TTS 结束时发一个空块 + last=true 作为收尾标记
+     */
+    fun sendAiPcm(sessionId: Int, pcm: ByteArray, last: Boolean) {
+        if (pcm.isEmpty() && !last) return
+        aiTxCh.trySend(AiTxMsg.Pcm(sessionId, pcm, last, aiTxEpoch))
+        startAiTxPump()
+    }
+
+    /** 打断/会话结束: 丢弃排队音频与在途累积块（不影响之后新代次的控制帧） */
+    fun flushAiTx() {
+        aiTxEpoch++
+        while (aiTxCh.tryReceive().isSuccess) { /* drain */ }
+        Log.i(TAG, "AI 下行已 flush, 新代次=$aiTxEpoch")
+    }
+
+    private fun startAiTxPump() {
+        if (!aiTxPumpOn.compareAndSet(false, true)) return
+        scope.launch(gattDispatcher) { aiTxPump() }
+    }
+
+    private suspend fun aiTxPump() {
+        val acc = ByteArrayOutputStream(4096)
+        var epochSeen = aiTxEpoch
+        var sessionId = 0
+        var seq = 0
+        try {
+            while (true) {
+                val msg = aiTxCh.receive()
+                if (msg.epoch != epochSeen) {
+                    // 发生过打断: 丢弃旧代次的累积音频, 序号归零等待新句
+                    acc.reset(); seq = 0; epochSeen = msg.epoch
+                }
+                when (msg) {
+                    is AiTxMsg.Ctrl -> {
+                        // 控制帧前必须先落地已累积音频(非末帧), 保持顺序
+                        if (acc.size() > 0) seq = emitAiPcm(acc, sessionId, seq, final = false)
+                        writeAiCtrl(msg.frame)
+                    }
+                    is AiTxMsg.Pcm -> {
+                        if (sessionId != msg.sessionId) {
+                            if (acc.size() > 0) seq = emitAiPcm(acc, sessionId, seq, final = false)
+                            acc.reset(); seq = 0
+                        }
+                        sessionId = msg.sessionId
+                        if (msg.pcm.isNotEmpty()) acc.write(msg.pcm)
+                        if (msg.last) {
+                            seq = emitAiPcm(acc, sessionId, seq, final = true)
+                            acc.reset(); seq = 0
+                        } else if (acc.size() >= AI_PCM_MERGE_BYTES) {
+                            // 保留尾部一帧, 以便 TTS 结束时仍有帧可以打 LAST
+                            seq = emitAiPcm(acc, sessionId, seq, final = false)
+                        }
+                    }
+                }
+            }
+        } finally {
+            aiTxPumpOn.set(false)
+        }
+    }
+
+    /** 把累积音频切成 ≤MTU 的 VS 帧发送; final=true 时末帧带 LAST。返回新的 seq */
+    private suspend fun emitAiPcm(
+        acc: ByteArrayOutputStream,
+        sessionId: Int,
+        seqIn: Int,
+        final: Boolean
+    ): Int {
+        val g = gatt; val ch = charVoiceRx
+        if (g == null || ch == null) { acc.reset(); return seqIn }
+        var data = acc.toByteArray()
+        acc.reset()
+        if (data.isEmpty()) return seqIn
+        val maxPcm = aiPcmMaxPayload()
+        if (maxPcm < 2) {
+            Log.w(TAG, "MTU 过小(${negotiatedMtu})，AI 语音下行不可用")
+            return seqIn
+        }
+        /* 非末块保留最后一帧(≤maxPcm, 偶数)在 acc 里: 等 TTS_END 时再打 LAST。
+         * 否则最后一段音频已经以 last=false 发完, 收尾标记就无处可挂。 */
+        if (!final && data.size > maxPcm) {
+            val keep = minOf(maxPcm, data.size - 2).let { if (it % 2 == 1) it - 1 else it }
+            if (keep >= 2) {
+                acc.write(data, data.size - keep, keep)
+                data = data.copyOfRange(0, data.size - keep)
+            }
+        } else if (!final) {
+            // 不足一帧就先攒着
+            acc.write(data)
+            return seqIn
+        }
+        var seq = seqIn
+        var off = 0
+        while (off < data.size) {
+            val n = minOf(data.size - off, maxPcm)
+            val chunk = data.copyOfRange(off, off + n)
+            val frame = BleProtocol.buildVoiceStreamFrame(
+                sessionId = sessionId,
+                seq = seq and 0xFFFF,
+                pcm = chunk,
+                first = seq == 0,
+                last = final && off + n >= data.size
+            )
+            val st = g.writeWithBackoff(ch, frame)
+            if (st != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(TAG, "AI 语音帧写入失败 off=$off/${data.size} status=$st")
+                acc.reset()
+                return seq + 1
+            }
+            off += n; seq = (seq + 1) and 0xFFFF
+            delay(2)
+        }
+        return seq
+    }
+
+    private suspend fun writeAiCtrl(frame: ByteArray) {
+        val g = gatt; val ch = charAiCtrl
+        if (g == null || ch == null) {
+            Log.w(TAG, "AI 控制帧丢弃: 0x0C03 未发现")
+            return
+        }
+        val st = g.writeWithBackoff(
+            ch, frame, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        )
+        if (st != BluetoothGatt.GATT_SUCCESS) {
+            Log.w(TAG, "AI 控制帧写入失败 type=${frame[0]} status=$st")
+        }
+    }
+
+    /** 单帧 PCM 上限: MTU 512 → 493; 且必须为偶数(PCM16 单声道) */
+    private fun aiPcmMaxPayload(): Int =
+        (negotiatedMtu - 3 - BleProtocol.VS_HDR_SIZE)
+            .coerceAtMost(BleProtocol.VS_MAX_PAYLOAD)
+            .let { if (it % 2 == 1) it - 1 else it }
+
     @Volatile private var pttTimeoutJob: Job? = null
 
     /** P3.4: PTT 达到 60s 上限自动结束时通知 UI(页面据此结束录音态并提示) */
     private val _pttAutoStop = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val pttAutoStop: SharedFlow<Unit> = _pttAutoStop.asSharedFlow()
 
-    fun startPtt() {
+    /** @return false 表示 AI 会话占用中, 未开始录音（调用方应提示并回弹 UI） */
+    fun startPtt(): Boolean {
+        if (_aiSessionActive.value) {
+            Log.d(TAG, "AI 会话进行中, 拒绝旧 PTT 录音")
+            return false
+        }
         voiceManager.onPcmRecorded = { pcm -> sendVoicePcm(pcm) }
         voiceManager.startRecording()
         // P3.4: PTT 单次最长 PTT_MAX_DURATION_MS(60s). 到点自动松手, 防止按住忘记释放
@@ -2493,6 +2679,7 @@ class BleService : Service() {
             stopPtt()
             _pttAutoStop.tryEmit(Unit)
         }
+        return true
     }
     fun stopPtt() {
         pttTimeoutJob?.cancel(); pttTimeoutJob = null
