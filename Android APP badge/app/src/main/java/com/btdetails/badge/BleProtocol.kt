@@ -29,7 +29,7 @@ object BleProtocol {
      * 真源是 `BleProtocolGen` 头注释与固件 `program/main/ble/include/ble_protocol.h`
      * 的同步关系；升级协议时两处一并更新。
      */
-    const val VERSION: String = "1.5"
+    const val VERSION: String = "1.6"
 
     // ================== 服务/特征 UUID (真源: BleProtocolGen) ==================
     /** 图片传输服务 UUID (16-bit 0x0B00) */
@@ -41,6 +41,10 @@ object BleProtocol {
     val SERVICE_VOICE: UUID = BleProtocolGen.SERVICE_VOICE
     val CHAR_VOICE_TX: UUID = BleProtocolGen.CHAR_VOICE_TX   // Notify 设备→手机 16k 单声道
     val CHAR_VOICE_RX: UUID = BleProtocolGen.CHAR_VOICE_RX   // Write  手机→设备 44.1k 立体声
+    /** v1.6 AI 会话控制 APP→设备 (Write 有响应) */
+    val CHAR_VOICE_AI_CTRL: UUID = BleProtocolGen.CHAR_VOICE_AI_CTRL
+    /** v1.6 AI 会话语义状态 设备→APP (Notify) */
+    val CHAR_VOICE_AI_STATE: UUID = BleProtocolGen.CHAR_VOICE_AI_STATE
     val DESC_CCC: UUID = BleProtocolGen.DESC_CCC             // CCC 描述符
 
     /** 媒体控制服务 UUID (0x0D00) */
@@ -119,6 +123,86 @@ object BleProtocol {
     const val VOICE_MAX_PCM_DEFAULT: Int = 234
     /** 下行重组缓冲上限 1MB（与固件下行 1MB 上限匹配，防 OOM） */
     const val VOICE_RX_BUFFER_MAX: Int = BleProtocolGen.VOICE_RX_BUFFER_MAX
+
+    // ================== AI 对话流式语音 (v1.6) ==================
+    /* 16B VS 头: [magic 'VS' 2B][session_id u32 LE][seq u16 LE][flags 1B]
+     *            [payload_len u16 LE][sr u16 LE][ch 1B][codec 1B][rsv 1B] + PCM
+     * 上行 0x0C01 notify(设备麦克风→APP) / 下行 0x0C02 write(APP TTS→设备喇叭)。
+     * 与旧 VA 头并存, 按 magic 第二位区分; 不再预给 total_len。 */
+    val VS_MAGIC0: Int = BleProtocolGen.VS_MAGIC0
+    val VS_MAGIC1: Int = BleProtocolGen.VS_MAGIC1
+    val VS_HDR_SIZE: Int = BleProtocolGen.VS_HDR_SIZE
+    val VS_FLAG_FIRST: Int = BleProtocolGen.VS_FLAG_FIRST
+    val VS_FLAG_LAST: Int = BleProtocolGen.VS_FLAG_LAST
+    val VS_SAMPLE_RATE: Int = BleProtocolGen.VS_SAMPLE_RATE
+    val VS_CHANNELS: Int = BleProtocolGen.VS_CHANNELS
+    val VS_CODEC_PCM16: Int = BleProtocolGen.VS_CODEC_PCM16
+    /** MTU 512 时单帧最大 PCM 字节数；运行时按协商 MTU 收窄 */
+    val VS_MAX_PAYLOAD: Int = BleProtocolGen.VS_MAX_PAYLOAD
+    /** 单句上限 30s / 960KB，超限整句作废 */
+    val AI_TURN_MAX_MS: Long = BleProtocolGen.AI_TURN_MAX_MS
+    val AI_TURN_MAX_BYTES: Int = BleProtocolGen.AI_TURN_MAX_BYTES
+
+    // ================== AI 会话 0x0C03/0x0C04 (v1.6) ==================
+    val AI_MSG_HDR_SIZE: Int = BleProtocolGen.AI_MSG_HDR_SIZE
+    val AI_PAYLOAD_MAX: Int = BleProtocolGen.AI_PAYLOAD_MAX
+
+    object AiCtrlType {
+        val SESSION_ACK: Int = BleProtocolGen.AI_CTRL_SESSION_ACK
+        val STATE: Int = BleProtocolGen.AI_CTRL_STATE
+        val TTS_BEGIN: Int = BleProtocolGen.AI_CTRL_TTS_BEGIN
+        val TTS_END: Int = BleProtocolGen.AI_CTRL_TTS_END
+        val INTERRUPT: Int = BleProtocolGen.AI_CTRL_INTERRUPT
+        val SESSION_END: Int = BleProtocolGen.AI_CTRL_SESSION_END
+        val ERROR: Int = BleProtocolGen.AI_CTRL_ERROR
+    }
+
+    object AiStateType {
+        val SESSION_BEGIN: Int = BleProtocolGen.AI_STATE_SESSION_BEGIN
+        val SESSION_END: Int = BleProtocolGen.AI_STATE_SESSION_END
+        val SPEECH_START: Int = BleProtocolGen.AI_STATE_SPEECH_START
+        val SPEECH_END: Int = BleProtocolGen.AI_STATE_SPEECH_END
+        val MODE_CHANGED: Int = BleProtocolGen.AI_STATE_MODE_CHANGED
+        val BARGE_IN: Int = BleProtocolGen.AI_STATE_BARGE_IN
+        val ERROR: Int = BleProtocolGen.AI_STATE_ERROR
+        val TTS_DONE: Int = BleProtocolGen.AI_STATE_TTS_DONE
+    }
+
+    object AiPhase {
+        val LISTEN: Int = BleProtocolGen.AI_PHASE_LISTEN
+        val THINK: Int = BleProtocolGen.AI_PHASE_THINK
+        val SPEAK: Int = BleProtocolGen.AI_PHASE_SPEAK
+        val ERROR: Int = BleProtocolGen.AI_PHASE_ERROR
+    }
+
+    object AiErr {
+        val NONE: Int = BleProtocolGen.AI_ERR_NONE
+        val MIC_FAIL: Int = BleProtocolGen.AI_ERR_MIC_FAIL
+        val ASR_FAIL: Int = BleProtocolGen.AI_ERR_ASR_FAIL
+        val LLM_FAIL: Int = BleProtocolGen.AI_ERR_LLM_FAIL
+        val TTS_FAIL: Int = BleProtocolGen.AI_ERR_TTS_FAIL
+        val TIMEOUT: Int = BleProtocolGen.AI_ERR_TIMEOUT
+        val STREAM_LOSS: Int = BleProtocolGen.AI_ERR_STREAM_LOSS
+        val BAD_FRAME: Int = BleProtocolGen.AI_ERR_BAD_FRAME
+        val NO_SPEECH: Int = BleProtocolGen.AI_ERR_NO_SPEECH
+        val BUSY: Int = BleProtocolGen.AI_ERR_BUSY
+        val UNSUPPORTED: Int = BleProtocolGen.AI_ERR_UNSUPPORTED
+    }
+
+    /** APP 侧错误码 → 用户可读文案（日志/提示用，不进协议） */
+    fun aiErrorText(code: Int): String = when (code) {
+        AiErr.MIC_FAIL -> "设备麦克风异常"
+        AiErr.ASR_FAIL -> "语音识别失败"
+        AiErr.LLM_FAIL -> "模型回复失败"
+        AiErr.TTS_FAIL -> "语音合成失败"
+        AiErr.TIMEOUT -> "响应超时"
+        AiErr.STREAM_LOSS -> "语音数据丢帧"
+        AiErr.BAD_FRAME -> "语音帧格式非法"
+        AiErr.NO_SPEECH -> "没有听清"
+        AiErr.BUSY -> "设备忙"
+        AiErr.UNSUPPORTED -> "设备/APP 版本不支持"
+        else -> "未知错误($code)"
+    }
 
     // ================== 媒体控制 ==================
     val MEDIA_CMD_PLAY: Int = BleProtocolGen.MEDIA_CMD_PLAY
@@ -213,6 +297,186 @@ object BleProtocol {
         System.arraycopy(pcm, 0, frame, VOICE_HDR_SIZE, pcm.size)
         return frame
     }
+
+    // ================== AI 流式语音帧 (v1.6) ==================
+
+    /** 解析后的 16B VS 头（纯数据，不含 PCM） */
+    data class VoiceStreamHeader(
+        val sessionId: Int,
+        val seq: Int,
+        val flags: Int,
+        val payloadLen: Int,
+        val sampleRate: Int,
+        val channels: Int,
+        val codec: Int
+    ) {
+        val isFirst: Boolean get() = flags and BleProtocolGen.VS_FLAG_FIRST != 0
+        val isLast: Boolean get() = flags and BleProtocolGen.VS_FLAG_LAST != 0
+    }
+
+    /**
+     * 构建 VS 流式语音帧。
+     * @param sessionId 会话号（设备下发，原样回传）
+     * @param seq 本句内从 0 递增的序号
+     * @param first/last 本句首帧/末帧标记
+     * @throws IllegalArgumentException PCM 超过单帧上限或字节数为奇数（PCM16 单声道）
+     */
+    fun buildVoiceStreamFrame(
+        sessionId: Int,
+        seq: Int,
+        pcm: ByteArray,
+        first: Boolean,
+        last: Boolean,
+        sampleRate: Int = VS_SAMPLE_RATE,
+        channels: Int = VS_CHANNELS,
+        codec: Int = VS_CODEC_PCM16
+    ): ByteArray {
+        require(pcm.size <= VS_MAX_PAYLOAD) { "PCM ${pcm.size}B 超过单帧上限 $VS_MAX_PAYLOAD" }
+        require(pcm.size % 2 == 0) { "PCM16 单声道帧字节数必须为偶数: ${pcm.size}" }
+        val frame = ByteArray(VS_HDR_SIZE + pcm.size)
+        frame[0] = VS_MAGIC0.toByte()          // 'V'
+        frame[1] = VS_MAGIC1.toByte()          // 'S'
+        writeLe32(frame, 2, sessionId)
+        writeLe16(frame, 6, seq and 0xFFFF)
+        var flags = 0
+        if (first) flags = flags or BleProtocolGen.VS_FLAG_FIRST
+        if (last) flags = flags or BleProtocolGen.VS_FLAG_LAST
+        frame[8] = flags.toByte()
+        writeLe16(frame, 9, pcm.size)
+        writeLe16(frame, 11, sampleRate)
+        frame[13] = channels.toByte()
+        frame[14] = codec.toByte()
+        frame[15] = 0   // rsv
+        pcm.copyInto(frame, destinationOffset = VS_HDR_SIZE)
+        return frame
+    }
+
+    /**
+     * 解析 VS 头并做结构校验。
+     * @return 合法时返回头信息；magic/长度/采样率/声道/编解码任一不符返回 null（调用方按 BAD_FRAME 处理）
+     */
+    fun parseVoiceStreamHeader(data: ByteArray): VoiceStreamHeader? {
+        if (data.size < VS_HDR_SIZE) return null
+        if ((data[0].toInt() and 0xFF) != VS_MAGIC0) return null
+        if ((data[1].toInt() and 0xFF) != VS_MAGIC1) return null
+        val sessionId = readLe32(data, 2)
+        val seq = readLe16(data, 6)
+        val flags = data[8].toInt() and 0xFF
+        val payloadLen = readLe16(data, 9)
+        val sr = readLe16(data, 11)
+        val ch = data[13].toInt() and 0xFF
+        val codec = data[14].toInt() and 0xFF
+        if (payloadLen != data.size - VS_HDR_SIZE) return null
+        if (sr != VS_SAMPLE_RATE || ch != VS_CHANNELS || codec != VS_CODEC_PCM16) return null
+        if (payloadLen % 2 != 0) return null
+        return VoiceStreamHeader(sessionId, seq, flags, payloadLen, sr, ch, codec)
+    }
+
+    /** 是否是 VS 帧（供 BleService 分流旧 VA / 新 AI 链路） */
+    fun isVoiceStreamFrame(data: ByteArray): Boolean =
+        data.size >= VS_HDR_SIZE &&
+            (data[0].toInt() and 0xFF) == VS_MAGIC0 &&
+            (data[1].toInt() and 0xFF) == VS_MAGIC1
+
+    // ================== AI 会话消息 0x0C03/0x0C04 (v1.6) ==================
+
+    /** 解析后的 0x0C04 消息：type + 原始 payload */
+    data class AiStateMessage(val type: Int, val payload: ByteArray)
+
+    /** 结构校验 0x0C04 消息：[type 1B][len 1B][payload]；非法返回 null */
+    fun parseAiStateMessage(data: ByteArray): AiStateMessage? {
+        if (data.size < AI_MSG_HDR_SIZE) return null
+        val len = data[1].toInt() and 0xFF
+        if (len > AI_PAYLOAD_MAX) return null
+        if (data.size != AI_MSG_HDR_SIZE + len) return null
+        return AiStateMessage(data[0].toInt() and 0xFF, data.copyOfRange(AI_MSG_HDR_SIZE, data.size))
+    }
+
+    /** 构建 0x0C03 控制消息：[type 1B][len 1B][payload] */
+    fun buildAiCtrlFrame(type: Int, payload: ByteArray): ByteArray {
+        require(payload.size <= AI_PAYLOAD_MAX) {
+            "AI 控制负载 ${payload.size}B 超过上限 $AI_PAYLOAD_MAX"
+        }
+        val frame = ByteArray(AI_MSG_HDR_SIZE + payload.size)
+        frame[0] = type.toByte()
+        frame[1] = payload.size.toByte()
+        payload.copyInto(frame, destinationOffset = AI_MSG_HDR_SIZE)
+        return frame
+    }
+
+    fun buildAiCtrlSessionAck(sessionId: Int, ok: Boolean, reason: Int): ByteArray =
+        buildAiCtrlFrame(AiCtrlType.SESSION_ACK, ByteArray(6).also {
+            writeLe32(it, 0, sessionId)
+            it[4] = if (ok) BleProtocolGen.AI_ACK_OK.toByte() else reason.toByte()
+            it[5] = reason.toByte()
+        })
+
+    fun buildAiCtrlState(sessionId: Int, turnId: Int, phase: Int, code: Int): ByteArray =
+        buildAiCtrlFrame(AiCtrlType.STATE, ByteArray(8).also {
+            writeLe32(it, 0, sessionId)
+            writeLe16(it, 4, turnId)
+            it[6] = phase.toByte()
+            it[7] = code.toByte()
+        })
+
+    fun buildAiCtrlTtsBegin(sessionId: Int, turnId: Int): ByteArray =
+        buildAiCtrlFrame(AiCtrlType.TTS_BEGIN, ByteArray(6).also {
+            writeLe32(it, 0, sessionId)
+            writeLe16(it, 4, turnId)
+        })
+
+    fun buildAiCtrlTtsEnd(sessionId: Int, turnId: Int, reason: Int): ByteArray =
+        buildAiCtrlFrame(AiCtrlType.TTS_END, ByteArray(7).also {
+            writeLe32(it, 0, sessionId)
+            writeLe16(it, 4, turnId)
+            it[6] = reason.toByte()
+        })
+
+    fun buildAiCtrlInterrupt(sessionId: Int, turnId: Int, reason: Int): ByteArray =
+        buildAiCtrlFrame(AiCtrlType.INTERRUPT, ByteArray(7).also {
+            writeLe32(it, 0, sessionId)
+            writeLe16(it, 4, turnId)
+            it[6] = reason.toByte()
+        })
+
+    fun buildAiCtrlSessionEnd(sessionId: Int, reason: Int): ByteArray =
+        buildAiCtrlFrame(AiCtrlType.SESSION_END, ByteArray(5).also {
+            writeLe32(it, 0, sessionId)
+            it[4] = reason.toByte()
+        })
+
+    fun buildAiCtrlError(sessionId: Int, code: Int): ByteArray =
+        buildAiCtrlFrame(AiCtrlType.ERROR, ByteArray(5).also {
+            writeLe32(it, 0, sessionId)
+            it[4] = code.toByte()
+        })
+
+    /** 0x0C04 payload 读取工具（controller 用，避免重复手写位运算） */
+    fun aiMsgSessionId(m: AiStateMessage): Int = readLe32(m.payload, 0)
+    fun aiMsgTurnId(m: AiStateMessage): Int = readLe16(m.payload, 4)
+    fun aiMsgMode(m: AiStateMessage): Int = m.payload[4].toInt() and 0xFF
+    fun aiMsgVer(m: AiStateMessage): Int = m.payload[5].toInt() and 0xFF
+
+    private fun writeLe16(buf: ByteArray, at: Int, v: Int) {
+        buf[at] = (v and 0xFF).toByte()
+        buf[at + 1] = ((v shr 8) and 0xFF).toByte()
+    }
+
+    private fun writeLe32(buf: ByteArray, at: Int, v: Int) {
+        buf[at] = (v and 0xFF).toByte()
+        buf[at + 1] = ((v shr 8) and 0xFF).toByte()
+        buf[at + 2] = ((v shr 16) and 0xFF).toByte()
+        buf[at + 3] = ((v shr 24) and 0xFF).toByte()
+    }
+
+    private fun readLe16(buf: ByteArray, at: Int): Int =
+        (buf[at].toInt() and 0xFF) or ((buf[at + 1].toInt() and 0xFF) shl 8)
+
+    private fun readLe32(buf: ByteArray, at: Int): Int =
+        (buf[at].toInt() and 0xFF) or
+            ((buf[at + 1].toInt() and 0xFF) shl 8) or
+            ((buf[at + 2].toInt() and 0xFF) shl 16) or
+            ((buf[at + 3].toInt() and 0xFF) shl 24)
 
     /**
      * 构建图片头包 [0xFD][filename 22B][len 3B BE] = 26B

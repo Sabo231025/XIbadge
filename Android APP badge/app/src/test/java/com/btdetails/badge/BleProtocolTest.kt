@@ -2,6 +2,7 @@ package com.btdetails.badge
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -251,5 +252,114 @@ class BleProtocolTest {
         assertEquals(4 + name.size + 4 + content.size, frame.size)
         assertEquals(name.size, frame[0].toInt() and 0xFF)
         assertEquals(content.size, frame[4 + name.size].toInt() and 0xFF)
+    }
+
+    // ==================== v1.6 AI 对话流式语音 / 会话协议 ====================
+
+    @Test
+    fun voiceStreamFrame_buildAndParseRoundTrip() {
+        val pcm = ByteArray(320) { (it % 127).toByte() }
+        val f = BleProtocol.buildVoiceStreamFrame(
+            sessionId = 0x12345678, seq = 7, pcm = pcm, first = true, last = false
+        )
+        assertEquals(BleProtocol.VS_HDR_SIZE + 320, f.size)
+        assertEquals(BleProtocolGen.VS_MAGIC0, f[0].toInt() and 0xFF)   // 'V'
+        assertEquals(BleProtocolGen.VS_MAGIC1, f[1].toInt() and 0xFF)   // 'S'
+        val h = BleProtocol.parseVoiceStreamHeader(f)!!
+        assertEquals(0x12345678, h.sessionId)
+        assertEquals(7, h.seq)
+        assertTrue(h.isFirst)
+        assertTrue(!h.isLast)
+        assertEquals(320, h.payloadLen)
+        assertEquals(BleProtocol.VS_SAMPLE_RATE, h.sampleRate)
+        assertEquals(1, h.channels)
+        assertEquals(0, h.codec)
+        assertArrayEquals(pcm, f.copyOfRange(BleProtocol.VS_HDR_SIZE, f.size))
+    }
+
+    @Test
+    fun voiceStreamHeader_rejectsMalformed() {
+        val pcm = ByteArray(320)
+        val good = BleProtocol.buildVoiceStreamFrame(1, 0, pcm, first = true, last = true)
+        // 截断
+        assertNull(BleProtocol.parseVoiceStreamHeader(good.copyOfRange(0, 10)))
+        // payload_len 与尾部不符（丢片/拼接错位）
+        val badLen = good.copyOf(); badLen[9] = (321 and 0xFF).toByte(); badLen[10] = 1
+        assertNull(BleProtocol.parseVoiceStreamHeader(badLen))
+        // 采样率/声道/编解码不符
+        val badSr = good.copyOf(); badSr[11] = 44.toByte(); badSr[12] = 0xAC.toByte()   // 44100
+        assertNull(BleProtocol.parseVoiceStreamHeader(badSr))
+        val badCh = good.copyOf(); badCh[13] = 2.toByte()
+        assertNull(BleProtocol.parseVoiceStreamHeader(badCh))
+        val badCodec = good.copyOf(); badCodec[14] = 3.toByte()
+        assertNull(BleProtocol.parseVoiceStreamHeader(badCodec))
+        // 奇数字节 PCM16 非法
+        val odd = good.copyOf(good.size - 1)
+        assertNull(BleProtocol.parseVoiceStreamHeader(odd))
+    }
+
+    @Test
+    fun voiceStream_detectsNewFrameAgainstLegacyVa() {
+        val vs = BleProtocol.buildVoiceStreamFrame(1, 0, ByteArray(320), first = true, last = true)
+        val va = BleProtocol.buildVoiceFrame(ByteArray(32), 44100, 2)
+        assertTrue(BleProtocol.isVoiceStreamFrame(vs))
+        assertTrue(!BleProtocol.isVoiceStreamFrame(va))   // 'V''A' 不能被误判为新流
+        assertTrue(!BleProtocol.isVoiceStreamFrame(ByteArray(4)))
+        // 旧 VA 帧仍可被旧逻辑解析（本测试只确认 magic 不变）
+        assertEquals(BleProtocolGen.VOICE_MAGIC, (va[0].toInt() and 0xFF) or ((va[1].toInt() and 0xFF) shl 8))
+    }
+
+    @Test
+    fun aiCtrlState_envelopeAndFields() {
+        val f = BleProtocol.buildAiCtrlState(
+            sessionId = 0x01020304, turnId = 9,
+            phase = BleProtocol.AiPhase.SPEAK, code = BleProtocol.AiErr.TTS_FAIL
+        )
+        assertEquals(BleProtocol.AI_MSG_HDR_SIZE + 8, f.size)
+        assertEquals(BleProtocolGen.AI_CTRL_STATE, f[0].toInt())
+        assertEquals(8, f[1].toInt())
+        assertEquals(0x04, f[2].toInt() and 0xFF)   // session 低字节在前
+        assertEquals(0x03, f[3].toInt() and 0xFF)
+        assertEquals(0x02, f[4].toInt() and 0xFF)
+        assertEquals(0x01, f[5].toInt() and 0xFF)
+        assertEquals(9, f[6].toInt() and 0xFF)      // turn_id u16 LE
+        assertEquals(0, f[7].toInt() and 0xFF)
+        assertEquals(BleProtocol.AiPhase.SPEAK, f[8].toInt())
+        assertEquals(BleProtocol.AiErr.TTS_FAIL, f[9].toInt())
+    }
+
+    @Test
+    fun aiStateMessage_parseAndValidate() {
+        val payload = byteArrayOf(
+            0x78, 0x56, 0x34, 0x12,   // session_id 0x12345678
+            BleProtocolGen.AI_MODE_PTT.toByte(),
+            1                          // ver
+        )
+        val msg = BleProtocol.parseAiStateMessage(
+            byteArrayOf(BleProtocolGen.AI_STATE_SESSION_BEGIN.toByte(), 6) + payload
+        )!!
+        assertEquals(BleProtocol.AiStateType.SESSION_BEGIN, msg.type)
+        assertEquals(0x12345678, BleProtocol.aiMsgSessionId(msg))
+        assertEquals(BleProtocolGen.AI_MODE_PTT, BleProtocol.aiMsgMode(msg))
+        assertEquals(1, BleProtocol.aiMsgVer(msg))
+        // 长度字段与实际不符
+        assertNull(BleProtocol.parseAiStateMessage(byteArrayOf(0x87.toByte(), 7) + payload))
+        // 截断
+        assertNull(BleProtocol.parseAiStateMessage(byteArrayOf(0x87.toByte())))
+    }
+
+    @Test
+    fun aiCtrlBuilders_payloadSizes() {
+        assertEquals(2 + 6, BleProtocol.buildAiCtrlSessionAck(1, ok = true, reason = 0).size)
+        assertEquals(2 + 6, BleProtocol.buildAiCtrlTtsBegin(1, 2).size)
+        assertEquals(2 + 7, BleProtocol.buildAiCtrlTtsEnd(1, 2, BleProtocolGen.AI_TTS_END_OK).size)
+        assertEquals(2 + 7, BleProtocol.buildAiCtrlInterrupt(1, 2, 0).size)
+        assertEquals(2 + 5, BleProtocol.buildAiCtrlSessionEnd(1, BleProtocolGen.AI_SESSION_END_USER_EXIT).size)
+        assertEquals(2 + 5, BleProtocol.buildAiCtrlError(1, BleProtocol.AiErr.ASR_FAIL).size)
+        // 拒绝超长负载（信封 len 仅 1B）
+        var threw = false
+        try { BleProtocol.buildAiCtrlFrame(1, ByteArray(BleProtocol.AI_PAYLOAD_MAX + 1)) }
+        catch (_: IllegalArgumentException) { threw = true }
+        assertTrue(threw)
     }
 }
