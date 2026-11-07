@@ -60,6 +60,25 @@ static volatile bool     s_tts_done_sent;
 static volatile bool     s_tts_end_seen;
 static int16_t          *s_play_buf;      /* 正在播的下行 PCM(播放结束回调负责释放) */
 
+/* ---- 播放忙时的待播句队列 ----
+ * APP 按约 166ms 一句连续下发, 每句播放时长与下发节拍相同, 上一句未播完时
+ * voice_loop_play_* 返回 INVALID_STATE。以前直接 free + 报 BUSY → 听感丢句/空档。
+ * 现在暂存到 pending, 由播放结束回调(voice_loop 播放任务)立即接续提交。
+ * 写方: ai_sess worker; 读方: 播放结束回调; 统一用 s_mux 保护。 */
+/* 待播句缓冲深度: APP 以约 2~2.5 倍实时速度整段灌入 TTS, 每句约 166ms/5.3KB,
+ * 播放按 1 倍实时, 因此必须能吸收至少 2 秒以上的积压(12 句)。取 16 句 ≈ 2.7s ≈ 85KB PSRAM。 */
+#define AI_PEND_MAX 16
+typedef struct {
+    int16_t *buf;
+    size_t   frames;       /* mono: 16k 样本数; stereo: 44.1k 帧数 */
+    size_t   play_frames;
+    bool     stereo;
+    uint32_t expect_ms;
+} ai_pend_item_t;
+static ai_pend_item_t s_pend[AI_PEND_MAX];
+static uint8_t        s_pend_head;
+static uint8_t        s_pend_cnt;
+
 /* ---- 队列/任务 ---- */
 static QueueHandle_t     s_ctrl_q;
 static QueueHandle_t     s_vs_q;
@@ -516,32 +535,84 @@ bool ai_session_take_sentence(const int16_t *pcm, size_t frames)
 
 /* ---------------- 下行播放结束(voice_loop 播放任务上下文) ---------------- */
 
+/* 丢弃全部待播句(打断/会话结束/断链)。返回丢弃句数, 供日志。 */
+static uint8_t ai_pend_drop_all(void)
+{
+    ai_pend_item_t it[AI_PEND_MAX];
+    uint8_t n = 0;
+    portENTER_CRITICAL(&s_mux);
+    while (s_pend_cnt > 0) {
+        it[n++] = s_pend[s_pend_head];
+        s_pend[s_pend_head].buf = NULL;
+        s_pend_head = (uint8_t)((s_pend_head + 1) % AI_PEND_MAX);
+        s_pend_cnt--;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    for (uint8_t i = 0; i < n; i++) {
+        if (it[i].buf) free(it[i].buf);
+    }
+    return n;
+}
+
 static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool completed)
 {
     int16_t *buf;
+    uint32_t expect;
+    ai_pend_item_t next;
+    bool have_next = false;
+    uint8_t qdepth = 0;
+
     portENTER_CRITICAL(&s_mux);
     buf = s_play_buf;
     s_play_buf = NULL;
     s_speaking = false;
+    expect = s_tts_expect_ms;
+    if (completed && s_pend_cnt > 0) {
+        next = s_pend[s_pend_head];
+        s_pend[s_pend_head].buf = NULL;
+        s_pend_head = (uint8_t)((s_pend_head + 1) % AI_PEND_MAX);
+        s_pend_cnt--;
+        have_next = true;
+        qdepth = s_pend_cnt;
+        s_tts_expect_ms = next.expect_ms;
+    }
     portEXIT_CRITICAL(&s_mux);
     if (buf) free(buf);
 
     if (!completed) {
-        ESP_LOGW(TAG, "下行 TTS 被打断, 不回 TTS_DONE");
+        uint8_t dropped = ai_pend_drop_all();
+        ESP_LOGW(TAG, "下行 TTS 被打断, 丢弃待播 %u 句, 不回 TTS_DONE", (unsigned)dropped);
         return;
     }
 
     /* 播完即对账(与会话是否仍在无关): 实际播放时长 vs 组句期望时长 */
-    uint32_t expect = s_tts_expect_ms;
     ESP_LOGI(TAG, "TTS 播放对账: 实际=%ums 期望=%ums 差=%+ldms 播放帧=%u(44.1k)",
              (unsigned)played_ms, (unsigned)expect,
              (long)(played_ms - expect), (unsigned)played_frames);
+
+    /* 上一句播完时若还有待播句, 立即接续, 不经过 worker 往返 */
+    if (have_next) {
+        esp_err_t r = next.stereo
+            ? voice_loop_play_pcm44_stereo(next.buf, next.play_frames)
+            : voice_loop_play_pcm16(next.buf, next.frames);
+        if (r == ESP_OK) {
+            portENTER_CRITICAL(&s_mux);
+            s_play_buf = next.buf;
+            s_speaking = true;
+            portEXIT_CRITICAL(&s_mux);
+            ESP_LOGI(TAG, "下行播放衔接: 已接续下一句, 剩余待播=%u", (unsigned)qdepth);
+            return;
+        }
+        ESP_LOGW(TAG, "下行接续提交失败: %s, 丢弃该句", esp_err_to_name(r));
+        free(next.buf);
+    }
 
     bool send = false;
     uint32_t sid = 0;
     uint16_t turn = 0;
     portENTER_CRITICAL(&s_mux);
-    if (s_active && !s_tts_done_sent) {
+    /* 只有收到本段 END 且没有待播句时才回 TTS_DONE, 避免多句时提前上报 */
+    if (s_active && s_tts_end_seen && s_pend_cnt == 0 && !s_tts_done_sent) {
         s_tts_done_sent = true;
         send = true;
         sid = s_sid;
@@ -577,10 +648,11 @@ static void ai_vs_release(void)
     s_vs_rx_bytes = 0;
 }
 
-/* 打断/会话结束: 丢弃队列中本句残留帧 + 释放组句缓冲(仅 worker 调用) */
+/* 打断/会话结束: 丢弃队列中本句残留帧 + 待播句 + 释放组句缓冲(仅 worker 调用) */
 static void ai_vs_flush(void)
 {
     if (s_vs_q) xQueueReset(s_vs_q);
+    ai_pend_drop_all();
     ai_vs_release();
 }
 
@@ -646,7 +718,6 @@ static void ai_vs_finish_sentence(void)
         return;
     }
 
-    s_tts_expect_ms = expect_ms;
     int64_t air_us = s_vs_t_first_us ? (esp_timer_get_time() - s_vs_t_first_us) : 0;
     uint32_t air_ms = (uint32_t)(air_us / 1000);
     uint32_t air_bps = air_ms ? (uint32_t)((uint64_t)bytes * 1000u / air_ms) : 0;
@@ -658,16 +729,39 @@ static void ai_vs_finish_sentence(void)
     esp_err_t r = stereo
         ? voice_loop_play_pcm44_stereo(buf, play_frames)
         : voice_loop_play_pcm16(buf, samples);
-    if (r != ESP_OK) {
-        ESP_LOGW(TAG, "下行播放提交失败: %s (播放器忙或未初始化)", esp_err_to_name(r));
-        free(buf);
-        ai_send_error(AI_ERR_BUSY);
+    if (r == ESP_OK) {
+        portENTER_CRITICAL(&s_mux);
+        s_play_buf = buf;
+        s_speaking = true;
+        s_tts_expect_ms = expect_ms;
+        portEXIT_CRITICAL(&s_mux);
         return;
     }
+
+    /* 播放器忙: 暂存待播队列, 由播放结束回调接续, 不再丢句 */
+    uint8_t depth = 0;
+    bool queued = false;
     portENTER_CRITICAL(&s_mux);
-    s_play_buf = buf;
-    s_speaking = true;
+    if (s_pend_cnt < AI_PEND_MAX) {
+        uint8_t idx = (uint8_t)((s_pend_head + s_pend_cnt) % AI_PEND_MAX);
+        s_pend[idx].buf = buf;
+        s_pend[idx].frames = samples;
+        s_pend[idx].play_frames = play_frames;
+        s_pend[idx].stereo = stereo;
+        s_pend[idx].expect_ms = expect_ms;
+        s_pend_cnt++;
+        depth = s_pend_cnt;
+        queued = true;
+    }
     portEXIT_CRITICAL(&s_mux);
+    if (queued) {
+        ESP_LOGI(TAG, "下行播放忙, 已排队待接续: 待播=%u 样本=%u 期望=%ums",
+                 (unsigned)depth, (unsigned)samples, (unsigned)expect_ms);
+        return;
+    }
+    ESP_LOGW(TAG, "下行待播队列已满(%d), 丢弃本句", AI_PEND_MAX);
+    free(buf);
+    ai_send_error(AI_ERR_BUSY);
 }
 
 static void ai_handle_vs(const uint8_t *d, size_t len)
