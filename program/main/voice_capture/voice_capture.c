@@ -155,9 +155,13 @@ esp_err_t voice_capture_init(void)
 {
     /* 启用 ES8311 ADC + I2S RX（须在 audio_init() 之后） */
     esp_err_t ret = audio_init_mic();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "audio_init_mic 失败: %s", esp_err_to_name(ret));
-        return ret;
+    bool mic_ok = (ret == ESP_OK);
+    if (!mic_ok) {
+        /* 麦克风失败(偶发 ESP_ERR_TIMEOUT)不应拖垮下行: 手机 TTS/文本朗读与 AI 会话
+         * 只依赖下行回调 + voice_loop + ai_session。以前直接 return 会让这三者全部
+         * 不初始化, 表现为"APP 写了几百 KB, 设备端零日志"。继续初始化, 仅上行 PTT 降级。 */
+        ESP_LOGE(TAG, "audio_init_mic 失败: %s (上行录音不可用, 继续初始化下行链路)",
+                 esp_err_to_name(ret));
     }
 
     /* 重组状态互斥锁(超时回调与 BT 写回调串行化) */
@@ -193,8 +197,9 @@ esp_err_t voice_capture_init(void)
         ESP_LOGE(TAG, "AI 会话初始化失败: %s", esp_err_to_name(aret));
     }
 
-    ESP_LOGI(TAG, "语音采集初始化完成 (上行 %dHz 单声道 / 下行 44.1k 立体声)", VOICE_TARGET_RATE_HZ);
-    return ESP_OK;
+    ESP_LOGI(TAG, "语音采集初始化完成 (上行 %dHz 单声道 / 下行 44.1k 立体声, mic=%s)",
+             VOICE_TARGET_RATE_HZ, mic_ok ? "ok" : "失败/仅上行降级");
+    return mic_ok ? ESP_OK : ret;
 }
 
 /* 线性插值重采样：44.1k 单声道 -> 16k 单声道 */
