@@ -184,6 +184,7 @@ static const char *reset_reason_str(esp_reset_reason_t r)
         case ESP_RST_WDT:        return "WDT(其他看门狗)";
         case ESP_RST_DEEPSLEEP:  return "DEEPSLEEP(深睡唤醒)";
         case ESP_RST_BROWNOUT:   return "BROWNOUT(欠压复位)";
+        case ESP_RST_USB:        return "USB(USB 串口/外设复位)";
         default:                 return "OTHER";
     }
 }
@@ -196,6 +197,17 @@ static void check_reset_reason_and_coredump(void)
     static const char *TAG = "RSTD";
     esp_reset_reason_t reason = esp_reset_reason();
     ESP_LOGI(TAG, "上次复位原因: %s (%d)", reset_reason_str(reason), (int)reason);
+
+    /* 先打印 NVS 里累计的异常重启次数(本次启动前), 便于复测时直接对比是否新增 */
+    {
+        nvs_handle_t h;
+        uint32_t prev = 0;
+        if (nvs_open(CRASH_COUNT_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+            if (nvs_get_u32(h, CRASH_COUNT_KEY, &prev) != ESP_OK) prev = 0;
+            nvs_close(h);
+        }
+        ESP_LOGI(TAG, "NVS 异常重启累计=%lu (本次启动前)", (unsigned long)prev);
+    }
 
     /* 异常重启(panic/WDT/欠压)计数到 NVS, 超过阈值时告警提示用户反馈 */
     bool abnormal = (reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
@@ -237,17 +249,16 @@ static void check_reset_reason_and_coredump(void)
         esp_core_dump_summary_t *summary = malloc(sizeof(esp_core_dump_summary_t));
         if (summary) {
             if (esp_core_dump_get_summary(summary) == ESP_OK) {
-                ESP_LOGW(TAG, "崩溃任务: %s, PID=%u, PC=0x%08X",
+                ESP_LOGW(TAG, "崩溃任务: %s, TCB=0x%08X, PC=0x%08X",
                          summary->exc_task, (unsigned)summary->exc_tcb,
                          (unsigned)summary->exc_pc);
             }
             free(summary);
         }
 #endif
-        /* 上报通道未实现前, 读取后擦除避免重复上报;
-         * 后续可通过 BLE 上传 APP 或通过 esptool 读取后离线分析 */
-        esp_core_dump_image_erase();
-        ESP_LOGI(TAG, "coredump 已读取并擦除, 下次启动不再上报");
+        /* 保留现场不擦除: 串口只打印摘要, 事后可用
+         * idf.py -p COM3 coredump-info 解出完整任务栈/寄存器; 确认分析完再手动擦除 */
+        ESP_LOGI(TAG, "coredump 已保留(未擦除): 可用 idf.py coredump-info 离线解析");
     } else {
         ESP_LOGI(TAG, "无 coredump 数据 (正常)");
     }
