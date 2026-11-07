@@ -37,3 +37,30 @@ uint8_t voice_loop_get_level(void);
 bool voice_loop_busy(void);
 /** 是否处于采集阶段 */
 bool voice_loop_is_recording(void);
+
+/* ---------------- P1-B: 与 BLE AI 会话对接 ---------------- */
+
+/**
+ * 句子回调：一句 16k 单声道 PCM 收齐后先交给外部（BLE 上行）。
+ * 返回 true 表示已接管，设备跳过本地回放；返回 false 走 P1-A 本地回环。
+ * 在采集任务上下文执行，禁止阻塞过久/LVGL（上行逻辑内部自行分片限速）。
+ */
+typedef bool (*voice_loop_sentence_cb_t)(const int16_t *pcm16k, size_t frames);
+
+/**
+ * 下行播放结束回调（仅手机下行 TTS 触发，本地回环不触发）。
+ * @param played_frames 实际播放的 44.1k 立体声帧数
+ * @param played_ms     对应毫秒数
+ * @param completed     true=正常播完；false=被打断/失败
+ */
+typedef void (*voice_loop_play_end_cb_t)(size_t played_frames, uint32_t played_ms, bool completed);
+
+void voice_loop_set_sentence_cb(voice_loop_sentence_cb_t cb);
+void voice_loop_set_play_end_cb(voice_loop_play_end_cb_t cb);
+
+/**
+ * @brief 播放手机下行 TTS（16k 单声道 PCM16）。
+ *        零拷贝：调用方必须保证 pcm 在 play_end 回调返回前有效（ai_session 负责释放）。
+ * @return ESP_OK 已受理；ESP_ERR_INVALID_STATE 播放器忙（上一句未播完）。
+ */
+esp_err_t voice_loop_play_pcm16(const int16_t *pcm16k, size_t frames);
