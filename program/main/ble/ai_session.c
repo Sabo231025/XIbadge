@@ -129,6 +129,10 @@ static void (*s_state_cb)(uint16_t turn, uint8_t phase, uint8_t code) = NULL;
  * 15~30ms, 避免空闲常驻短间隔抬功耗。 */
 #define AI_OFFLINE_LINK_HOLD_MS  2000
 static esp_timer_handle_t s_offline_link_timer;
+/* 非会话提速请求去抖: APP 每约 166ms 一句, 若每句首帧都请求一次 GAP 参数,
+ * 每秒数次刷日志且反复占用 BTC 线程。首次立即请求, 之后 ≥1s 才允许再请求。 */
+#define AI_FAST_LINK_MIN_INTERVAL_US  (1000LL * 1000)
+static int64_t s_fast_req_us;
 
 static void ai_offline_link_restore(void *arg)
 {
@@ -138,6 +142,10 @@ static void ai_offline_link_restore(void *arg)
     active = s_active;
     portEXIT_CRITICAL(&s_mux);
     if (!active) {
+        /* 已恢复普通间隔: 允许下一次朗读首帧重新立即提速 */
+        portENTER_CRITICAL(&s_mux);
+        s_fast_req_us = 0;
+        portEXIT_CRITICAL(&s_mux);
         ble_request_ai_link_params(false);
     }
 }
@@ -811,7 +819,16 @@ static void ai_handle_vs(const uint8_t *d, size_t len)
          * 文本朗读同样需要 32KB/s, 首帧提速空口, 末帧后延时恢复。 */
         if (flags & VS_FLAG_FIRST) {
             if (s_offline_link_timer) esp_timer_stop(s_offline_link_timer);
-            ble_request_ai_link_params(true);
+            /* 去抖: 首次立即提速, 之后 ≥1s 才重复请求, 避免每句都刷 GAP 更新 */
+            int64_t now = esp_timer_get_time();
+            bool req = false;
+            portENTER_CRITICAL(&s_mux);
+            if (s_fast_req_us == 0 || (now - s_fast_req_us) >= AI_FAST_LINK_MIN_INTERVAL_US) {
+                s_fast_req_us = now;
+                req = true;
+            }
+            portEXIT_CRITICAL(&s_mux);
+            if (req) ble_request_ai_link_params(true);
         }
     }
 
