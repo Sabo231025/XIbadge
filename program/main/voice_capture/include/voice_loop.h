@@ -55,13 +55,30 @@ typedef bool (*voice_loop_sentence_cb_t)(const int16_t *pcm16k, size_t frames);
  */
 typedef void (*voice_loop_play_end_cb_t)(size_t played_frames, uint32_t played_ms, bool completed);
 
+/**
+ * 下行块灌入完成回调（voice_loop 下行任务上下文，不持任何锁）。
+ * @param out_frames 本次追加进环形缓冲的 44.1k 立体声帧数；丢弃/失败为 0
+ * @param ok         true=已灌入（PCM 已由 voice_loop 释放）；false=被打断/格式变化丢弃
+ */
+typedef void (*voice_loop_feed_done_cb_t)(size_t out_frames, bool ok);
+
 void voice_loop_set_sentence_cb(voice_loop_sentence_cb_t cb);
 void voice_loop_set_play_end_cb(voice_loop_play_end_cb_t cb);
+void voice_loop_set_feed_done_cb(voice_loop_feed_done_cb_t cb);
+
+/**
+ * @brief 标记本轮下行 TTS 的所有音频块已提交：
+ *        下行任务在队列排空后补齐流尾并置 EOF，播放器播完本轮后触发 play_end。
+ *        非会话（文本朗读）每句末调用即可，同一轮内重复调用无副作用。
+ */
+void voice_loop_dl_stream_end(void);
 
 /**
  * @brief 播放手机下行 TTS（16k 单声道 PCM16）。
- *        零拷贝：调用方必须保证 pcm 在 play_end 回调返回前有效（ai_session 负责释放）。
- * @return ESP_OK 已受理；ESP_ERR_INVALID_STATE 播放器忙（上一句未播完）。
+ *        所有权转移：返回 ESP_OK 时 PCM 归 voice_loop 所有（灌入完成后释放并回调
+ *        feed_done）；返回错误时调用方仍需自行释放。
+ *        块间不再重置环/相位：同一轮 TTS 的块只是追加写，连续流由 stream_end 收尾。
+ * @return ESP_OK 已受理；ESP_ERR_INVALID_STATE 块队列满（调用方可稍后重试）。
  */
 esp_err_t voice_loop_play_pcm16(const int16_t *pcm16k, size_t frames);
 

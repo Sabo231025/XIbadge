@@ -62,7 +62,11 @@ static volatile bool     s_speech_open;   /* 本句已发 SPEECH_START */
 static volatile bool     s_speaking;      /* 下行 TTS 正在播 */
 static volatile bool     s_tts_done_sent;
 static volatile bool     s_tts_end_seen;
-static int16_t          *s_play_buf;      /* 正在播的下行 PCM(播放结束回调负责释放) */
+/* 下行连续流: 已提交给 voice_loop 但尚未灌入完成的块数(PCM 所有权已转给 voice_loop,
+ * 灌入完成后 voice_loop 释放并回调 ai_on_dl_fed)。一轮 TTS 的块连续排队,
+ * 全部灌完后由 ai_maybe_end_stream() 通知 voice_loop 收尾, 播完触发 ai_on_play_end。 */
+static volatile uint32_t s_inflight;
+static volatile bool     s_dl_end_sent;   /* 本轮已通知 voice_loop 收尾(避免重复) */
 
 /* ---- 播放忙时的待播句队列 ----
  * APP 按约 166ms 一句连续下发, 每句播放时长与下发节拍相同, 上一句未播完时
@@ -447,6 +451,8 @@ esp_err_t ai_session_barge_in(void)
     ESP_LOGI(TAG, "BARGE_IN turn=%u trigger=key -> %s", (unsigned)turn, esp_err_to_name(r));
 
     voice_loop_cancel();   /* 打断本地 TTS 播放, 播放结束回调会释放缓冲 */
+    /* 让 worker 丢弃本轮残留 VS 帧/待播句并复位连续流计数, 避免打断后旧数据续播 */
+    s_vs_reset_req = true;
     return r;
 }
 
@@ -602,28 +608,66 @@ static void ai_log_play_reconcile(uint32_t played_ms, uint32_t expect, size_t pl
     }
 }
 
+/* 提交一块到 voice_loop 连续流: 计数先加, 保证灌入完成回调早于提交返回时不会漏减。
+ * 返回 ESP_OK 时 PCM 所有权转给 voice_loop(灌入完成后释放并回调 ai_on_dl_fed);
+ * 返回错误时调用方仍需自行释放。 */
+static esp_err_t ai_submit_block(int16_t *buf, size_t frames, size_t play_frames,
+                                 bool stereo, uint32_t expect_ms)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_inflight++;
+    s_speaking = true;
+    s_tts_expect_ms += expect_ms;
+    portEXIT_CRITICAL(&s_mux);
+
+    esp_err_t r = stereo
+        ? voice_loop_play_pcm44_stereo(buf, play_frames)
+        : voice_loop_play_pcm16(buf, frames);
+    if (r == ESP_OK) return ESP_OK;
+
+    /* 提交失败(队列满/未初始化): 回退计数与期望时长, 由调用方排队或丢弃 */
+    portENTER_CRITICAL(&s_mux);
+    if (s_inflight > 0) s_inflight--;
+    s_tts_expect_ms = (s_tts_expect_ms >= expect_ms) ? (s_tts_expect_ms - expect_ms) : 0;
+    if (s_inflight == 0 && s_pend_cnt == 0) s_speaking = false;
+    portEXIT_CRITICAL(&s_mux);
+    return r;
+}
+
+/* 在飞块全部灌完且已收到 TTS_END 时, 通知 voice_loop 收尾(补齐流尾并置 EOF) */
+static void ai_maybe_end_stream(void)
+{
+    bool send = false;
+    portENTER_CRITICAL(&s_mux);
+    if (s_tts_end_seen && !s_dl_end_sent && s_speaking &&
+        s_inflight == 0 && s_pend_cnt == 0) {
+        s_dl_end_sent = true;
+        send = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (send) voice_loop_dl_stream_end();
+}
+
 static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool completed)
 {
-    int16_t *buf;
-    uint32_t expect;
     ai_pend_item_t next;
     bool have_next = false;
+    uint32_t expect;
 
     portENTER_CRITICAL(&s_mux);
-    buf = s_play_buf;
-    s_play_buf = NULL;
     s_speaking = false;
     expect = s_tts_expect_ms;
+    s_tts_expect_ms = 0;
+    s_inflight = 0;              /* 本轮已收尾: 在飞计数归零 */
+    s_dl_end_sent = false;
     if (completed && s_pend_cnt > 0) {
         next = s_pend[s_pend_head];
         s_pend[s_pend_head].buf = NULL;
         s_pend_head = (uint8_t)((s_pend_head + 1) % AI_PEND_MAX);
         s_pend_cnt--;
         have_next = true;
-        s_tts_expect_ms = next.expect_ms;
     }
     portEXIT_CRITICAL(&s_mux);
-    if (buf) free(buf);
 
     if (!completed) {
         uint8_t dropped = ai_pend_drop_all();
@@ -631,17 +675,11 @@ static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool comple
         return;
     }
 
-    /* 先接续再打日志: UART 一行要 5~10ms, 期间 worker 可能抢先提交新句占住播放器,
-     * 使这里的接续返回 INVALID_STATE 而丢句(实测每轮 5~6 次)。 */
+    /* 兜底接续: 正常收尾时待播队列已空; 残留说明本轮提前结束, 续开新一轮 */
     if (have_next) {
-        esp_err_t r = next.stereo
-            ? voice_loop_play_pcm44_stereo(next.buf, next.play_frames)
-            : voice_loop_play_pcm16(next.buf, next.frames);
+        esp_err_t r = ai_submit_block(next.buf, next.frames, next.play_frames,
+                                      next.stereo, next.expect_ms);
         if (r == ESP_OK) {
-            portENTER_CRITICAL(&s_mux);
-            s_play_buf = next.buf;
-            s_speaking = true;
-            portEXIT_CRITICAL(&s_mux);
             ai_log_play_reconcile(played_ms, expect, played_frames);
             return;
         }
@@ -649,15 +687,16 @@ static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool comple
         free(next.buf);
     }
 
-    /* 播完即对账(与会话是否仍在无关): 实际播放时长 vs 组句期望时长 */
+    /* 本轮播完即对账: 实际播放时长 vs 全轮组句期望时长 */
     ai_log_play_reconcile(played_ms, expect, played_frames);
 
     bool send = false;
     uint32_t sid = 0;
     uint16_t turn = 0;
     portENTER_CRITICAL(&s_mux);
-    /* 只有收到本段 END 且没有待播句时才回 TTS_DONE, 避免多句时提前上报 */
-    if (s_active && s_tts_end_seen && s_pend_cnt == 0 && !s_tts_done_sent) {
+    /* 只有收到本段 END 且本轮音频全部播放完时才回 TTS_DONE, 避免多块时提前上报 */
+    if (s_active && s_tts_end_seen && s_pend_cnt == 0 &&
+        s_inflight == 0 && !s_tts_done_sent) {
         s_tts_done_sent = true;
         send = true;
         sid = s_sid;
@@ -674,6 +713,40 @@ static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool comple
     ai_send_state(AI_STATE_TTS_DONE, p, 8);
     ESP_LOGI(TAG, "TTS_DONE turn=%u played=%ums frames=%u",
              (unsigned)turn, (unsigned)played_ms, (unsigned)played_frames);
+}
+
+/* 下行块灌入完成(voice_loop 下行任务上下文): 释放流水线额度并接续待播块 */
+static void ai_on_dl_fed(size_t out_frames, bool ok)
+{
+    (void)out_frames;
+    ai_pend_item_t next;
+    bool have_next = false;
+
+    portENTER_CRITICAL(&s_mux);
+    if (ok) {
+        if (s_inflight > 0) s_inflight--;
+    } else {
+        /* 打断/丢弃: 整轮作废, 计数归零; 播放器侧 play_end(false) 负责丢弃待播 */
+        s_inflight = 0;
+    }
+    if (ok && s_pend_cnt > 0) {
+        next = s_pend[s_pend_head];
+        s_pend[s_pend_head].buf = NULL;
+        s_pend_head = (uint8_t)((s_pend_head + 1) % AI_PEND_MAX);
+        s_pend_cnt--;
+        have_next = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+
+    if (have_next) {
+        esp_err_t r = ai_submit_block(next.buf, next.frames, next.play_frames,
+                                      next.stereo, next.expect_ms);
+        if (r != ESP_OK) {
+            ESP_LOGW(TAG, "下行接续提交失败: %s, 丢弃该句", esp_err_to_name(r));
+            free(next.buf);
+        }
+    }
+    ai_maybe_end_stream();
 }
 
 /* ---------------- VS 下行组句(worker) ---------------- */
@@ -699,6 +772,13 @@ static void ai_vs_flush(void)
     if (s_vs_q) xQueueReset(s_vs_q);
     ai_pend_drop_all();
     ai_vs_release();
+    /* 连续流状态一起作废: 在飞块/期望时长/收尾标记不能续到下一轮 */
+    portENTER_CRITICAL(&s_mux);
+    s_inflight = 0;
+    s_tts_expect_ms = 0;
+    s_dl_end_sent = false;
+    s_speaking = false;
+    portEXIT_CRITICAL(&s_mux);
 }
 
 /* 按需扩容(PSRAM), 上限 AI_TURN_MAX_BYTES(30s@16k) */
@@ -788,15 +868,16 @@ static void ai_vs_finish_sentence(void)
         s_log_queued = 0; s_log_pend_peak = 0;
     }
 
-    esp_err_t r = stereo
-        ? voice_loop_play_pcm44_stereo(buf, play_frames)
-        : voice_loop_play_pcm16(buf, samples);
+    /* 流水线提交: 块间不再等上一块播完, 连续追加进同一轮; 所有权交给 voice_loop */
+    esp_err_t r = ai_submit_block(buf, samples, play_frames, stereo, expect_ms);
     if (r == ESP_OK) {
+        /* 非会话(APP 文本朗读)没有 TTS_END: 每句末标记本轮结束,
+         * 队列排空后播完本段并收尾, 避免尾部 <200ms 预灌一直等不到数据 */
+        bool active;
         portENTER_CRITICAL(&s_mux);
-        s_play_buf = buf;
-        s_speaking = true;
-        s_tts_expect_ms = expect_ms;
+        active = s_active;
         portEXIT_CRITICAL(&s_mux);
+        if (!active) voice_loop_dl_stream_end();
         return;
     }
 
@@ -1000,6 +1081,9 @@ static void ai_handle_ctrl(const uint8_t *d, size_t len)
             s_turn = turn;
             s_tts_done_sent = false;
             s_tts_end_seen = false;
+            s_dl_end_sent = false;
+            /* 上一轮已播完(无在飞/待播块)时清空对账基准, 新一轮从 0 累计 */
+            if (s_inflight == 0 && s_pend_cnt == 0) s_tts_expect_ms = 0;
         }
         portEXIT_CRITICAL(&s_mux);
         if (match) ESP_LOGI(TAG, "TTS_BEGIN turn=%u", (unsigned)turn);
@@ -1009,16 +1093,29 @@ static void ai_handle_ctrl(const uint8_t *d, size_t len)
         if (plen < 7) return;
         uint16_t turn = ai_rd16(p + 4);
         uint8_t reason = p[6];
-        bool speaking, done;
+        bool speaking, done, end_now = false;
+        uint32_t inflight;
+        uint8_t pend;
         portENTER_CRITICAL(&s_mux);
         s_tts_end_seen = true;
         speaking = s_speaking;
         done = s_tts_done_sent;
+        inflight = s_inflight;
+        pend = s_pend_cnt;
+        /* 音频已全部灌完(无在飞/待播块)但还在播: 立即通知 voice_loop 收尾 */
+        if (!done && speaking && inflight == 0 && pend == 0 && !s_dl_end_sent) {
+            s_dl_end_sent = true;
+            end_now = true;
+        }
         portEXIT_CRITICAL(&s_mux);
-        ESP_LOGI(TAG, "TTS_END turn=%u reason=%u speaking=%d", (unsigned)turn, reason, (int)speaking);
-        if (!speaking && !done) {
+        ESP_LOGI(TAG, "TTS_END turn=%u reason=%u speaking=%d 在飞=%u 待播=%u",
+                 (unsigned)turn, reason, (int)speaking, (unsigned)inflight, (unsigned)pend);
+        if (!speaking && !done && inflight == 0 && pend == 0) {
             /* 没有可播音频(空 TTS): 立即回 TTS_DONE(0), 避免 APP 空等 */
             ai_on_play_end(0, 0, true);
+        } else if (end_now) {
+            /* 还有块在灌入: 等最后一次 feed_done 由 ai_maybe_end_stream() 触发收尾 */
+            voice_loop_dl_stream_end();
         }
         break;
     }
@@ -1155,10 +1252,12 @@ static void ai_worker_task(void *arg)
         ai_rx_stats_log();   /* 空口实测快照打印(BTC 里只记账, 见 ai_rx_stats) */
         if (s_disconnect_req) {
             s_disconnect_req = false;
+            voice_loop_cancel();    /* 断链: 丢弃在途块并收掉本轮, 不让脏数据续播 */
             ai_vs_flush();
         }
         if (s_vs_reset_req) {
             s_vs_reset_req = false;
+            voice_loop_cancel();
             ai_vs_flush();
         }
         /* 断连重连后自动重建会话(仅 AI 页停留期间, 带退避/上限) */
@@ -1387,6 +1486,7 @@ esp_err_t ai_session_init(void)
     ble_set_ai_ready_callback(ai_on_ble_ready);
     voice_loop_set_sentence_cb(ai_session_take_sentence);
     voice_loop_set_play_end_cb(ai_on_play_end);
+    voice_loop_set_feed_done_cb(ai_on_dl_fed);   /* 连续流: 每块灌入完成后续排 */
 
     s_inited = true;
     ESP_LOGI(TAG, "AI 会话就绪: 0x0C03/0x0C04 + VS 组句(PSRAM 队列 %uKB, %u 帧)",
