@@ -34,6 +34,11 @@ esp_err_t ai_session_mode_changed(uint8_t mode);
 esp_err_t ai_session_speak_start(void);
 esp_err_t ai_session_barge_in(void);
 
+/* APP STATE 相位回调（在 ai_sess worker 任务里执行，不是 BTC/LVGL 线程）。
+ * turn = 该 STATE 的 turn_id，phase = AI_PHASE_*，code = AI_ERR_*。
+ * 回调内只允许置标志，不得直接操作 LVGL。 */
+void ai_session_set_state_callback(void (*cb)(uint16_t turn, uint8_t phase, uint8_t code));
+
 /* 采集句回调：会话可用时按 VS 头分片上行并补发 SPEECH_END(frames)。
  * 返回 true 表示已由 BLE 链路接管（调用方跳过本地回放）。 */
 bool ai_session_take_sentence(const int16_t *pcm, size_t frames);

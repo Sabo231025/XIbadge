@@ -37,11 +37,23 @@ static lv_obj_t *s_dot;
 static lv_obj_t *s_vu[4];
 static lv_timer_t *s_vu_timer;
 static lv_timer_t *s_warn_timer;
-static bool s_open;
+static volatile bool s_open;
 static ai_mode_t s_mode = AI_PAGE_MODE_REALTIME;
 static ai_mode_t s_last_mode = AI_PAGE_MODE_REALTIME;
 static uint8_t s_last_level;
 static bool s_was_busy;
+/* ---------------- 错误相位显示 ----------------
+ * APP 云端失败时只发 STATE(phase=ERROR, code)，设备原先只写串口日志，屏上仍显示「待说话」。
+ * 回调在 ai_sess worker 线程执行，这里只置标志；真正的绘制放在 60ms 的 VU 定时器(LVGL 线程)。
+ * APP 对同一轮会重复发两次 ERROR，用 (turn, code) 去重，不重放第二次。 */
+#define AI_ERR_SHOW_US   1800000       /* 1.8s 后回到正常提示 */
+
+typedef enum { AI_ERR_IDLE = 0, AI_ERR_PENDING, AI_ERR_SHOWING } ai_err_state_t;
+static volatile ai_err_state_t s_err_state;
+static volatile uint8_t        s_err_code;
+static uint16_t                s_err_last_turn = 0xFFFF;   /* 上次已显示的 (turn,code) */
+static uint8_t                 s_err_last_code = 0xFF;
+static int64_t                 s_err_until_us;            /* 仅 LVGL 线程读写 */
 /* PTT 模式的「按住说话」与页面级的「短按退出」共用同一次按键：松开时已按 RELEASE
  * 消费掉本次按键，但 voice_capture 会在 350ms 双击窗口后再补发一次 SHORT/DOUBLE。
  * 这里用一个短抑制窗口把它们吞掉，避免「退出后又被补发的短按重新打开」。 */
@@ -67,6 +79,7 @@ static void mode_text(char *out, size_t n)
 static void refresh_ui(const char *sub)
 {
     if (!s_open) return;
+    if (s_err_state != AI_ERR_IDLE) return;   /* 错误提示窗口内不被常规刷新覆盖 */
     char buf[48];
     mode_text(buf, sizeof(buf));
     lv_label_set_text(s_state_lbl, buf);
@@ -74,9 +87,48 @@ static void refresh_ui(const char *sub)
     if (sub) lv_label_set_text(s_sub_lbl, sub);
 }
 
+static const char *err_text(uint8_t code)
+{
+    switch (code) {
+    case AI_ERR_MIC_FAIL:    return "麦克风异常";
+    case AI_ERR_ASR_FAIL:    return "语音识别失败";
+    case AI_ERR_LLM_FAIL:    return "云端思考失败";
+    case AI_ERR_TTS_FAIL:    return "语音合成失败";
+    case AI_ERR_TIMEOUT:     return "云端响应超时";
+    case AI_ERR_STREAM_LOSS: return "音频传输中断";
+    case AI_ERR_BAD_FRAME:   return "音频帧异常";
+    case AI_ERR_NO_SPEECH:   return "没有听清";
+    case AI_ERR_BUSY:        return "设备忙，请稍后";
+    case AI_ERR_UNSUPPORTED: return "云端服务未配置";
+    default:                 return "AI 服务出错";
+    }
+}
+
+/* STATE(phase=ERROR, code) 回调: 在 ai_sess worker 执行, 只置标志 + 去重 */
+static void ai_page_on_app_state(uint16_t turn, uint8_t phase, uint8_t code)
+{
+    if (phase != AI_PHASE_ERROR) return;
+    if (!s_open) return;
+    if (turn == s_err_last_turn && code == s_err_last_code) {
+        ESP_LOGI(TAG, "ERROR 相位重复(turn=%u code=%u) -> 去重", (unsigned)turn, code);
+        return;
+    }
+    if (s_err_state != AI_ERR_IDLE && code == s_err_code) {
+        ESP_LOGI(TAG, "ERROR 相位重复(code=%u, 显示中) -> 去重", code);
+        return;
+    }
+    s_err_last_turn = turn;
+    s_err_last_code = code;
+    s_err_code = code;
+    s_err_state = AI_ERR_PENDING;
+    ESP_LOGI(TAG, "收到 ERROR 相位 turn=%u code=%u -> 屏上提示(%s)",
+             (unsigned)turn, code, err_text(code));
+}
+
 static void set_state_text(const char *txt)
 {
     if (!s_open) return;
+    if (s_err_state != AI_ERR_IDLE) return;   /* 错误提示 1.8s 内不被按键/播报状态覆盖 */
     lv_label_set_text(s_state_lbl, txt);
 }
 
@@ -86,6 +138,28 @@ static void vu_timer_cb(lv_timer_t *t)
 {
     (void)t;
     if (!s_open) return;
+    int64_t now = esp_timer_get_time();
+
+    /* 错误相位优先于常规状态文字: 显示 1.8s 后自动恢复, 不阻塞、不新增定时器 */
+    if (s_err_state == AI_ERR_PENDING) {
+        s_err_state = AI_ERR_SHOWING;
+        s_err_until_us = now + AI_ERR_SHOW_US;
+        char buf[40];
+        snprintf(buf, sizeof(buf), "错误：%s", err_text(s_err_code));
+        lv_label_set_text(s_state_lbl, buf);
+        lv_obj_set_style_text_color(s_state_lbl, lv_color_hex(AI_ST_WARN), 0);
+        lv_obj_set_style_bg_color(s_dot, lv_color_hex(AI_ST_WARN), 0);
+        ESP_LOGW(TAG, "屏上显示错误提示 code=%u (%s) %dms",
+                 s_err_code, err_text(s_err_code), AI_ERR_SHOW_US / 1000);
+    } else if (s_err_state == AI_ERR_SHOWING && now >= s_err_until_us) {
+        s_err_state = AI_ERR_IDLE;
+        lv_obj_set_style_text_color(s_state_lbl, lv_color_hex(0xE6EDF3), 0);
+        lv_obj_set_style_bg_color(s_dot, lv_color_hex(AI_ST_DOT), 0);
+        refresh_ui(NULL);
+        ESP_LOGI(TAG, "错误提示结束, 恢复正常状态文字");
+    }
+    bool err_hold = (s_err_state != AI_ERR_IDLE);
+
     uint8_t level = voice_loop_get_level();
     xi_char_set_level(level);    /* 嘴型 4 档同样由真实 RMS 驱动 */
     for (int i = 0; i < 4; i++) {
@@ -107,7 +181,7 @@ static void vu_timer_cb(lv_timer_t *t)
     }
     /* 采集/回放结束 -> 状态文字回到「待说话」，页面有明确的可恢复反馈 */
     bool busy = voice_loop_busy();
-    if (s_was_busy && !busy && s_mode == AI_PAGE_MODE_PTT) {
+    if (!err_hold && s_was_busy && !busy && s_mode == AI_PAGE_MODE_PTT) {
         set_state_text("长按  待说话");
         ESP_LOGI(TAG, "PTT 链路回到空闲 (会话%s)", ai_session_ready() ? "可用" : "未就绪");
     }
@@ -118,7 +192,7 @@ static void warn_timer_cb(lv_timer_t *t)
 {
     lv_timer_delete(t);
     s_warn_timer = NULL;
-    if (s_open) {
+    if (s_open && s_err_state == AI_ERR_IDLE) {   /* 错误提示窗口内不抢状态文字/颜色 */
         lv_obj_set_style_bg_color(s_dot, lv_color_hex(AI_ST_DOT), 0);
         lv_obj_set_style_bg_color(s_vu[0], lv_color_hex(AI_ST_DOT), 0);
         refresh_ui(NULL);
@@ -246,6 +320,9 @@ void ai_page_open(ai_mode_t mode)
     refresh_ui(NULL);
     s_last_level = 0;
     s_was_busy = false;
+    s_err_state = AI_ERR_IDLE;          /* 新页面不继承上一页的错误提示 */
+    s_err_last_turn = 0xFFFF;
+    s_err_last_code = 0xFF;
     s_vu_timer = lv_timer_create(vu_timer_cb, 60, NULL);   /* P1-A: 真实 RMS 电平驱动 VU */
 
     /* P1-B: 进入 AI 页即开会话(未连接/APP 未订阅时会失败, 降级为本地回环) */
@@ -282,6 +359,7 @@ void ai_page_close(void)
     }
 
     s_open = false;
+    s_err_state = AI_ERR_IDLE;
     lv_obj_delete(s_scr);
     s_scr = NULL;
     s_state_lbl = s_mode_lbl = s_sub_lbl = s_dot = NULL;
@@ -413,5 +491,7 @@ void ai_page_on_key(int ev, uint32_t dur_ms)
 void ai_page_init(void)
 {
     voice_capture_set_key_event_cb(ai_page_on_key);
+    /* STATE(ERROR) 相位 -> 屏幕提示(回调在 ai_sess worker, 只置标志) */
+    ai_session_set_state_callback(ai_page_on_app_state);
     ESP_LOGI(TAG, "KEY 手势回调已注册（短按/双击/长按/超长按；不改极性）");
 }

@@ -81,6 +81,7 @@ static bool              s_vs_assembling;
 static volatile bool     s_vs_reset_req;   /* 断链/会话结束: worker 释放组句缓冲 */
 static volatile bool     s_disconnect_req;
 static volatile uint32_t s_drop;
+static void (*s_state_cb)(uint16_t turn, uint8_t phase, uint8_t code) = NULL;
 
 /* ---- 断连重连后自动重建会话(仅 AI 页停留期间) ----
  * 触发: ble 在 APP 重新订阅 0x0C04 CCC 时回调 ai_on_ble_ready(服务发现+MTU 已就绪)。
@@ -689,6 +690,8 @@ static void ai_handle_ctrl(const uint8_t *d, size_t len)
         if (plen < 8) return;
         ESP_LOGI(TAG, "APP STATE turn=%u phase=%u code=%u",
                  (unsigned)ai_rd16(p + 4), p[6], p[7]);
+        void (*scb)(uint16_t, uint8_t, uint8_t) = s_state_cb;
+        if (scb) scb(ai_rd16(p + 4), p[6], p[7]);
         break;
     }
     case AI_CTRL_TTS_BEGIN: {
@@ -932,6 +935,11 @@ void ai_session_on_disconnect(void)
     if (wanted) {
         ESP_LOGW(TAG, "断连: 会话失效, 等 APP 重新订阅 0x0C04 后自动重建");
     }
+}
+
+void ai_session_set_state_callback(void (*cb)(uint16_t turn, uint8_t phase, uint8_t code))
+{
+    s_state_cb = cb;
 }
 
 esp_err_t ai_session_init(void)
