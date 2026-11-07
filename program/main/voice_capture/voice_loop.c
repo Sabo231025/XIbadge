@@ -1,0 +1,644 @@
+/*
+ * P1-A: 设备端本地回环链路（不依赖手机）
+ *
+ * 链路: KEY 按住 -> 44.1k/16bit 立体声分片采集(4800 帧 ≈108.8ms/片) -> 每片算 RMS
+ *       -> 整数线性插值 16k 单声道按句累积 -> 松手 -> 16k mono 线性插值 44.1k 立体声
+ *       -> 1s 环形缓冲(200ms 预灌) -> audio_play_pcm(44.1k 立体声) 本地回放。
+ *
+ * 设计要点:
+ *  - 采集与回放各一个常驻任务, LVGL 线程只轮询 voice_loop_get_level() 驱动 VU/嘴型;
+ *  - 环形缓冲 + 预灌即 P1-B 下行复用的最小抖动缓冲: 生产者(重采样)按片写入,
+ *    消费者按 1024 帧(≈23ms)取走播放, 环满时生产者退让(backpressure), 不会丢音;
+ *  - 跨片重采样: 采集侧保留上一片最后样本 + 1/160 样本整数相位, 回放侧用 1/441
+ *    样本整数相位, 跨片边界无跳变; 全程无浮点重采样(仅 RMS 分贝映射用 double);
+ *  - 异常路径: 无音频输入(连续 3 片读失败)收句跳过回放; 句子超 12s 提前收句;
+ *    环满/欠载/回放被打断均有日志, 且任意状态都能通过 cancel 回到 IDLE, 不卡页面。
+ */
+#include "voice_loop.h"
+
+#include "audio.h"
+#include "gpio.h"          /* I2C_MASTER_NUM: 与 audio.c 共用同一条 I2C 总线 */
+#include "driver/i2c.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
+#include <math.h>
+#include <string.h>
+
+static const char *TAG = "VLOOP";
+
+/* 采集/回放采样率与重采样步进(整数相位, 44.1k/16k = 441/160) */
+#define VL_MONO_RATE          16000
+#define VL_STEREO_RATE        44100
+#define VL_CAP_STEP           441   /* 每个 16k 输出样本前进 441/160 个 44.1k 源样本 */
+#define VL_CAP_DEN            160
+#define VL_PLAY_SRC           441   /* 每个 44.1k 输出帧前进 160/441 个 16k 源样本 */
+#define VL_PLAY_DST           160
+
+#define VL_SENTENCE_MAX_MS    12000
+#define VL_SENT_MAX_SAMPLES   (VL_MONO_RATE * VL_SENTENCE_MAX_MS / 1000)   /* 192000 */
+#define VL_CAP_FRAMES         4800  /* 108.8ms; 必须是 DMA 240 帧的整数倍 */
+#define VL_CAP_BYTES          (VL_CAP_FRAMES * 4)
+
+#define VL_RING_FRAMES        44100 /* 1s 44.1k 立体声 */
+#define VL_PREFILL_FRAMES     8820  /* 200ms 预灌, 吸收启动抖动 */
+#define VL_PLAY_CHUNK_FRAMES  1024  /* 消费粒度 ≈23ms */
+#define VL_PROD_CHUNK_FRAMES  1024  /* 生产粒度 */
+
+/* 采集/回放阶段 */
+#define VL_PHASE_IDLE 0
+#define VL_PHASE_REC  1
+#define VL_PHASE_PLAY 2
+
+static bool s_inited;
+static volatile int  s_phase = VL_PHASE_IDLE;
+static volatile bool s_start_req;      /* 请求开始一句 */
+static volatile bool s_stop_req;       /* 松手: 收句并回放 */
+static volatile bool s_cancel;         /* 丢弃/打断 */
+static volatile bool s_pending_start;  /* 回放中按键: 打断后立刻续录 */
+static volatile uint8_t s_level;       /* 0..100, 供 VU/嘴型 */
+
+static SemaphoreHandle_t s_start_sem;  /* 唤醒采集任务 */
+static SemaphoreHandle_t s_play_done;  /* 回放消费完成 */
+static SemaphoreHandle_t s_ring_mux;
+
+/* 句子缓冲(16k mono, PSRAM) */
+static int16_t *s_sent;
+static size_t   s_sent_n;
+static size_t   s_sent_cap;
+/* 采集侧重采样状态 */
+static int32_t  s_cap_pos;             /* 单位=1/160 源样本 */
+static int16_t  s_cap_prev;
+static bool     s_cap_have_prev;
+/* 采集原始分片(44.1k 立体声) */
+static uint8_t *s_cap_chunk;
+/* 回放生产暂存(44.1k 立体声) */
+static int16_t *s_prod_stage;
+
+/* 环形缓冲(44.1k 立体声) */
+static int16_t *s_ring;
+static size_t   s_ring_cap;
+static size_t   s_ring_head;
+static size_t   s_ring_tail;
+static size_t   s_ring_cnt;
+static volatile bool s_ring_eof;       /* 本句已全部灌入 */
+static int16_t *s_play_stage;          /* 消费暂存 1024 帧 */
+
+/* 回放统计 */
+static size_t s_play_frames;
+static uint32_t s_play_underrun;
+static int s_play_io_err;
+
+/* ---------------- 电平 ---------------- */
+
+static uint8_t vl_level_from_rms(double rms)
+{
+    /* -60dBFS..-10dBFS 线性映射到 0..100; 低于 -60dB 视为静音 */
+    if (rms < 1.0) return 0;
+    double db = 20.0 * log10(rms / 32768.0);
+    if (db <= -60.0) return 0;
+    if (db >= -10.0) return 100;
+    return (uint8_t)((db + 60.0) * 2.0);
+}
+
+static double vl_rms_stereo(const int16_t *pcm, size_t frames)
+{
+    int64_t sum = 0;
+    for (size_t i = 0; i < frames; i++) {
+        int32_t v = pcm[i * 2];   /* 取左声道 */
+        sum += (int64_t)v * (int64_t)v;
+    }
+    return frames ? sqrt((double)sum / (double)frames) : 0.0;
+}
+
+/* ---------------- 环形缓冲 ---------------- */
+
+static void vl_ring_reset(void)
+{
+    xSemaphoreTake(s_ring_mux, portMAX_DELAY);
+    s_ring_head = s_ring_tail = 0;
+    s_ring_cnt  = 0;
+    s_ring_eof  = false;
+    xSemaphoreGive(s_ring_mux);
+}
+
+static bool vl_ring_wait_space(size_t n)
+{
+    int waited_ms = 0;
+    while (1) {
+        if (s_cancel) return false;
+        size_t cnt;
+        xSemaphoreTake(s_ring_mux, portMAX_DELAY);
+        cnt = s_ring_cnt;
+        xSemaphoreGive(s_ring_mux);
+        if (cnt + n <= s_ring_cap) return true;
+        if (waited_ms >= 300 && (waited_ms % 500) == 0) {
+            ESP_LOGW(TAG, "LOOP 环满，等待消费 (cnt=%u/%u, 已等 %dms)",
+                     (unsigned)cnt, (unsigned)s_ring_cap, waited_ms);
+        }
+        waited_ms += 10;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+static bool vl_ring_write(const int16_t *frames, size_t n)
+{
+    if (s_ring == NULL || n == 0 || n > s_ring_cap) return false;
+    if (!vl_ring_wait_space(n)) return false;
+    xSemaphoreTake(s_ring_mux, portMAX_DELAY);
+    size_t head = s_ring_head;
+    size_t first = s_ring_cap - head;
+    if (first > n) first = n;
+    memcpy(&s_ring[head * 2], frames, first * 4);
+    if (n > first) memcpy(&s_ring[0], frames + first * 2, (n - first) * 4);
+    s_ring_head = (head + n) % s_ring_cap;
+    s_ring_cnt += n;
+    xSemaphoreGive(s_ring_mux);
+    return true;
+}
+
+static size_t vl_ring_read(int16_t *dst, size_t n)
+{
+    xSemaphoreTake(s_ring_mux, portMAX_DELAY);
+    if (n > s_ring_cnt) n = s_ring_cnt;
+    size_t tail = s_ring_tail;
+    size_t first = s_ring_cap - tail;
+    if (first > n) first = n;
+    memcpy(dst, &s_ring[tail * 2], first * 4);
+    if (n > first) memcpy(dst + first * 2, &s_ring[0], (n - first) * 4);
+    s_ring_tail = (tail + n) % s_ring_cap;
+    s_ring_cnt -= n;
+    xSemaphoreGive(s_ring_mux);
+    return n;
+}
+
+/* ---------------- 回放消费 ---------------- */
+
+static void vl_player_finish(const char *reason)
+{
+    s_level = 0;
+    vl_ring_reset();
+    s_phase = VL_PHASE_IDLE;
+    ESP_LOGI(TAG, "LOOP 回放结束(%s): 播 %u 帧(%.0fms) 欠载=%u 写失败=%d 打断=%d",
+             reason, (unsigned)s_play_frames,
+             1000.0 * (double)s_play_frames / (double)VL_STEREO_RATE,
+             (unsigned)s_play_underrun, s_play_io_err, (int)s_cancel);
+    s_play_frames = 0;
+    s_play_underrun = 0;
+    s_play_io_err = 0;
+    xSemaphoreGive(s_play_done);
+}
+
+static void vl_player_task(void *arg)
+{
+    (void)arg;
+    s_play_stage = heap_caps_malloc((size_t)VL_PLAY_CHUNK_FRAMES * 4, MALLOC_CAP_SPIRAM);
+    if (s_play_stage == NULL) s_play_stage = malloc((size_t)VL_PLAY_CHUNK_FRAMES * 4);
+    if (s_play_stage == NULL) {
+        ESP_LOGE(TAG, "回放暂存分配失败");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    int64_t wait_since = 0;
+    while (1) {
+        if (s_phase != VL_PHASE_PLAY) {
+            wait_since = 0;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (s_cancel) {
+            vl_player_finish("中断");
+            continue;
+        }
+
+        xSemaphoreTake(s_ring_mux, portMAX_DELAY);
+        size_t cnt = s_ring_cnt;
+        bool eof = s_ring_eof;
+        xSemaphoreGive(s_ring_mux);
+
+        /* 预灌不足且未灌完: 等生产端补料, 期间统计欠载 */
+        if (!eof && cnt < VL_PREFILL_FRAMES) {
+            int64_t now = esp_timer_get_time();
+            if (s_play_frames > 0) {
+                if (wait_since == 0) wait_since = now;
+                else if (now - wait_since > 300000) {
+                    s_play_underrun++;
+                    ESP_LOGW(TAG, "LOOP 欠载: 环空 %lldms (cnt=%u)",
+                             (long long)((now - wait_since) / 1000), (unsigned)cnt);
+                    wait_since = 0;
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        wait_since = 0;
+
+        if (cnt == 0) {
+            if (eof) vl_player_finish("正常");
+            else vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+
+        size_t n = (cnt > VL_PLAY_CHUNK_FRAMES) ? VL_PLAY_CHUNK_FRAMES : cnt;
+        n = vl_ring_read(s_play_stage, n);
+        if (n == 0) continue;
+
+        /* 回放期间同样用真实 RMS 喂电平, 让 VU/嘴型跟着自己的声音动 */
+        uint8_t lv = vl_level_from_rms(vl_rms_stereo(s_play_stage, n));
+        s_level = lv;
+
+        if (s_cancel) {          /* audio_stop 后不再启动下一片 */
+            vl_player_finish("中断");
+            continue;
+        }
+
+        esp_err_t r = audio_play_pcm(s_play_stage, n);
+        if (r != ESP_OK) {
+            if (s_play_io_err == 0) {
+                ESP_LOGW(TAG, "LOOP audio_play_pcm 失败: %s", esp_err_to_name(r));
+            }
+            s_play_io_err++;
+        }
+        s_play_frames += n;
+    }
+}
+
+/* ---------------- 采集 + 重采样 ---------------- */
+
+static bool vl_ensure_buffers(void)
+{
+    static bool logged;
+    if (s_sent == NULL) {
+        s_sent = heap_caps_malloc((size_t)VL_SENT_MAX_SAMPLES * 2, MALLOC_CAP_SPIRAM);
+        s_sent_cap = VL_SENT_MAX_SAMPLES;
+    }
+    if (s_ring == NULL) {
+        s_ring = heap_caps_malloc((size_t)VL_RING_FRAMES * 4, MALLOC_CAP_SPIRAM);
+        s_ring_cap = VL_RING_FRAMES;
+    }
+    if (s_cap_chunk == NULL) {
+        s_cap_chunk = heap_caps_malloc(VL_CAP_BYTES, MALLOC_CAP_SPIRAM);
+    }
+    if (s_prod_stage == NULL) {
+        s_prod_stage = heap_caps_malloc((size_t)VL_PROD_CHUNK_FRAMES * 4, MALLOC_CAP_SPIRAM);
+    }
+    if (s_sent == NULL || s_ring == NULL || s_cap_chunk == NULL || s_prod_stage == NULL) {
+        ESP_LOGE(TAG, "回环缓冲分配失败 sent=%p ring=%p chunk=%p stage=%p "
+                 "(PSRAM空闲=%uKB 最大块=%uKB)",
+                 (void *)s_sent, (void *)s_ring, (void *)s_cap_chunk, (void *)s_prod_stage,
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
+        return false;
+    }
+    if (!logged) {
+        logged = true;
+        ESP_LOGI(TAG, "回环缓冲就绪: 句子=%uKB(%ds) 环=%uKB(1s) 片=%uKB",
+                 (unsigned)(VL_SENT_MAX_SAMPLES * 2 / 1024), VL_SENTENCE_MAX_MS / 1000,
+                 (unsigned)(VL_RING_FRAMES * 4 / 1024), (unsigned)(VL_CAP_BYTES / 1024));
+    }
+    return true;
+}
+
+/* 44.1k 立体声分片 -> 16k mono, 追加到句子缓冲; chunk_start 为本片首样本绝对下标 */
+static void vl_capture_resample(const uint8_t *chunk, size_t frames, size_t chunk_start)
+{
+    const int16_t *pcm = (const int16_t *)chunk;
+    size_t end = chunk_start + frames;
+
+    while (1) {
+        size_t i0 = (size_t)(s_cap_pos / VL_CAP_DEN);
+        size_t frac = (size_t)(s_cap_pos % VL_CAP_DEN);
+        if (i0 + 1 >= end) break;                  /* 需要一个后继样本, 留给下一片 */
+
+        long rel = (long)i0 - (long)chunk_start;
+        int16_t s0;
+        int16_t s1;
+        if (rel < 0) {                             /* 落在上一片最后样本处 */
+            if (!s_cap_have_prev) break;
+            s0 = s_cap_prev;
+            s1 = pcm[0];
+        } else {
+            s0 = pcm[rel * 2];
+            s1 = pcm[(rel + 1) * 2];
+        }
+
+        int32_t v = ((int32_t)(VL_CAP_DEN - frac) * s0 +
+                     (int32_t)frac * s1) / (int32_t)VL_CAP_DEN;
+        if (s_sent_n >= s_sent_cap) return;
+        s_sent[s_sent_n++] = (int16_t)v;
+        s_cap_pos += VL_CAP_STEP;                  /* 前进 441/160 个源样本 */
+    }
+
+    s_cap_prev = pcm[(frames - 1) * 2];
+    s_cap_have_prev = true;
+}
+
+/* 收句时补齐最后 1 个插值点(用最后样本) */
+static void vl_capture_flush(size_t total_src)
+{
+    size_t i0 = (size_t)(s_cap_pos / VL_CAP_DEN);
+    if (s_cap_have_prev && i0 < total_src && s_sent_n < s_sent_cap) {
+        s_sent[s_sent_n++] = s_cap_prev;
+    }
+}
+
+/* 16k mono -> 44.1k stereo 灌入环形缓冲; 返回 false 表示被打断 */
+static bool vl_produce_playback(void)
+{
+    size_t out_frames = 0;
+    uint32_t acc = 0;      /* 单位=1/441 源样本 */
+    size_t idx = 0;
+    int64_t t0 = esp_timer_get_time();
+
+    while (idx + 1 < s_sent_n) {
+        size_t k = 0;
+        while (k < VL_PROD_CHUNK_FRAMES && idx + 1 < s_sent_n) {
+            int32_t v = ((int32_t)(VL_PLAY_SRC - acc) * s_sent[idx] +
+                         (int32_t)acc * s_sent[idx + 1]) / (int32_t)VL_PLAY_SRC;
+            if (v > 32767) v = 32767;
+            if (v < -32768) v = -32768;
+            s_prod_stage[k * 2]     = (int16_t)v;
+            s_prod_stage[k * 2 + 1] = (int16_t)v;   /* 单声道复制到左右 */
+            k++;
+            acc += VL_PLAY_DST;                      /* 前进 160/441 个源样本 */
+            idx += acc / VL_PLAY_SRC;
+            acc %= VL_PLAY_SRC;
+        }
+        if (k == 0) break;
+        if (!vl_ring_write(s_prod_stage, k)) {
+            ESP_LOGW(TAG, "LOOP 灌入被打断 (已灌 %u 帧)", (unsigned)out_frames);
+            return false;
+        }
+        out_frames += k;
+
+        /* 每约 0.5s 打一条进度, 避免刷屏 */
+        if ((out_frames / (VL_STEREO_RATE / 2)) !=
+            ((out_frames - k) / (VL_STEREO_RATE / 2))) {
+            ESP_LOGI(TAG, "LOOP 灌入 %u/%u 帧 (%.0fms)",
+                     (unsigned)out_frames, (unsigned)((s_sent_n - 1) * 441 / 160),
+                     1000.0 * (double)out_frames / (double)VL_STEREO_RATE);
+        }
+    }
+    ESP_LOGI(TAG, "LOOP 灌入完成: %u 帧(%.0fms) 用时=%lldms",
+             (unsigned)out_frames, 1000.0 * (double)out_frames / (double)VL_STEREO_RATE,
+             (long long)((esp_timer_get_time() - t0) / 1000));
+    return true;
+}
+
+static void vl_do_sentence(void)
+{
+    s_phase = VL_PHASE_REC;
+    s_level = 0;
+    s_sent_n = 0;
+    s_cap_pos = 0;
+    s_cap_have_prev = false;
+
+    if (!vl_ensure_buffers() || s_sent == NULL) {
+        s_phase = VL_PHASE_IDLE;
+        return;
+    }
+
+    int64_t t0 = esp_timer_get_time();
+    int64_t peak = 0;
+    int fails = 0;
+    uint32_t chunks = 0;
+    size_t total_src = 0;
+
+    ESP_LOGI(TAG, "CAP 开始（松手收句，上限 %dms）", VL_SENTENCE_MAX_MS);
+
+    while (!s_stop_req && !s_cancel) {
+        esp_err_t r = audio_record(s_cap_chunk, VL_CAP_BYTES, 500);
+        if (r != ESP_OK) {
+            fails++;
+            ESP_LOGW(TAG, "CAP 采集失败 %d/3: %s", fails, esp_err_to_name(r));
+            if (fails >= 3) break;
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        fails = 0;
+
+        double rms = vl_rms_stereo((const int16_t *)s_cap_chunk, VL_CAP_FRAMES);
+        uint8_t lv = vl_level_from_rms(rms);
+        s_level = lv;
+        if ((int64_t)rms > peak) peak = (int64_t)rms;
+
+        vl_capture_resample(s_cap_chunk, VL_CAP_FRAMES, total_src);
+        total_src += VL_CAP_FRAMES;
+        chunks++;
+
+        ESP_LOGI(TAG, "CAP 片=%u rms=%u 电平=%u 累计=%u样本 %ums",
+                 (unsigned)chunks, (unsigned)rms, lv, (unsigned)s_sent_n,
+                 (unsigned)((esp_timer_get_time() - t0) / 1000));
+
+        if (s_sent_n >= s_sent_cap) {
+            ESP_LOGW(TAG, "CAP 达到 %ds 上限，提前收句", VL_SENTENCE_MAX_MS / 1000);
+            break;
+        }
+    }
+
+    vl_capture_flush(total_src);
+    s_level = 0;
+
+    int64_t dur_ms = (esp_timer_get_time() - t0) / 1000;
+    ESP_LOGI(TAG, "CAP 收句: 时长=%lldms 片=%u 16k样本=%u 峰值RMS=%lld 取消=%d",
+             (long long)dur_ms, (unsigned)chunks, (unsigned)s_sent_n,
+             (long long)peak, (int)s_cancel);
+
+    if (s_cancel || s_sent_n < 2) {
+        ESP_LOGW(TAG, "LOOP 跳过回放（取消或样本不足）");
+        return;
+    }
+
+    vl_ring_reset();                 /* 先清环, 再切 PLAY, 消费者不会读到旧数据 */
+    while (xSemaphoreTake(s_play_done, 0) == pdTRUE) { }   /* 清掉上一轮遗留信号 */
+    s_play_frames = 0;
+    s_play_underrun = 0;
+    s_play_io_err = 0;
+    s_phase = VL_PHASE_PLAY;
+
+    bool produced = vl_produce_playback();
+    s_ring_eof = true;
+
+    if (produced) {
+        if (xSemaphoreTake(s_play_done, pdMS_TO_TICKS(20000)) != pdTRUE) {
+            ESP_LOGW(TAG, "LOOP 等待回放结束超时(20s)，强制打断");
+            s_cancel = true;
+            audio_stop();
+        }
+    } else {
+        xSemaphoreTake(s_play_done, pdMS_TO_TICKS(3000));
+    }
+}
+
+/* ---------------- 任务 ---------------- */
+
+static void vl_worker_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        if (xSemaphoreTake(s_start_sem, portMAX_DELAY) != pdTRUE) continue;
+        if (!s_start_req) continue;
+        s_start_req = false;
+
+        vl_do_sentence();
+        s_phase = VL_PHASE_IDLE;
+
+        if (s_pending_start) {
+            s_pending_start = false;
+            s_cancel = false;
+            s_stop_req = false;
+            s_start_req = true;
+            xSemaphoreGive(s_start_sem);
+        }
+    }
+}
+
+/* ---------------- ES8311 ADC 音量补丁（见下方 voice_loop_init 说明） ---------------- */
+
+static esp_err_t vl_es8311_write(uint8_t reg, uint8_t val)
+{
+    uint8_t buf[2] = {reg, val};
+    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+    if (cmd == NULL) return ESP_ERR_NO_MEM;
+    i2c_master_start(cmd);
+    i2c_master_write_byte(cmd, (ES8311_I2C_ADDR << 1) | I2C_MASTER_WRITE, true);
+    i2c_master_write(cmd, buf, sizeof(buf), true);
+    i2c_master_stop(cmd);
+    esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(100));
+    i2c_cmd_link_delete(cmd);
+    return ret;
+}
+
+static esp_err_t vl_es8311_read(uint8_t reg, uint8_t *val)
+{
+    if (val == NULL) return ESP_ERR_INVALID_ARG;
+    *val = 0;
+    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+    if (cmd == NULL) return ESP_ERR_NO_MEM;
+    i2c_master_start(cmd);
+    i2c_master_write_byte(cmd, (ES8311_I2C_ADDR << 1) | I2C_MASTER_WRITE, true);
+    i2c_master_write_byte(cmd, reg, true);
+    i2c_master_start(cmd);
+    i2c_master_write_byte(cmd, (ES8311_I2C_ADDR << 1) | I2C_MASTER_READ, true);
+    i2c_master_read_byte(cmd, val, I2C_MASTER_NACK);
+    i2c_master_stop(cmd);
+    esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(100));
+    i2c_cmd_link_delete(cmd);
+    return ret;
+}
+
+/* P1-A 实测发现的链路断点: audio.c 的 es8311_init_mic 把 0x14 写成 0x00(清掉 LINSEL,
+ * Mic1p-Mic1n 未接入), 且从未写 0x17(ADC 数字音量, 默认 -95.5dB 数字静音), 0x16 保持
+ * 默认 0x04(ADC_SCALE=+24dB)。结果是采集 PCM 恒为 0; 只补 0x17 又会因 +24dB 数字增益
+ * 长时间削顶(RMS≈23000 恒定)。audio.c 有 TEMP-AUDIO 挂起改动、本轮不能改/不能提交,
+ * 故在此用共享 I2C 总线按 datasheet 修正(等价于 audio.c 里 DAC 0x32=0xBF 的同类修复):
+ *   0x14 = 0x10  LINSEL=1(Mic1p-Mic1n), PGAGAIN=0(0dB)
+ *   0x16 = 0x00  ADC_SCALE=0dB(默认 +24dB 对本机麦克风过曝)
+ *   0x17 = 0xBF  ADC_VOLUME=0dB
+ * 待 audio.c 合并挂起改动后, 应把这三条挪回 es8311_init_mic, 并删除本段。 */
+static void vl_es8311_mic_unmute(void)
+{
+    esp_err_t w1 = vl_es8311_write(0x14, 0x10);
+    esp_err_t w2 = vl_es8311_write(0x16, 0x00);
+    esp_err_t w3 = vl_es8311_write(0x17, 0xBF);
+    uint8_t r14 = 0, r16 = 0, r17 = 0;
+    vl_es8311_read(0x14, &r14);
+    vl_es8311_read(0x16, &r16);
+    vl_es8311_read(0x17, &r17);
+    ESP_LOGI(TAG, "ES8311 麦克风修正: 0x14=0x%02X(%s) 0x16=0x%02X(%s) 0x17=0x%02X(%s) [回读]",
+             r14, esp_err_to_name(w1), r16, esp_err_to_name(w2), r17, esp_err_to_name(w3));
+}
+
+esp_err_t voice_loop_init(void)
+{
+    if (s_inited) return ESP_OK;
+
+    s_ring_mux = xSemaphoreCreateMutex();
+    s_start_sem = xSemaphoreCreateBinary();
+    s_play_done = xSemaphoreCreateBinary();
+    if (s_ring_mux == NULL || s_start_sem == NULL || s_play_done == NULL) {
+        ESP_LOGE(TAG, "回环信号量创建失败");
+        return ESP_ERR_NO_MEM;
+    }
+
+    BaseType_t r1 = xTaskCreate(vl_worker_task, "vloop_cap", 4096, NULL, 5, NULL);
+    BaseType_t r2 = xTaskCreate(vl_player_task, "vloop_play", 4096, NULL, 6, NULL);
+    if (r1 != pdPASS || r2 != pdPASS) {
+        ESP_LOGE(TAG, "回环任务创建失败 worker=%d player=%d", (int)r1, (int)r2);
+        return ESP_FAIL;
+    }
+
+    s_inited = true;
+
+    /* 全双工时钟: 仅 enable RX 时 TX 时钟不跑, 首次 i2s_channel_read 会一直超时
+     * (实测连续 3 片 ESP_ERR_TIMEOUT, 采集全零)。先把 TX 通道常开, 让 BCLK/WS 起振;
+     * audio.c 之后的 ensure_started 会容忍 INVALID_STATE, 不影响正常播放。 */
+    i2s_chan_handle_t tx = audio_get_i2s_tx_handle();
+    if (tx != NULL) {
+        esp_err_t txr = i2s_channel_enable(tx);
+        if (txr != ESP_OK && txr != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "TX 预使能失败: %s", esp_err_to_name(txr));
+        }
+    }
+    /* audio.c 麦克风初始化漏写 ADC 音量(全零静音)的绕行修复, 详见函数注释 */
+    vl_es8311_mic_unmute();
+
+    ESP_LOGI(TAG, "本地回环链路就绪（采集 44.1k->16k mono / 回放 16k->44.1k stereo, 环 1s）");
+    return ESP_OK;
+}
+
+esp_err_t voice_loop_start(void)
+{
+    if (!s_inited) return ESP_ERR_INVALID_STATE;
+    if (s_phase == VL_PHASE_REC) {
+        ESP_LOGW(TAG, "已在采集，忽略重复开始");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_phase == VL_PHASE_PLAY) {
+        ESP_LOGI(TAG, "回放中再次按键 -> 打断回放并准备下一句");
+        s_cancel = true;
+        audio_stop();
+        s_pending_start = true;
+        return ESP_OK;
+    }
+
+    s_cancel = false;
+    s_stop_req = false;
+    s_start_req = true;
+    xSemaphoreGive(s_start_sem);
+    return ESP_OK;
+}
+
+esp_err_t voice_loop_finish(void)
+{
+    if (!s_inited) return ESP_ERR_INVALID_STATE;
+    s_stop_req = true;      /* 采集任务下一次循环即收句; 未起录则下一次 start 前被清掉 */
+    return ESP_OK;
+}
+
+void voice_loop_cancel(void)
+{
+    s_pending_start = false;
+    s_cancel = true;
+    if (s_phase == VL_PHASE_PLAY) audio_stop();
+}
+
+uint8_t voice_loop_get_level(void)
+{
+    return s_level;
+}
+
+bool voice_loop_busy(void)
+{
+    return s_phase != VL_PHASE_IDLE;
+}
+
+bool voice_loop_is_recording(void)
+{
+    return s_phase == VL_PHASE_REC;
+}

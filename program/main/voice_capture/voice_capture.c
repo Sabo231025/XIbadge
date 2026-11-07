@@ -1,4 +1,5 @@
 #include "voice_capture.h"
+#include "voice_loop.h"
 
 #include "audio.h"      /* audio_init_mic / audio_record / audio_play_pcm */
 #include "gpio.h"       /* PIN_KEY */
@@ -177,6 +178,12 @@ esp_err_t voice_capture_init(void)
     }
     /* 注册手机->设备的下行音频回调 */
     voice_set_rx_callback(voice_downlink_rx);
+
+    /* P1-A: 设备端本地回环链路（分句采集 + 16k->44.1k 重采样 + 环形缓冲回放） */
+    esp_err_t lret = voice_loop_init();
+    if (lret != ESP_OK) {
+        ESP_LOGE(TAG, "本地回环链路初始化失败: %s", esp_err_to_name(lret));
+    }
 
     ESP_LOGI(TAG, "语音采集初始化完成 (上行 %dHz 单声道 / 下行 44.1k 立体声)", VOICE_TARGET_RATE_HZ);
     return ESP_OK;

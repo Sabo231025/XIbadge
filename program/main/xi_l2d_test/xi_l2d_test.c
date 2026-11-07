@@ -17,7 +17,6 @@
  * 16 帧窗口 fps 仅 10.4~11.5；请求 64ms 时实际周期约 70ms，fps 12.25~13.36（均值 12.9）。
  * 故取 64ms 以满足 ≥12.5fps；动画略快于原设计 80ms/帧，属可接受偏差（见方案 10.2）。 */
 #define FRAME_MS      64
-#define TALK_SPAN     16                         /* 16 帧待机 / 16 帧说话交替 */
 #define STAT_FRAMES   16                         /* 每 16 帧（约 1.1 s）打一次统计 */
 
 /* 只合成并搬运待机帧实际占用的 bbox（222x190），而不是整块 240x240：
@@ -36,6 +35,9 @@ static lv_timer_t *s_timer;
 static int      s_frame;
 static int64_t  s_win_start, s_sum_compose, s_sum_blit, s_max_blit;
 static int64_t  s_prev_ts;
+/* P1-A: 真实 RMS 电平(0..100)与上一档嘴型, 用于把「说话嘴动、静音闭嘴」接到音频链路 */
+static volatile uint8_t s_level;
+static int      s_last_mouth = -1;
 
 /* 把一张 RGB565A8 贴到 dst 的 (x,y)：XIP 直读 Flash，逐像素 alpha 混合。
  * 仅嘴型叠层仍走这里（待机帧不透明后不再需要 A8 混合）。 */
@@ -96,10 +98,17 @@ static void xi_char_timer_cb(lv_timer_t *t)
     }
 
     int idx = s_frame % XI_IDLE_COUNT;
-    int phase = s_frame % (TALK_SPAN * 2);
+    /* P1-A: 嘴型档位由真实 RMS 电平决定（P0 的固定节奏已移除）。
+     * 8..30 -> 0 档, 31..53 -> 1 档, 54..76 -> 2 档, >=77 -> 3 档; <8 视为静音闭嘴。 */
+    uint8_t level = s_level;
     int mouth = -1;
-    if (phase >= TALK_SPAN) {
-        mouth = ((phase - TALK_SPAN) / 2) % XI_MOUTH_COUNT;
+    if (level >= 8) {
+        mouth = (level - 8) / 23;
+        if (mouth > XI_MOUTH_COUNT - 1) mouth = XI_MOUTH_COUNT - 1;
+    }
+    if (mouth != s_last_mouth) {
+        ESP_LOGI(TAG, "嘴型 %d -> %d (电平=%u)", s_last_mouth, mouth, level);
+        s_last_mouth = mouth;
     }
 
     int64_t t0 = esp_timer_get_time();
@@ -121,9 +130,9 @@ static void xi_char_timer_cb(lv_timer_t *t)
     if (s_frame % STAT_FRAMES == 0) {
         int64_t span = t2 - s_win_start;
         ESP_LOGI(TAG,
-                 "AI-ANIM: f=%d mode=%s compose=%lld.%02lldms blit=%lld.%02lldms(max=%lld.%02lld) "
+                 "AI-ANIM: f=%d mouth=%d level=%u compose=%lld.%02lldms blit=%lld.%02lldms(max=%lld.%02lld) "
                  "period=%lld.%02lldms fps=%.2f heap=%uKB psram=%uKB",
-                 s_frame, mouth >= 0 ? "talk" : "idle",
+                 s_frame, mouth, level,
                  (long long)(s_sum_compose / STAT_FRAMES / 1000),
                  (long long)(s_sum_compose / STAT_FRAMES % 1000 / 10),
                  (long long)(s_sum_blit / STAT_FRAMES / 1000),
@@ -153,6 +162,8 @@ void xi_char_start(int canvas_x, int canvas_y)
     s_anchor_x = canvas_x;
     s_anchor_y = canvas_y;
     s_frame = 0;
+    s_level = 0;
+    s_last_mouth = -1;
     s_win_start = esp_timer_get_time();
     s_prev_ts = 0;
     s_sum_compose = s_sum_blit = s_max_blit = 0;
@@ -186,7 +197,13 @@ void xi_char_stop(void)
         s_buf = NULL;
     }
     s_running = false;
+    s_level = 0;
     ESP_LOGI(TAG, "角色渲染已停止，PSRAM 缓冲已释放");
+}
+
+void xi_char_set_level(uint8_t level_0_100)
+{
+    s_level = (level_0_100 > 100) ? 100 : level_0_100;
 }
 
 bool xi_char_is_running(void)

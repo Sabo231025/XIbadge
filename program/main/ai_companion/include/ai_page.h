@@ -5,8 +5,8 @@
 #include <stdint.h>
 
 typedef enum {
-    AI_MODE_REALTIME = 0,   /* 进入后免按键持续监听（P0 仅页面壳） */
-    AI_MODE_PTT      = 1,   /* 按住 KEY 说话、松开提交（P0 仅页面壳） */
+    AI_PAGE_MODE_REALTIME = 0,   /* 进入后免按键持续监听（P0 仅页面壳） */
+    AI_PAGE_MODE_PTT      = 1,   /* 按住 KEY 说话、松开提交（P0 仅页面壳） */
 } ai_mode_t;
 
 /* 注册 KEY 手势回调（在 UI 初始化完成后调用一次） */
