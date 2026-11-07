@@ -198,11 +198,12 @@ class BleService : Service() {
         private const val VOICE_DOWNLINK_16K = true
         /** 非 AI 会话下发的 VS session_id(设备侧对会话外帧忽略该字段) */
         private const val VOICE_VS_SESSION_ID = 0
-        /* 下行按时长匀速节流: 目标 1.25×实时(16k mono = 32KB/s → 40KB/s)。
-         * 实测 2~2.5× 突发会在设备侧打满 VS 队列(48 帧≈0.27s)/待播队列(16 句≈2.7s),
-         * 触发 seq 断裂整句作废; 16 句队列在 1.25× 下可吸收约 1.6s 余量。 */
-        private const val DL_RATE_BYTES_PER_SEC = 40_000
-        /** 每句起播预灌 200ms 音频, 降低首帧延迟; 计入预算, 不额外放大突发 */
+        /* 下行按时长匀速节流: 目标 1.02×实时(16k mono 32KB/s → 32.64KB/s)。
+         * 实测 2~2.5× 突发会打满设备 VS 队列(48 帧≈0.27s)/待播队列(16 句≈2.7s),
+         * 触发 seq 断裂整句作废; 1.25× 仍会让待播队列以约 2.7 句/s 增长, 故压到
+         * 略高于实时: 只留 2% 余量给链路抖动, 不再持续积压。 */
+        private const val DL_RATE_BYTES_PER_SEC = 32_640
+        /** 每句起播预灌 200ms 音频(计入预算, 不额外抬高平均速率) */
         private const val DL_PREFILL_BYTES = 6_400
         /** P3.4: 图传整体超时下限/每 MB 附加时间(粗略, 防止 1MB 图也等 180s). 正常 1MB≈30s, ×3 作为兜底 */
         private const val IMG_XFER_BASE_MS = 30_000L
@@ -2871,8 +2872,11 @@ class BleService : Service() {
         suspend fun pace(bytes: Int) {
             val now = SystemClock.elapsedRealtime()
             if (startMs == 0L) {
-                startMs = now
-                audioBytes = -prefillBytes.toLong()   // 预灌额度
+                /* 预灌计入预算: 时钟从 prefill 之前起算, 开头 200ms 可立即下发(降低起播
+                 * 延迟), 但这段额度已经被"花掉", 平均速率不会被预灌抬高(修复 1.25×
+                 * 实测跑成 1.38× 的偏差)。 */
+                startMs = now - prefillBytes * 1000L / bytesPerSec
+                audioBytes = 0L
             }
             audioBytes += bytes
             val elapsed = SystemClock.elapsedRealtime() - startMs
