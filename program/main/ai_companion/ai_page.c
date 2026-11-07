@@ -16,6 +16,9 @@
 #include "xi_idle.h"
 #include "voice_capture.h"
 #include "voice_loop.h"
+#include "ai_session.h"
+#include "ble_protocol.h"   /* P1-B: AI_MODE_* / AI_SESSION_END_* 等协议常量 */
+#include "esp_random.h"
 
 #define AI_BG         0x121C28          /* 与待机帧烘焙底色一致 (18,28,40) */
 #define AI_CANVAS_X   60                /* 240x240 角色画布锚点（见方案 9.3） */
@@ -106,7 +109,7 @@ static void vu_timer_cb(lv_timer_t *t)
     bool busy = voice_loop_busy();
     if (s_was_busy && !busy && s_mode == AI_PAGE_MODE_PTT) {
         set_state_text("长按  待说话");
-        ESP_LOGI(TAG, "PTT 链路回到空闲");
+        ESP_LOGI(TAG, "PTT 链路回到空闲 (会话%s)", ai_session_ready() ? "可用" : "未就绪");
     }
     s_was_busy = busy;
 }
@@ -128,14 +131,22 @@ static void back_event_cb(lv_event_t *e)
     ai_page_close();
 }
 
+static void apply_mode_switch(const char *why)
+{
+    voice_loop_cancel();   /* 切模式前先止损：避免还在采集/回放时切走 */
+    s_mode = (s_mode == AI_PAGE_MODE_REALTIME) ? AI_PAGE_MODE_PTT : AI_PAGE_MODE_REALTIME;
+    s_last_mode = s_mode;
+    /* P1-B 判据: 设备切模式即发 MODE_CHANGED(仅会话内, 由 ai_session 把关) */
+    ai_session_mode_changed(s_mode == AI_PAGE_MODE_PTT ? AI_MODE_PTT : AI_MODE_REALTIME);
+    ESP_LOGI(TAG, "模式切换 -> %s (%s)", s_mode == AI_PAGE_MODE_REALTIME ? "实时" : "长按", why);
+    refresh_ui(s_mode == AI_PAGE_MODE_REALTIME ? "双击 KEY 切换模式" : "按住 KEY 说话");
+}
+
 static void chip_event_cb(lv_event_t *e)
 {
     (void)e;
     if (!s_open) return;
-    s_mode = (s_mode == AI_PAGE_MODE_REALTIME) ? AI_PAGE_MODE_PTT : AI_PAGE_MODE_REALTIME;
-    s_last_mode = s_mode;
-    ESP_LOGI(TAG, "模式切换 -> %s (触摸)", s_mode == AI_PAGE_MODE_REALTIME ? "实时" : "长按");
-    refresh_ui(s_mode == AI_PAGE_MODE_REALTIME ? "双击 KEY 切换模式" : "按住 KEY 说话");
+    apply_mode_switch("触摸");
 }
 
 /* ---------------- 页面 ---------------- */
@@ -201,7 +212,7 @@ void ai_page_open(ai_mode_t mode)
     }
 
     /* 底部单行字幕位 */
-    s_sub_lbl = make_label(s_scr, s_mode == AI_PAGE_MODE_PTT ? "按住 KEY 说话并本地回放" : "双击 KEY 切换模式",
+    s_sub_lbl = make_label(s_scr, s_mode == AI_PAGE_MODE_PTT ? "按住 KEY 说话" : "双击 KEY 切换模式",
                            lv_color_hex(0x8FA3B5));
     lv_obj_set_width(s_sub_lbl, 200);
     lv_label_set_long_mode(s_sub_lbl, LV_LABEL_LONG_MODE_DOTS);
@@ -237,6 +248,13 @@ void ai_page_open(ai_mode_t mode)
     s_was_busy = false;
     s_vu_timer = lv_timer_create(vu_timer_cb, 60, NULL);   /* P1-A: 真实 RMS 电平驱动 VU */
 
+    /* P1-B: 进入 AI 页即开会话(未连接/APP 未订阅时会失败, 降级为本地回环) */
+    esp_err_t sret = ai_session_begin((uint32_t)esp_random(),
+                                      s_mode == AI_PAGE_MODE_PTT ? AI_MODE_PTT : AI_MODE_REALTIME,
+                                      1);
+    if (sret != ESP_OK) {
+        ESP_LOGW(TAG, "SESSION_BEGIN 未发出(%s), 本页降级为本地回环", esp_err_to_name(sret));
+    }
     ESP_LOGI(TAG, "打开 AI 页 mode=%s 角色 bbox=(%d,%d) 内部堆=%uKB PSRAM=%uKB",
              s_mode == AI_PAGE_MODE_REALTIME ? "实时" : "长按",
              AI_CANVAS_X + XI_IDLE_X, AI_CANVAS_Y + XI_IDLE_Y,
@@ -249,6 +267,8 @@ void ai_page_close(void)
     if (!s_open) return;
 
     /* P1-A: 页面退出先止损 —— 采集/回放都打断，避免在首页继续出声或占用 I2S */
+    /* P1-B: 退页先发 SESSION_END(会话内才发), 再打断本地采集/回放 */
+    ai_session_end(AI_SESSION_END_USER_EXIT);
     voice_loop_cancel();
     xi_char_set_level(0);
     xi_char_stop();
@@ -324,22 +344,23 @@ static void key_apply(int ev, uint32_t dur)
         ai_page_close();
         break;
     case VC_KEY_DOUBLE:
-        voice_loop_cancel();   /* 切模式前先止损：避免还在采集/回放时切走 */
-        s_mode = (s_mode == AI_PAGE_MODE_REALTIME) ? AI_PAGE_MODE_PTT : AI_PAGE_MODE_REALTIME;
-        s_last_mode = s_mode;
-        ESP_LOGI(TAG, "双击 -> 切换模式 %s", s_mode == AI_PAGE_MODE_REALTIME ? "实时" : "长按");
-        refresh_ui(s_mode == AI_PAGE_MODE_REALTIME ? "双击 KEY 切换模式" : "按住 KEY 说话并本地回放");
+        apply_mode_switch("双击 KEY");
         break;
     case VC_KEY_PRESS:
         if (s_mode == AI_PAGE_MODE_PTT) {
+            /* 回放中按键 = 打断播报: 会话内发 BARGE_IN, 再开始采集新一句 */
+            ai_session_barge_in();
             voice_loop_start();
+            ai_session_speak_start();   /* 会话已 ACK 时发 SPEECH_START, 否则降级本地回环 */
             set_state_text("长按  录音中");
-            ESP_LOGI(TAG, "PTT 按下 -> 开始分句采集");
+            ESP_LOGI(TAG, "PTT 按下 -> 开始分句采集 (会话%s)",
+                     ai_session_ready() ? "可用" : "未就绪");
         }
         break;
     case VC_KEY_LONG:
         if (s_mode == AI_PAGE_MODE_REALTIME) {
             ESP_LOGI(TAG, "长按 %ums -> 打断播报", (unsigned)dur);
+            ai_session_barge_in();
             voice_loop_cancel();
             flash_warn("实时  已打断");
         }
@@ -355,8 +376,9 @@ static void key_apply(int ev, uint32_t dur)
             } else {
                 s_key_guard_until = now + 600000;   /* 600ms：吞掉本次按键补发的 SHORT/DOUBLE */
                 voice_loop_finish();
-                set_state_text("长按  回放中");
-                ESP_LOGI(TAG, "PTT 松开 %ums -> 收句并本地回环播放", (unsigned)dur);
+                set_state_text(ai_session_ready() ? "长按  上行中" : "长按  回放中");
+                ESP_LOGI(TAG, "PTT 松开 %ums -> 收句 (%s)", (unsigned)dur,
+                         ai_session_ready() ? "VS 上行" : "本地回环");
             }
         }
         break;
