@@ -73,6 +73,12 @@ bool ble_get_peer_addr(uint8_t out_mac[6]);
 /* 主动断开当前 BLE 连接(断开后自动重启广播, 等待手机重连) */
 esp_err_t ble_disconnect(void);
 
+/**
+ * @brief AI 会话期切换连接参数: true=请求 7.5~11.25ms(空口提速), false=恢复 15~30ms。
+ * 仅影响当前连接; 未连接时只记录意愿, 由重连后的重建路径再次请求。
+ */
+void ble_request_ai_link_params(bool fast);
+
 #ifdef __cplusplus
 }
 #endif

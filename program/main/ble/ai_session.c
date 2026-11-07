@@ -81,6 +81,15 @@ static bool              s_vs_stereo;      /* 本句格式: false=16k mono(新),
 static uint32_t          s_vs_rx_pkts;     /* 本句已收 VS 帧数(对账) */
 static uint32_t          s_vs_rx_bytes;    /* 本句已收 payload 字节数(对账) */
 static volatile uint32_t s_tts_expect_ms;  /* 最近一次提交播放的期望时长(对账) */
+static int64_t           s_vs_t_first_us;  /* 本句首帧到达时刻(空口速率对账) */
+
+/* ---- 空口下行吞吐实测(诊断): 每秒一窗, 统计 0x0C02 帧到达速率 ---- */
+static int64_t  s_rx_win_t0;
+static int64_t  s_rx_prev_us;
+static uint32_t s_rx_win_frames;
+static uint32_t s_rx_win_bytes;
+static uint32_t s_rx_gap_max_us;
+static uint32_t s_rx_qfull;
 
 static volatile bool     s_vs_reset_req;   /* 断链/会话结束: worker 释放组句缓冲 */
 static volatile bool     s_disconnect_req;
@@ -266,6 +275,8 @@ esp_err_t ai_session_begin(uint32_t session_id, uint8_t mode, uint8_t ver)
     esp_err_t r = ai_begin_with_sid(session_id);
     ESP_LOGI(TAG, "SESSION_BEGIN sid=%lu mode=%u ver=%u -> %s",
              (unsigned long)session_id, mode, ver, esp_err_to_name(r));
+    /* 会话期把连接间隔压到 7.5~11.25ms: 手机侧 1 帧/连接事件, 22.5ms 只有 21.9KB/s */
+    if (r == ESP_OK) ble_request_ai_link_params(true);
     return r;
 }
 
@@ -289,6 +300,7 @@ esp_err_t ai_session_end(uint8_t reason)
     p[4] = reason;
     ai_send_state(AI_STATE_SESSION_END, p, 5);
     ESP_LOGI(TAG, "SESSION_END sid=%lu reason=%u", (unsigned long)sid, reason);
+    ble_request_ai_link_params(false);   /* 退出会话: 连接间隔恢复 15~30ms */
 
     portENTER_CRITICAL(&s_mux);
     s_active = false;
@@ -607,10 +619,13 @@ static void ai_vs_finish_sentence(void)
     }
 
     s_tts_expect_ms = expect_ms;
-    ESP_LOGI(TAG, "下行 TTS 组句完成: 格式=%s 帧=%lu 字节=%lu 样本=%u 期望=%ums, 提交播放",
+    int64_t air_us = s_vs_t_first_us ? (esp_timer_get_time() - s_vs_t_first_us) : 0;
+    uint32_t air_ms = (uint32_t)(air_us / 1000);
+    uint32_t air_bps = air_ms ? (uint32_t)((uint64_t)bytes * 1000u / air_ms) : 0;
+    ESP_LOGI(TAG, "下行 TTS 组句完成: 格式=%s 帧=%lu 字节=%lu 样本=%u 期望=%ums 空口用时=%lums 实测=%luB/s, 提交播放",
              stereo ? "44.1k/2ch(旧)" : "16k/1ch(新)",
              (unsigned long)pkts, (unsigned long)bytes, (unsigned)samples,
-             (unsigned)expect_ms);
+             (unsigned)expect_ms, (unsigned long)air_ms, (unsigned long)air_bps);
 
     esp_err_t r = stereo
         ? voice_loop_play_pcm44_stereo(buf, play_frames)
@@ -676,6 +691,7 @@ static void ai_handle_vs(const uint8_t *d, size_t len)
         s_vs_stereo = hdr_44k;
         s_vs_rx_pkts = 0;
         s_vs_rx_bytes = 0;
+        s_vs_t_first_us = esp_timer_get_time();
         ESP_LOGI(TAG, "下行句开始: 格式=%s sid=%lu",
                  hdr_44k ? "44.1k/2ch(旧)" : "16k/1ch(新)", (unsigned long)sid);
     }
@@ -816,6 +832,7 @@ static void ai_handle_ctrl(const uint8_t *d, size_t len)
         s_rebegin_waiting = false;
         voice_loop_cancel();
         ai_vs_flush();
+        ble_request_ai_link_params(false);   /* APP 结束会话: 连接间隔恢复 15~30ms */
         break;
     }
     case AI_CTRL_ERROR: {
@@ -887,6 +904,7 @@ static void ai_rebegin_step(void)
     if (r == ESP_OK) {
         s_rebegin_waiting = true;
         s_rebegin_try_us = now + (int64_t)AI_BEGIN_ACK_TIMEOUT_MS * 1000;
+        ble_request_ai_link_params(true);   /* 重连后重新压短连接间隔 */
     } else {
         s_rebegin_try_us = now + (int64_t)AI_REBEGIN_BACKOFF_MS * (int64_t)s_rebegin_attempts * 1000;
     }
@@ -958,6 +976,46 @@ void ai_session_on_ctrl(const uint8_t *data, size_t len)
     xSemaphoreGive(s_wake);
 }
 
+/* 每秒汇总一次空口下行实测值: 帧/s、B/s、平均/最大帧间隔、队列满丢弃数。
+ * 16k/1ch PCM16 的稳态需求是 32000 B/s(约 65 帧/s @493B)。
+ * 只在 BTC_TASK 里调用, 仅做整数统计, 不引入浮点/阻塞。 */
+static void ai_rx_stats(size_t len)
+{
+    int64_t now = esp_timer_get_time();
+    if (s_rx_prev_us && (now - s_rx_prev_us) > 1000000) {
+        /* 静默超过 1s: 丢弃不完整窗口, 重新开窗, 避免把段间停顿算进平均 */
+        s_rx_win_t0 = now;
+        s_rx_win_frames = 0;
+        s_rx_win_bytes = 0;
+        s_rx_gap_max_us = 0;
+        s_rx_qfull = 0;
+    }
+    if (s_rx_win_t0 == 0) s_rx_win_t0 = now;
+    if (s_rx_prev_us) {
+        int64_t gap = now - s_rx_prev_us;
+        if (gap > (int64_t)s_rx_gap_max_us) s_rx_gap_max_us = (uint32_t)gap;
+    }
+    s_rx_prev_us = now;
+    s_rx_win_frames++;
+    s_rx_win_bytes += (uint32_t)len;
+
+    int64_t win_us = now - s_rx_win_t0;
+    if (win_us < 1000000) return;
+
+    uint32_t win_ms = (uint32_t)(win_us / 1000);
+    uint32_t avg_gap_ms = s_rx_win_frames ? (win_ms / s_rx_win_frames) : 0;
+    ESP_LOGI(TAG, "VS 空口实测: %lu 帧/s %lu B/s(需求 32000B/s) 平均间隔=%lums 最大间隔=%lums 队列满=%lu",
+             (unsigned long)((uint64_t)s_rx_win_frames * 1000u / win_ms),
+             (unsigned long)((uint64_t)s_rx_win_bytes * 1000u / win_ms),
+             (unsigned long)avg_gap_ms, (unsigned long)(s_rx_gap_max_us / 1000),
+             (unsigned long)s_rx_qfull);
+    s_rx_win_t0 = now;
+    s_rx_win_frames = 0;
+    s_rx_win_bytes = 0;
+    s_rx_gap_max_us = 0;
+    s_rx_qfull = 0;
+}
+
 void ai_session_on_rx_audio(const uint8_t *data, size_t len)
 {
     if (!s_inited || data == NULL) return;
@@ -967,10 +1025,12 @@ void ai_session_on_rx_audio(const uint8_t *data, size_t len)
         ai_log_drop("VS 帧非法");
         return;
     }
+    ai_rx_stats(len);
     ai_vs_item_t it;
     it.len = (uint16_t)len;
     memcpy(it.data, data, len);
     if (xQueueSend(s_vs_q, &it, 0) != pdTRUE) {
+        s_rx_qfull++;
         ai_log_drop("VS 队列满");
         return;
     }

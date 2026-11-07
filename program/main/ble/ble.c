@@ -844,6 +844,8 @@ static uint16_t voice_rx_handle = 0;
 static esp_gatt_if_t s_voice_gatts_if = 0;
 static bool     s_voice_connected = false;
 static esp_bd_addr_t s_peer_addr = {0};   /* 当前已连对端 MAC(仅连接时有效) */
+/* AI 会话期是否已请求"短连接间隔"(7.5~11.25ms): 仅用于协商结果诊断 */
+static volatile bool s_ai_fast_link = false;
 
 /* ---------------- 连接加密时序 ----------------
  * 旧实现在 ESP_GATTS_CONNECT_EVT 内**立即** esp_ble_set_encryption(), 而手机侧
@@ -2447,6 +2449,31 @@ static void esp_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
                         param->update_conn_params.conn_int,
                         param->update_conn_params.latency,
                         param->update_conn_params.timeout);
+            /* 空口吞吐诊断: AI 会话期请求 6~9(7.5~11.25ms); 若手机仍给 18(22.5ms),
+             * 单帧 493B 的 1 写/连接事件只有 21.9KB/s, 低于 16k 单声道所需的 32KB/s */
+            if (s_ai_fast_link && param->update_conn_params.status == 0 &&
+                param->update_conn_params.conn_int > 0) {
+                if (param->update_conn_params.conn_int > 9) {
+                    ESP_LOGW(CONN_TAG, "AI 加速未生效: 协商 conn_int=%d(%.2fms), 空口上限约 %uKB/s",
+                             param->update_conn_params.conn_int,
+                             param->update_conn_params.conn_int * 1.25,
+                             (unsigned)((uint64_t)VS_MAX_PAYLOAD * 1000u /
+                                        (uint32_t)(param->update_conn_params.conn_int * 5 / 4)));
+                } else {
+                    ESP_LOGI(CONN_TAG, "AI 加速已生效: conn_int=%d(%.2fms), 空口上限约 %uKB/s",
+                             param->update_conn_params.conn_int,
+                             param->update_conn_params.conn_int * 1.25,
+                             (unsigned)((uint64_t)VS_MAX_PAYLOAD * 1000u /
+                                        (uint32_t)(param->update_conn_params.conn_int * 5 / 4)));
+                }
+            }
+            break;
+        case ESP_GAP_BLE_PHY_UPDATE_COMPLETE_EVT:
+            /* 空口吞吐排查: 记录协商后的 PHY(1=1M, 2=2M, 4=Coded) */
+            ESP_LOGI(CONN_TAG, "PHY 更新完成: status %d tx %d rx %d",
+                     param->phy_update.status,
+                     (int)param->phy_update.tx_phy,
+                     (int)param->phy_update.rx_phy);
             break;
         case ESP_GAP_BLE_SEC_REQ_EVT:
             /* 对端(手机)发起安全请求: 接受, 由协议栈完成配对加密 */
@@ -3494,6 +3521,7 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
             conn_id =  param->connect.conn_id;
             memcpy(s_peer_addr, param->connect.remote_bda, sizeof(esp_bd_addr_t));
             s_voice_connected = true;
+            s_ai_fast_link = false;     /* 新连接先按 15~30ms, 会话开始后再请求加速 */
             ESP_LOGI(CONN_TAG, "Connected, conn_id %u, remote "ESP_BD_ADDR_STR"",
                     param->connect.conn_id, ESP_BD_ADDR_HEX(param->connect.remote_bda));
             esp_ble_gap_update_conn_params(&conn_params);
@@ -3511,6 +3539,7 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
             bool had_ai_notify = s_ai_state_notify_enabled;
             s_voice_connected = false;
             s_bond_done = false;
+            s_ai_fast_link = false;
             s_ai_state_notify_enabled = false;   /* 重连后需 APP 重新订阅 0x0C04 CCC */
             /* P1-B: 通知 ai_session 丢弃组句缓冲/结束会话(不回包, 链路已断) */
             void (*dcb)(void) = s_ble_disconnect_cb;
@@ -3928,6 +3957,31 @@ bool ble_get_peer_addr(uint8_t out_mac[6])
     if (!s_voice_connected) return false;
     memcpy(out_mac, s_peer_addr, 6);
     return true;
+}
+
+void ble_request_ai_link_params(bool fast)
+{
+    s_ai_fast_link = fast;
+    if (!s_voice_connected) {
+        /* 未连接时只置标志: 重连后的 ACK/重建路径会再次请求 */
+        return;
+    }
+    esp_ble_conn_update_params_t p = {0};
+    memcpy(p.bda, s_peer_addr, sizeof(esp_bd_addr_t));
+    p.latency = 0;
+    /* 16k 单声道 PCM16 = 32000B/s, 单帧 ≤493B 需约 65 帧/s。手机侧 GATT
+     * 同一时刻只允许一个未完成写, 实测吞吐 ≈ 1 帧/连接间隔:
+     *   22.5ms(interval 18) → 21.9KB/s, 必然抽干播放缓冲;
+     *   7.5~11.25ms(interval 6~9) → 43.8~65.8KB/s, 可覆盖 32KB/s。
+     * 只在 AI 会话期使用; 会话结束恢复 15~30ms, 避免空闲功耗上升。 */
+    p.min_int = fast ? 6 : 12;
+    p.max_int = fast ? 9 : 24;
+    p.timeout = 400;
+    esp_err_t r = esp_ble_gap_update_conn_params(&p);
+    ESP_LOGI(CONN_TAG, "AI 链路参数请求: %s min=%ums max=%ums -> %s",
+             fast ? "加速" : "恢复",
+             (unsigned)(p.min_int * 5 / 4), (unsigned)(p.max_int * 5 / 4),
+             esp_err_to_name(r));
 }
 
 esp_err_t ble_disconnect(void)
