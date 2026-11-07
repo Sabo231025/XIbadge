@@ -114,6 +114,18 @@ static voice_loop_play_end_cb_t s_play_end_cb;
 static size_t s_play_frames;
 static uint32_t s_play_underrun;
 static int s_play_io_err;
+/* 逐句日志降频(仅下行): 正常句只累计, 每 VL_LOG_EVERY_N 句汇总一条;
+ * 欠载/写失败/打断/补料等待/灌入偏慢 仍逐条打印。
+ * 实测每句 4 行日志(灌入/开始/回放/水位)会让 UART 阻塞反过来拖慢 worker。 */
+#define VL_LOG_EVERY_N  16
+static uint32_t s_dl_feed_n;           /* 下行灌入句数 */
+static uint32_t s_dl_feed_ms_sum;      /* 灌入用时累计 */
+static uint32_t s_dl_feed_ms_max;
+static uint32_t s_dl_play_n;           /* 正常回放句数 */
+static uint32_t s_dl_play_ms_sum;
+static uint32_t s_dl_play_ms_min = 0xFFFFFFFFu;
+static uint32_t s_dl_play_ms_max;
+static int64_t  s_dl_last_start_us;    /* 上一句 PLAY 日志时刻(首句才打) */
 /* 回放诊断: 区分“环内欠载”与“播放任务被抢占/调度延迟” */
 static uint32_t s_play_min_cnt = 0xFFFFFFFFu;  /* 回放期间环内最低水位(帧), 0xFFFFFFFF=未采到 */
 static uint32_t s_play_stall;          /* 相邻块启动间隔超出预期 20ms 的次数(无欠载时) */
@@ -222,17 +234,42 @@ static void vl_player_finish(const char *reason, bool completed)
     vl_ring_reset();
     s_play_is_dl = false;
     s_phase = VL_PHASE_IDLE;
-    ESP_LOGI(TAG, "LOOP 回放结束(%s): 播 %u 帧(%.0fms) 欠载=%u 写失败=%d 打断=%d",
-             reason, (unsigned)frames,
-             1000.0 * (double)frames / (double)VL_STEREO_RATE,
-             (unsigned)s_play_underrun, s_play_io_err, (int)s_cancel);
-    if (s_play_min_cnt != 0xFFFFFFFFu) {
-        uint32_t min_ms = (uint32_t)((uint64_t)s_play_min_cnt * 1000u / VL_STEREO_RATE);
-        ESP_LOGI(TAG, "LOOP 回放水位: 环内最低=%ums(%u帧) 补料等待=%u次/合计%ums/最长%ums 块间隔超时=%u次/最大%ums",
-                 (unsigned)min_ms, (unsigned)s_play_min_cnt,
-                 (unsigned)s_play_starve_episodes, (unsigned)s_play_starve_total_ms,
-                 (unsigned)s_play_starve_max_ms,
-                 (unsigned)s_play_stall, (unsigned)s_play_stall_max_ms);
+    uint32_t play_ms = (uint32_t)((uint64_t)frames * 1000u / VL_STEREO_RATE);
+    /* 只有异常(欠载/写失败/打断/补料等待/调度超时)才逐句打印并附水位;
+     * 正常下行句累计, 每 VL_LOG_EVERY_N 句汇总一条(带灌入用时)。 */
+    bool abnormal = (s_play_underrun > 0) || (s_play_io_err != 0) || s_cancel ||
+                    (s_play_starve_episodes > 0) || (s_play_stall > 0);
+    if (!was_dl || abnormal) {
+        ESP_LOG_LEVEL(abnormal ? ESP_LOG_WARN : ESP_LOG_INFO, TAG,
+                      "LOOP 回放结束(%s): 播 %u 帧(%.0fms) 欠载=%u 写失败=%d 打断=%d",
+                      reason, (unsigned)frames,
+                      1000.0 * (double)frames / (double)VL_STEREO_RATE,
+                      (unsigned)s_play_underrun, s_play_io_err, (int)s_cancel);
+        if (s_play_min_cnt != 0xFFFFFFFFu) {
+            uint32_t min_ms = (uint32_t)((uint64_t)s_play_min_cnt * 1000u / VL_STEREO_RATE);
+            ESP_LOG_LEVEL(abnormal ? ESP_LOG_WARN : ESP_LOG_INFO, TAG,
+                          "LOOP 回放水位: 环内最低=%ums(%u帧) 补料等待=%u次/合计%ums/最长%ums 块间隔超时=%u次/最大%ums",
+                          (unsigned)min_ms, (unsigned)s_play_min_cnt,
+                          (unsigned)s_play_starve_episodes, (unsigned)s_play_starve_total_ms,
+                          (unsigned)s_play_starve_max_ms,
+                          (unsigned)s_play_stall, (unsigned)s_play_stall_max_ms);
+        }
+    } else {
+        s_dl_play_n++;
+        s_dl_play_ms_sum += play_ms;
+        if (play_ms < s_dl_play_ms_min) s_dl_play_ms_min = play_ms;
+        if (play_ms > s_dl_play_ms_max) s_dl_play_ms_max = play_ms;
+        if ((s_dl_play_n % VL_LOG_EVERY_N) == 0) {
+            ESP_LOGI(TAG, "VLOOP 下行汇总: %u 句 平均播放=%ums(最短%ums/最长%ums) "
+                     "平均灌入=%ums(最大%ums) 欠载=0 写失败=0",
+                     (unsigned)VL_LOG_EVERY_N,
+                     (unsigned)(s_dl_play_ms_sum / VL_LOG_EVERY_N),
+                     (unsigned)s_dl_play_ms_min, (unsigned)s_dl_play_ms_max,
+                     (unsigned)(s_dl_feed_n ? s_dl_feed_ms_sum / s_dl_feed_n : 0),
+                     (unsigned)s_dl_feed_ms_max);
+            s_dl_feed_n = 0; s_dl_feed_ms_sum = 0; s_dl_feed_ms_max = 0;
+            s_dl_play_ms_sum = 0; s_dl_play_ms_min = 0xFFFFFFFFu; s_dl_play_ms_max = 0;
+        }
     }
     s_play_min_cnt = 0xFFFFFFFFu;
     s_play_prev_us = 0;
@@ -388,9 +425,12 @@ static bool vl_produce_stereo_direct(const int16_t *src, size_t frames)
         }
         off += k;
     }
-    ESP_LOGI(TAG, "PLAY 下行立体声灌入完成: %u 帧(%.0fms) 用时=%lldms",
-             (unsigned)frames, 1000.0 * (double)frames / (double)VL_STEREO_RATE,
-             (long long)((esp_timer_get_time() - t0) / 1000));
+    uint32_t took_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+    if (took_ms >= 40) {
+        ESP_LOGW(TAG, "PLAY 下行立体声灌入偏慢: %u 帧(%.0fms音频) 用时=%ums",
+                 (unsigned)frames, 1000.0 * (double)frames / (double)VL_STEREO_RATE,
+                 (unsigned)took_ms);
+    }
     return true;
 }
 
@@ -420,13 +460,18 @@ static void vl_dl_producer_task(void *arg)
             continue;
         }
 
-        if (kind == VL_DL_STEREO44) {
-            ESP_LOGI(TAG, "PLAY 下行 TTS 开始: %u 帧(%.0fms@44.1k 立体声, 直通)",
-                     (unsigned)n, 1000.0 * (double)n / (double)VL_STEREO_RATE);
-        } else {
-            ESP_LOGI(TAG, "PLAY 下行 TTS 开始: %u 样本(%.0fms@16k)",
-                     (unsigned)n, 1000.0 * (double)n / (double)VL_MONO_RATE);
+        /* 每句都打会与回放/灌入日志叠加刷屏; 只在每轮首句(静默 ≥1s)打印 */
+        int64_t now_us = esp_timer_get_time();
+        if (s_dl_last_start_us == 0 || (now_us - s_dl_last_start_us) > 1000000) {
+            if (kind == VL_DL_STEREO44) {
+                ESP_LOGI(TAG, "PLAY 下行 TTS 开始: %u 帧(%.0fms@44.1k 立体声, 直通)",
+                         (unsigned)n, 1000.0 * (double)n / (double)VL_STEREO_RATE);
+            } else {
+                ESP_LOGI(TAG, "PLAY 下行 TTS 开始: %u 样本(%.0fms@16k)",
+                         (unsigned)n, 1000.0 * (double)n / (double)VL_MONO_RATE);
+            }
         }
+        s_dl_last_start_us = now_us;
 
         vl_ring_reset();
         while (xSemaphoreTake(s_play_done, 0) == pdTRUE) { }
@@ -571,9 +616,22 @@ static bool vl_produce_source(const int16_t *src, size_t n)
                      1000.0 * (double)out_frames / (double)VL_STEREO_RATE);
         }
     }
-    ESP_LOGI(TAG, "LOOP 灌入完成: %u 帧(%.0fms) 用时=%lldms",
-             (unsigned)out_frames, 1000.0 * (double)out_frames / (double)VL_STEREO_RATE,
-             (long long)((esp_timer_get_time() - t0) / 1000));
+    uint32_t feed_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+    if (s_play_is_dl) {
+        /* 下行: 正常句只累计(随回放汇总输出); 灌入明显变慢(=UART/I2S 阻塞)时逐条告警 */
+        s_dl_feed_n++;
+        s_dl_feed_ms_sum += feed_ms;
+        if (feed_ms > s_dl_feed_ms_max) s_dl_feed_ms_max = feed_ms;
+        if (feed_ms >= 40) {
+            ESP_LOGW(TAG, "LOOP 灌入偏慢: %u 帧(%.0fms音频) 用时=%ums",
+                     (unsigned)out_frames, 1000.0 * (double)out_frames / (double)VL_STEREO_RATE,
+                     (unsigned)feed_ms);
+        }
+    } else {
+        ESP_LOGI(TAG, "LOOP 灌入完成: %u 帧(%.0fms) 用时=%ums",
+                 (unsigned)out_frames, 1000.0 * (double)out_frames / (double)VL_STEREO_RATE,
+                 (unsigned)feed_ms);
+    }
     return true;
 }
 

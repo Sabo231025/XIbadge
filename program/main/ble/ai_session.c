@@ -32,7 +32,11 @@
 static const char *TAG = "AISESS";
 
 #define AI_CTRL_Q_LEN   8
-#define AI_VS_Q_LEN     48   /* APP 整段 TTS 以 2~2.5 倍实时灌入, 24 帧(≈0.13s)缓冲太浅, 加到 ≈0.27s */
+/* VS 帧队列: 实测 App 偶发 1.7× 实时突发(111 帧/s)时 48 帧(≈0.27s)会被打满,
+ * 128 帧 ≈ 65KB PSRAM 可吸收约 1.7s 突发; PSRAM 不足时按 96/64/48 逐级降级,
+ * 不会盲目扩张。 */
+#define AI_VS_Q_LEN     128
+#define AI_VS_Q_LEN_MIN 48
 
 #define VS_UPLINK_PAYLOAD   320u   /* 10ms @16k mono = 320B, 严格小于 493B 上限 */
 
@@ -84,11 +88,29 @@ static QueueHandle_t     s_ctrl_q;
 static QueueHandle_t     s_vs_q;
 static SemaphoreHandle_t s_wake;
 static bool              s_inited;
-/* 队列存储放 PSRAM(24*509B + 8*240B ≈ 14KB), 不占内部 RAM(BT/LVGL 更缺内部堆) */
+/* 队列存储放 PSRAM(不占内部 RAM: BT/LVGL 更缺内部堆) */
 static uint8_t          *s_ctrl_q_store;
 static uint8_t          *s_vs_q_store;
 static StaticQueue_t     s_ctrl_q_ctrl;
 static StaticQueue_t     s_vs_q_ctrl;
+static uint32_t          s_vs_q_len;       /* 实际分配的 VS 帧数(可能降级) */
+
+/* ---- 逐句日志降频 ----
+ * 每句都打 组句完成/播放忙/对账/衔接, 约 40 行/s; 115200 波特率下 UART 阻塞会
+ * 反过来拖慢 worker(实测 "回放结束"→"回放水位" 相隔 420ms), 进而把 VS 队列打满。
+ * 正常路径每 AI_LOG_EVERY_N 句汇总一条; 异常(队列满/seq 断裂/接续失败/对账偏差大)
+ * 仍逐条打印, 不受降频影响。 */
+#define AI_LOG_EVERY_N   16
+static uint32_t          s_log_n;          /* 正常组句计数 */
+static uint32_t          s_log_bytes;      /* 累计 payload 字节 */
+static uint32_t          s_log_air_ms;     /* 累计组句空口用时 */
+static uint32_t          s_log_air_ms_max;
+static uint32_t          s_log_queued;     /* 进待播次数 */
+static uint8_t           s_log_pend_peak;  /* 待播峰值 */
+static uint32_t          s_log_play_n;     /* 正常回放计数 */
+static uint32_t          s_log_diff_big;   /* 对账偏差 >=5ms 次数 */
+static uint32_t          s_log_last_fmt = 0xFFu;  /* 句首格式去重(0=16k 1=44.1k) */
+static uint32_t          s_log_last_sid = 0xFFFFFFFFu;
 
 /* ---- VS 下行组句(仅 worker 访问) ---- */
 static int16_t          *s_vs_buf;
@@ -562,13 +584,30 @@ static uint8_t ai_pend_drop_all(void)
     return n;
 }
 
+/* 逐句对账降频: 正常句(差 <5ms)只计数, 每 AI_LOG_EVERY_N 句汇总一条;
+ * 偏差 >=5ms 逐条告警, 便于发现重采样/播放丢帧。 */
+static void ai_log_play_reconcile(uint32_t played_ms, uint32_t expect, size_t played_frames)
+{
+    long diff = (long)played_ms - (long)expect;
+    if (diff >= 5 || diff <= -5) {
+        s_log_diff_big++;
+        ESP_LOGW(TAG, "TTS 播放对账偏差: 实际=%ums 期望=%ums 差=%+ldms 播放帧=%u(44.1k)",
+                 (unsigned)played_ms, (unsigned)expect, diff, (unsigned)played_frames);
+        return;
+    }
+    s_log_play_n++;
+    if ((s_log_play_n % AI_LOG_EVERY_N) == 0) {
+        ESP_LOGI(TAG, "TTS 对账汇总: 近 %u 句正常(差<5ms), 累计偏差>=5ms=%u 句",
+                 (unsigned)AI_LOG_EVERY_N, (unsigned)s_log_diff_big);
+    }
+}
+
 static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool completed)
 {
     int16_t *buf;
     uint32_t expect;
     ai_pend_item_t next;
     bool have_next = false;
-    uint8_t qdepth = 0;
 
     portENTER_CRITICAL(&s_mux);
     buf = s_play_buf;
@@ -581,7 +620,6 @@ static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool comple
         s_pend_head = (uint8_t)((s_pend_head + 1) % AI_PEND_MAX);
         s_pend_cnt--;
         have_next = true;
-        qdepth = s_pend_cnt;
         s_tts_expect_ms = next.expect_ms;
     }
     portEXIT_CRITICAL(&s_mux);
@@ -604,10 +642,7 @@ static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool comple
             s_play_buf = next.buf;
             s_speaking = true;
             portEXIT_CRITICAL(&s_mux);
-            ESP_LOGI(TAG, "TTS 播放对账: 实际=%ums 期望=%ums 差=%+ldms 播放帧=%u(44.1k)",
-                     (unsigned)played_ms, (unsigned)expect,
-                     (long)(played_ms - expect), (unsigned)played_frames);
-            ESP_LOGI(TAG, "下行播放衔接: 已接续下一句, 剩余待播=%u", (unsigned)qdepth);
+            ai_log_play_reconcile(played_ms, expect, played_frames);
             return;
         }
         ESP_LOGW(TAG, "下行接续提交失败: %s, 丢弃该句", esp_err_to_name(r));
@@ -615,9 +650,7 @@ static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool comple
     }
 
     /* 播完即对账(与会话是否仍在无关): 实际播放时长 vs 组句期望时长 */
-    ESP_LOGI(TAG, "TTS 播放对账: 实际=%ums 期望=%ums 差=%+ldms 播放帧=%u(44.1k)",
-             (unsigned)played_ms, (unsigned)expect,
-             (long)(played_ms - expect), (unsigned)played_frames);
+    ai_log_play_reconcile(played_ms, expect, played_frames);
 
     bool send = false;
     uint32_t sid = 0;
@@ -733,10 +766,27 @@ static void ai_vs_finish_sentence(void)
     int64_t air_us = s_vs_t_first_us ? (esp_timer_get_time() - s_vs_t_first_us) : 0;
     uint32_t air_ms = (uint32_t)(air_us / 1000);
     uint32_t air_bps = air_ms ? (uint32_t)((uint64_t)bytes * 1000u / air_ms) : 0;
-    ESP_LOGI(TAG, "下行 TTS 组句完成: 格式=%s 帧=%lu 字节=%lu 样本=%u 期望=%ums 空口用时=%lums 实测=%luB/s, 提交播放",
-             stereo ? "44.1k/2ch(旧)" : "16k/1ch(新)",
-             (unsigned long)pkts, (unsigned long)bytes, (unsigned)samples,
-             (unsigned)expect_ms, (unsigned long)air_ms, (unsigned long)air_bps);
+    /* 逐句日志降频: 正常句只累计, 每 AI_LOG_EVERY_N 句汇总一条; 空口明显偏慢
+     * (组句用时 >=250ms)时逐条告警, 不因降频漏掉异常。 */
+    s_log_n++;
+    s_log_bytes += bytes;
+    s_log_air_ms += air_ms;
+    if (air_ms > s_log_air_ms_max) s_log_air_ms_max = air_ms;
+    if (air_ms >= 250) {
+        ESP_LOGW(TAG, "下行组句偏慢: 帧=%lu 字节=%lu 期望=%ums 空口用时=%lums 实测=%luB/s",
+                 (unsigned long)pkts, (unsigned long)bytes, (unsigned)expect_ms,
+                 (unsigned long)air_ms, (unsigned long)air_bps);
+    } else if ((s_log_n % AI_LOG_EVERY_N) == 0) {
+        uint32_t avg_bps = s_log_air_ms
+            ? (uint32_t)((uint64_t)s_log_bytes * 1000u / s_log_air_ms) : 0;
+        ESP_LOGI(TAG, "下行句汇总: %u 句 平均空口=%luB/s 平均组句=%lums 最大=%lums 进待播=%u 待播峰值=%u",
+                 (unsigned)AI_LOG_EVERY_N, (unsigned long)avg_bps,
+                 (unsigned long)(s_log_air_ms / AI_LOG_EVERY_N),
+                 (unsigned long)s_log_air_ms_max,
+                 (unsigned)s_log_queued, (unsigned)s_log_pend_peak);
+        s_log_bytes = 0; s_log_air_ms = 0; s_log_air_ms_max = 0;
+        s_log_queued = 0; s_log_pend_peak = 0;
+    }
 
     esp_err_t r = stereo
         ? voice_loop_play_pcm44_stereo(buf, play_frames)
@@ -767,8 +817,9 @@ static void ai_vs_finish_sentence(void)
     }
     portEXIT_CRITICAL(&s_mux);
     if (queued) {
-        ESP_LOGI(TAG, "下行播放忙, 已排队待接续: 待播=%u 样本=%u 期望=%ums",
-                 (unsigned)depth, (unsigned)samples, (unsigned)expect_ms);
+        /* 正常排队不逐条打日志, 只累计; 峰值随"下行句汇总"一起输出 */
+        s_log_queued++;
+        if (depth > s_log_pend_peak) s_log_pend_peak = depth;
         return;
     }
     ESP_LOGW(TAG, "下行待播队列已满(%d), 丢弃本句", AI_PEND_MAX);
@@ -844,8 +895,14 @@ static void ai_handle_vs(const uint8_t *d, size_t len)
         s_vs_rx_pkts = 0;
         s_vs_rx_bytes = 0;
         s_vs_t_first_us = esp_timer_get_time();
-        ESP_LOGI(TAG, "下行句开始: 格式=%s sid=%lu",
-                 hdr_44k ? "44.1k/2ch(旧)" : "16k/1ch(新)", (unsigned long)sid);
+        /* 每句都打太吵: 只在首句或格式/session 变化时打印 */
+        uint32_t fmt = hdr_44k ? 1u : 0u;
+        if (fmt != s_log_last_fmt || sid != s_log_last_sid) {
+            s_log_last_fmt = fmt;
+            s_log_last_sid = sid;
+            ESP_LOGI(TAG, "下行句开始: 格式=%s sid=%lu",
+                     hdr_44k ? "44.1k/2ch(旧)" : "16k/1ch(新)", (unsigned long)sid);
+        }
     }
     if (!s_vs_assembling) {
         ai_log_drop("VS 非首帧且无组句上下文");
@@ -1145,12 +1202,15 @@ static void ai_rx_stats(size_t len)
 {
     int64_t now = esp_timer_get_time();
     if (s_rx_prev_us && (now - s_rx_prev_us) > 1000000) {
-        /* 静默超过 1s: 丢弃不完整窗口, 重新开窗, 避免把段间停顿算进平均 */
+        /* 静默超过 1s: 丢弃不完整窗口, 重新开窗, 避免把段间停顿算进平均;
+         * 同时清掉上一帧时刻, 否则本轮首帧会把整段空闲(实测 357725ms/1280489ms)
+         * 当成最大帧间隔上报。 */
         s_rx_win_t0 = now;
         s_rx_win_frames = 0;
         s_rx_win_bytes = 0;
         s_rx_gap_max_us = 0;
         s_rx_qfull = 0;
+        s_rx_prev_us = 0;
     }
     if (s_rx_win_t0 == 0) s_rx_win_t0 = now;
     if (s_rx_prev_us) {
@@ -1199,9 +1259,16 @@ static void ai_rx_stats_log(void)
     gap_max = s_rx_snap_gap_max;
     qfull = s_rx_snap_qfull;
     portEXIT_CRITICAL(&s_mux);
-    ESP_LOGI(TAG, "VS 空口实测: %lu 帧/s %lu B/s(需求 32000B/s) 窗口=%lums 平均间隔=%lums 最大间隔=%lums 队列满=%lu",
-             (unsigned long)fps, (unsigned long)bps, (unsigned long)ms,
-             (unsigned long)gap_avg, (unsigned long)gap_max, (unsigned long)qfull);
+    /* 队列满属异常: 用 WARN 逐窗口打印(每秒一条), 正常窗口保持 INFO */
+    if (qfull) {
+        ESP_LOGW(TAG, "VS 空口实测: %lu 帧/s %lu B/s(需求 32000B/s) 窗口=%lums 平均间隔=%lums 最大间隔=%lums 队列满=%lu(该窗口丢帧)",
+                 (unsigned long)fps, (unsigned long)bps, (unsigned long)ms,
+                 (unsigned long)gap_avg, (unsigned long)gap_max, (unsigned long)qfull);
+    } else {
+        ESP_LOGI(TAG, "VS 空口实测: %lu 帧/s %lu B/s(需求 32000B/s) 窗口=%lums 平均间隔=%lums 最大间隔=%lums 队列满=%lu",
+                 (unsigned long)fps, (unsigned long)bps, (unsigned long)ms,
+                 (unsigned long)gap_avg, (unsigned long)gap_max, (unsigned long)qfull);
+    }
 }
 
 void ai_session_on_rx_audio(const uint8_t *data, size_t len)
@@ -1264,19 +1331,33 @@ esp_err_t ai_session_init(void)
 
     s_ctrl_q_store = heap_caps_malloc(AI_CTRL_Q_LEN * sizeof(ai_ctrl_item_t),
                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_vs_q_store = heap_caps_malloc(AI_VS_Q_LEN * sizeof(ai_vs_item_t),
-                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* PSRAM 逐级降级分配 VS 队列: 128 → 96 → 64 → 48, 避免一次失败就整链不可用 */
+    static const uint32_t vs_lens[] = { AI_VS_Q_LEN, 96u, 64u, AI_VS_Q_LEN_MIN };
+    for (size_t i = 0; i < sizeof(vs_lens) / sizeof(vs_lens[0]); i++) {
+        s_vs_q_store = heap_caps_malloc(vs_lens[i] * sizeof(ai_vs_item_t),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_vs_q_store) {
+            s_vs_q_len = vs_lens[i];
+            break;
+        }
+    }
+    if (s_vs_q_store && s_vs_q_len != AI_VS_Q_LEN) {
+        ESP_LOGW(TAG, "PSRAM 不足, VS 队列降级为 %u 帧(目标 %u)",
+                 (unsigned)s_vs_q_len, (unsigned)AI_VS_Q_LEN);
+    }
     if (s_ctrl_q_store && s_vs_q_store) {
         s_ctrl_q = xQueueCreateStatic(AI_CTRL_Q_LEN, sizeof(ai_ctrl_item_t),
                                       s_ctrl_q_store, &s_ctrl_q_ctrl);
-        s_vs_q = xQueueCreateStatic(AI_VS_Q_LEN, sizeof(ai_vs_item_t),
+        s_vs_q = xQueueCreateStatic(s_vs_q_len, sizeof(ai_vs_item_t),
                                     s_vs_q_store, &s_vs_q_ctrl);
     } else {
-        ESP_LOGW(TAG, "PSRAM 队列分配失败, 退回内部 RAM");
+        /* 内部 RAM 放不下 128 帧, 退回最小帧数(仅兜底, 正常应走 PSRAM) */
+        ESP_LOGW(TAG, "PSRAM 队列分配失败, 退回内部 RAM(%u 帧)", (unsigned)AI_VS_Q_LEN_MIN);
         free(s_ctrl_q_store); free(s_vs_q_store);
         s_ctrl_q_store = NULL; s_vs_q_store = NULL;
+        s_vs_q_len = AI_VS_Q_LEN_MIN;
         s_ctrl_q = xQueueCreate(AI_CTRL_Q_LEN, sizeof(ai_ctrl_item_t));
-        s_vs_q = xQueueCreate(AI_VS_Q_LEN, sizeof(ai_vs_item_t));
+        s_vs_q = xQueueCreate(s_vs_q_len, sizeof(ai_vs_item_t));
     }
     if (s_wake == NULL || s_ctrl_q == NULL || s_vs_q == NULL) {
         ESP_LOGE(TAG, "队列/信号量创建失败");
@@ -1308,8 +1389,9 @@ esp_err_t ai_session_init(void)
     voice_loop_set_play_end_cb(ai_on_play_end);
 
     s_inited = true;
-    ESP_LOGI(TAG, "AI 会话就绪: 0x0C03/0x0C04 + VS 组句(PSRAM 队列 %uKB)",
+    ESP_LOGI(TAG, "AI 会话就绪: 0x0C03/0x0C04 + VS 组句(PSRAM 队列 %uKB, %u 帧)",
              (unsigned)((AI_CTRL_Q_LEN * sizeof(ai_ctrl_item_t) +
-                         AI_VS_Q_LEN * sizeof(ai_vs_item_t)) / 1024));
+                         s_vs_q_len * sizeof(ai_vs_item_t)) / 1024),
+             (unsigned)s_vs_q_len);
     return ESP_OK;
 }
