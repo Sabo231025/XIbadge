@@ -402,6 +402,46 @@ static bool voice_downlink_begin(const uint8_t *data, size_t len)
     return true;
 }
 
+/* ---- 空口实测(诊断): 旧 44.1k 'VA' 下行每秒帧率/字节率 ----
+ * 与 VS 的统计同形, 用于对比两条链路真实空口能力。需求 176400B/s。
+ * 口径为 ATT 写长度(每段首包含 10B 头, 占比 <2%)。 */
+static int64_t  s_va_t0;
+static int64_t  s_va_prev_us;
+static uint32_t s_va_frames;
+static uint32_t s_va_bytes;
+static uint32_t s_va_gap_max_us;
+
+static void va_rx_stats(size_t len)
+{
+    int64_t now = esp_timer_get_time();
+    /* 静默 >2s: 重新开窗, 避免段间停顿把平均速率/最大间隔拉偏 */
+    if (s_va_t0 == 0 || now - s_va_prev_us > 2000000) {
+        s_va_t0 = now;
+        s_va_prev_us = now;
+        s_va_frames = 0;
+        s_va_bytes = 0;
+        s_va_gap_max_us = 0;
+    }
+    int64_t gap = now - s_va_prev_us;
+    if (gap > (int64_t)s_va_gap_max_us) s_va_gap_max_us = (uint32_t)gap;
+    s_va_prev_us = now;
+    s_va_frames++;
+    s_va_bytes += (uint32_t)len;
+
+    int64_t win_us = now - s_va_t0;
+    if (win_us < 1000000) return;
+    uint32_t win_ms = (uint32_t)(win_us / 1000);
+    ESP_LOGI(TAG, "VA 空口实测: %lu 帧/s %lu B/s(需求 176400B/s) 平均间隔=%lums 最大间隔=%lums",
+             (unsigned long)((uint64_t)s_va_frames * 1000u / win_ms),
+             (unsigned long)((uint64_t)s_va_bytes * 1000u / win_ms),
+             (unsigned long)(s_va_frames ? win_ms / s_va_frames : 0),
+             (unsigned long)(s_va_gap_max_us / 1000));
+    s_va_t0 = now;
+    s_va_frames = 0;
+    s_va_bytes = 0;
+    s_va_gap_max_us = 0;
+}
+
 /* BLE 写回调: 重组 VA 帧, 满帧后投递播放队列。
  * 全程持有 s_rx_asm_mux, 与 10s 超时回调互斥(详见锁定义处注释)。 */
 static void voice_downlink_rx(const uint8_t *data, size_t len)
@@ -414,6 +454,8 @@ static void voice_downlink_rx(const uint8_t *data, size_t len)
         ai_session_on_rx_audio(data, len);
         return;
     }
+
+    va_rx_stats(len);
 
     rx_asm_lock();
 

@@ -121,6 +121,10 @@ static uint32_t s_play_stall_max_ms;   /* 最大超时量(ms) */
 static int64_t  s_play_prev_us;        /* 上一块启动时刻 */
 static size_t   s_play_prev_n;         /* 上一块帧数 */
 static uint32_t s_play_urg_seen;       /* 上一块播放时的欠载计数快照 */
+/* 补料等待(含 <300ms 的短抽干): 反映"环内真的空了", 与抢占分开计 */
+static uint32_t s_play_starve_episodes;
+static uint32_t s_play_starve_total_ms;
+static uint32_t s_play_starve_max_ms;
 
 static bool vl_produce_source(const int16_t *src, size_t n);   /* 前置声明: 下行任务先用 */
 
@@ -224,14 +228,19 @@ static void vl_player_finish(const char *reason, bool completed)
              (unsigned)s_play_underrun, s_play_io_err, (int)s_cancel);
     if (s_play_min_cnt != 0xFFFFFFFFu) {
         uint32_t min_ms = (uint32_t)((uint64_t)s_play_min_cnt * 1000u / VL_STEREO_RATE);
-        ESP_LOGI(TAG, "LOOP 回放水位: 环内最低=%ums(%u帧) 块间隔超时=%u次 最大超时=%ums",
+        ESP_LOGI(TAG, "LOOP 回放水位: 环内最低=%ums(%u帧) 补料等待=%u次/合计%ums/最长%ums 块间隔超时=%u次/最大%ums",
                  (unsigned)min_ms, (unsigned)s_play_min_cnt,
+                 (unsigned)s_play_starve_episodes, (unsigned)s_play_starve_total_ms,
+                 (unsigned)s_play_starve_max_ms,
                  (unsigned)s_play_stall, (unsigned)s_play_stall_max_ms);
     }
     s_play_min_cnt = 0xFFFFFFFFu;
     s_play_prev_us = 0;
     s_play_prev_n = 0;
     s_play_urg_seen = 0;
+    s_play_starve_episodes = 0;
+    s_play_starve_total_ms = 0;
+    s_play_starve_max_ms = 0;
     s_play_frames = 0;
     s_play_underrun = 0;
     s_play_io_err = 0;
@@ -285,6 +294,9 @@ static void vl_player_task(void *arg)
             s_play_stall = 0;
             s_play_stall_max_ms = 0;
             s_play_urg_seen = s_play_underrun;
+            s_play_starve_episodes = 0;
+            s_play_starve_total_ms = 0;
+            s_play_starve_max_ms = 0;
         }
         if (s_play_frames > 0 && cnt < s_play_min_cnt) s_play_min_cnt = cnt;
 
@@ -292,18 +304,29 @@ static void vl_player_task(void *arg)
         if (!eof && cnt < VL_PREFILL_FRAMES) {
             int64_t now = esp_timer_get_time();
             if (s_play_frames > 0) {
-                if (wait_since == 0) wait_since = now;
-                else if (now - wait_since > 300000) {
+                if (wait_since == 0) {
+                    wait_since = now;
+                    s_play_starve_episodes++;   /* 任何补料等待都算一次抽干(<300ms 也不漏) */
+                } else if (now - wait_since > 300000) {
                     s_play_underrun++;
-                    ESP_LOGW(TAG, "LOOP 欠载: 环空 %lldms (cnt=%u)",
-                             (long long)((now - wait_since) / 1000), (unsigned)cnt);
+                    ESP_LOGW(TAG, "LOOP 欠载: 环空 %lldms (cnt=%u, t=%llds)",
+                             (long long)((now - wait_since) / 1000), (unsigned)cnt,
+                             (long long)(now / 1000000));
                     wait_since = 0;
                 }
             }
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
-        wait_since = 0;
+        if (wait_since != 0) {
+            /* 补料恢复: 记账本段真实等待时长(阈值以上已单列欠载, 这里只记剩余) */
+            uint32_t ms = (uint32_t)((esp_timer_get_time() - wait_since) / 1000);
+            if (ms > 0) {
+                s_play_starve_total_ms += ms;
+                if (ms > s_play_starve_max_ms) s_play_starve_max_ms = ms;
+            }
+            wait_since = 0;
+        }
 
         if (cnt == 0) {
             if (eof) vl_player_finish("正常", true);
