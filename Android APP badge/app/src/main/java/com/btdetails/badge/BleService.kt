@@ -205,6 +205,7 @@ class BleService : Service() {
         private const val DL_RATE_BYTES_PER_SEC = 32_640
         /** 每句起播预灌 200ms 音频(计入预算, 不额外抬高平均速率) */
         private const val DL_PREFILL_BYTES = 6_400
+        private const val DL_PREFILL_MS = 200
         /** P3.4: 图传整体超时下限/每 MB 附加时间(粗略, 防止 1MB 图也等 180s). 正常 1MB≈30s, ×3 作为兜底 */
         private const val IMG_XFER_BASE_MS = 30_000L
         private const val IMG_XFER_PER_MB_MS = 90_000L
@@ -2636,11 +2637,14 @@ class BleService : Service() {
         val bps = if (elapsed > 0L) voiceSentBytes * 1000L / elapsed else 0L
         val realtime = BleProtocol.VS_SAMPLE_RATE * 2
         val ratio = if (realtime > 0) bps.toDouble() / realtime else 0.0
+        val peakBps = voiceLimit.peak100Bytes * 10
+        val peakRatio = if (realtime > 0) peakBps.toDouble() / realtime else 0.0
         DiagLog.i(
             TAG,
             "语音页 16k 下行完成: ${voiceSentBytes}B / $voiceSentFrames 帧, " +
                 "用时 ${elapsed}ms, 有效 ${bps}B/s (≈${"%.2f".format(ratio)}×实时), " +
-                "最大突发 ${voiceLimit.maxBurstBytes}B(≈${voiceLimit.maxBurstBytes / 32}ms 领先), " +
+                "峰值100ms ${peakBps}B/s (≈${"%.2f".format(peakRatio)}×), " +
+                "帧间隔 中位 ${voiceLimit.medianIntervalMs()}ms 最大 ${voiceLimit.maxIntervalMs}ms, " +
                 "单帧写均 ${avg}ms 峰值 ${voicePacer.maxCostMs}ms, " +
                 "201=${voicePacer.busy201} 143=${voicePacer.busy143} 回调超时=${voicePacer.ackTimeouts} " +
                 "(MTU=$negotiatedMtu, 单帧≤${aiPcmMaxPayload()}B)"
@@ -2853,43 +2857,98 @@ class BleService : Service() {
     private val voicePacer = WritePacer()
 
     /**
-     * 下行按时长匀速节流器(不靠硬 delay): 已发音频字节数 vs 真实耗时做预算,
-     * 超前于 [bytesPerSec] 时等待差额; 每句开头允许 [prefillBytes] 的预灌。
-     * [maxBurstBytes] 记录相对 1× 实时播放的最大领先量(≈设备待播队列压力)。
+     * 下行匀速切片器: 逐帧定时发送(每帧间隔 = 音频时长 / 目标倍率), 空闲时间
+     * **不累积额度**, 因此不会出现"攒一波再整块冲出去"的瞬时突发。
+     * 开头 [prefillMs] 的预灌额度一次性可用(降低起播延迟), 峰值统计从预灌之后开始。
      */
-    private class TxRateLimiter(private val bytesPerSec: Int, private val prefillBytes: Int) {
-        private var startMs = 0L
-        private var audioBytes = 0L
-        var maxBurstBytes = 0L
+    private class TxRateLimiter(
+        private val bytesPerSec: Int,
+        private val prefillMs: Int,
+        private val prefillBytes: Int
+    ) {
+        private var nextSendMs = 0.0
+        private var lastMs = 0L
+        private var sentBytes = 0L
+        private var prefillDone = false
+        private var winStartMs = 0L
+        private var winBytes = 0L
+        private var frames = 0
+        /** 最长 200ms 的帧间隔直方图(用于算中位) */
+        private val hist = IntArray(201)
+
+        var peak100Bytes = 0L
+            private set
+        var maxIntervalMs = 0
             private set
 
         fun reset() {
-            startMs = 0L
-            audioBytes = 0L
-            maxBurstBytes = 0L
+            nextSendMs = 0.0
+            lastMs = 0L
+            sentBytes = 0L
+            prefillDone = false
+            winStartMs = 0L
+            winBytes = 0L
+            frames = 0
+            peak100Bytes = 0L
+            maxIntervalMs = 0
+            hist.fill(0)
+        }
+
+        /** 中位帧间隔(ms); 无样本返回 0 */
+        fun medianIntervalMs(): Int {
+            val total = frames
+            if (total <= 0) return 0
+            var acc = 0
+            for (ms in hist.indices) {
+                acc += hist[ms]
+                if (acc * 2 >= total) return ms
+            }
+            return hist.size - 1
         }
 
         suspend fun pace(bytes: Int) {
             val now = SystemClock.elapsedRealtime()
-            if (startMs == 0L) {
-                /* 预灌计入预算: 时钟从 prefill 之前起算, 开头 200ms 可立即下发(降低起播
-                 * 延迟), 但这段额度已经被"花掉", 平均速率不会被预灌抬高(修复 1.25×
-                 * 实测跑成 1.38× 的偏差)。 */
-                startMs = now - prefillBytes * 1000L / bytesPerSec
-                audioBytes = 0L
+            if (nextSendMs == 0.0) {
+                /* 预灌计入预算: 虚拟时钟回拨 prefillMs, 开头这段额度可用, 之后按
+                 * 每帧音频时长匀速推进, 平均速率不被预灌抬高。 */
+                nextSendMs = now.toDouble() - prefillMs
+                lastMs = now
             }
-            audioBytes += bytes
-            val elapsed = SystemClock.elapsedRealtime() - startMs
-            val realtimePerSec = BleProtocol.VS_SAMPLE_RATE * 2
-            val lead = audioBytes - elapsed * realtimePerSec / 1000L
-            if (lead > maxBurstBytes) maxBurstBytes = lead
-            val aheadMs = audioBytes * 1000L / bytesPerSec - elapsed
-            if (aheadMs > 0L) delay(aheadMs)
+            /* 空闲不攒额度: 落后于虚拟时钟时直接对齐到 now, 避免追赶式整块突发 */
+            if (nextSendMs < now) nextSendMs = now.toDouble()
+            val wait = nextSendMs - now
+            if (wait > 0) delay(wait.toLong())
+            nextSendMs += bytes * 1000.0 / bytesPerSec
+
+            val t = SystemClock.elapsedRealtime()
+            if (frames > 0) {
+                val iv = (t - lastMs).toInt().coerceAtLeast(0)
+                if (iv > maxIntervalMs) maxIntervalMs = iv
+                hist[iv.coerceAtMost(hist.size - 1)]++
+            }
+            lastMs = t
+            frames++
+            sentBytes += bytes
+
+            if (!prefillDone) {
+                if (sentBytes >= prefillBytes) {
+                    prefillDone = true
+                    winStartMs = t
+                    winBytes = 0
+                }
+            } else {
+                if (t - winStartMs >= 100) {
+                    winStartMs = t
+                    winBytes = 0
+                }
+                winBytes += bytes
+                if (winBytes > peak100Bytes) peak100Bytes = winBytes
+            }
         }
     }
 
-    private val aiLimit = TxRateLimiter(DL_RATE_BYTES_PER_SEC, DL_PREFILL_BYTES)
-    private val voiceLimit = TxRateLimiter(DL_RATE_BYTES_PER_SEC, DL_PREFILL_BYTES)
+    private val aiLimit = TxRateLimiter(DL_RATE_BYTES_PER_SEC, DL_PREFILL_MS, DL_PREFILL_BYTES)
+    private val voiceLimit = TxRateLimiter(DL_RATE_BYTES_PER_SEC, DL_PREFILL_MS, DL_PREFILL_BYTES)
     /** 行情统计: 每句从 TTS_BEGIN 起算, TTS_END 汇总(仅 aiTxPump 单协程读写) */
     private var aiUtterStartMs = 0L
     private var aiRateWindowMs = 0L
@@ -2974,11 +3033,14 @@ class BleService : Service() {
                                 val bps = if (elapsed > 0L) aiSentPcmBytes * 1000L / elapsed else 0L
                                 val realtime = BleProtocol.VS_SAMPLE_RATE * 2
                                 val ratio = if (realtime > 0) bps.toDouble() / realtime else 0.0
+                                val peakBps = aiLimit.peak100Bytes * 10
+                                val peakRatio = if (realtime > 0) peakBps.toDouble() / realtime else 0.0
                                 DiagLog.i(
                                     TAG,
                                     "AI 语音下行完成: ${aiSentPcmBytes}B / $aiSentFrames 帧, " +
                                         "用时 ${elapsed}ms, 有效 ${bps}B/s (≈${"%.2f".format(ratio)}×实时), " +
-                                        "最大突发 ${aiLimit.maxBurstBytes}B(≈${aiLimit.maxBurstBytes / 32}ms 领先), " +
+                                        "峰值100ms ${peakBps}B/s (≈${"%.2f".format(peakRatio)}×), " +
+                                        "帧间隔 中位 ${aiLimit.medianIntervalMs()}ms 最大 ${aiLimit.maxIntervalMs}ms, " +
                                         "单帧写均 ${avg}ms 峰值 ${aiPacer.maxCostMs}ms, " +
                                         "201=${aiPacer.busy201} 143=${aiPacer.busy143} 回调超时=${aiPacer.ackTimeouts} " +
                                         "(MTU=$negotiatedMtu, 单帧≤${aiPcmMaxPayload()}B)"
