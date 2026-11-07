@@ -114,6 +114,13 @@ static voice_loop_play_end_cb_t s_play_end_cb;
 static size_t s_play_frames;
 static uint32_t s_play_underrun;
 static int s_play_io_err;
+/* 回放诊断: 区分“环内欠载”与“播放任务被抢占/调度延迟” */
+static uint32_t s_play_min_cnt = 0xFFFFFFFFu;  /* 回放期间环内最低水位(帧), 0xFFFFFFFF=未采到 */
+static uint32_t s_play_stall;          /* 相邻块启动间隔超出预期 20ms 的次数(无欠载时) */
+static uint32_t s_play_stall_max_ms;   /* 最大超时量(ms) */
+static int64_t  s_play_prev_us;        /* 上一块启动时刻 */
+static size_t   s_play_prev_n;         /* 上一块帧数 */
+static uint32_t s_play_urg_seen;       /* 上一块播放时的欠载计数快照 */
 
 static bool vl_produce_source(const int16_t *src, size_t n);   /* 前置声明: 下行任务先用 */
 
@@ -215,6 +222,16 @@ static void vl_player_finish(const char *reason, bool completed)
              reason, (unsigned)frames,
              1000.0 * (double)frames / (double)VL_STEREO_RATE,
              (unsigned)s_play_underrun, s_play_io_err, (int)s_cancel);
+    if (s_play_min_cnt != 0xFFFFFFFFu) {
+        uint32_t min_ms = (uint32_t)((uint64_t)s_play_min_cnt * 1000u / VL_STEREO_RATE);
+        ESP_LOGI(TAG, "LOOP 回放水位: 环内最低=%ums(%u帧) 块间隔超时=%u次 最大超时=%ums",
+                 (unsigned)min_ms, (unsigned)s_play_min_cnt,
+                 (unsigned)s_play_stall, (unsigned)s_play_stall_max_ms);
+    }
+    s_play_min_cnt = 0xFFFFFFFFu;
+    s_play_prev_us = 0;
+    s_play_prev_n = 0;
+    s_play_urg_seen = 0;
     s_play_frames = 0;
     s_play_underrun = 0;
     s_play_io_err = 0;
@@ -263,6 +280,14 @@ static void vl_player_task(void *arg)
         bool eof = s_ring_eof;
         xSemaphoreGive(s_ring_mux);
 
+        if (s_play_prev_us == 0) {      /* 本句首块: 重置本句诊断统计 */
+            s_play_min_cnt = 0xFFFFFFFFu;
+            s_play_stall = 0;
+            s_play_stall_max_ms = 0;
+            s_play_urg_seen = s_play_underrun;
+        }
+        if (s_play_frames > 0 && cnt < s_play_min_cnt) s_play_min_cnt = cnt;
+
         /* 预灌不足且未灌完: 等生产端补料, 期间统计欠载 */
         if (!eof && cnt < VL_PREFILL_FRAMES) {
             int64_t now = esp_timer_get_time();
@@ -298,6 +323,21 @@ static void vl_player_task(void *arg)
             vl_player_finish("中断", false);
             continue;
         }
+
+        /* 块启动间隔超出“上一块音频时长 + 20ms”时才计为调度超时；
+         * 若期间发生过欠载等待, 则归因于欠载, 不重复计入抢占。 */
+        int64_t play_t0 = esp_timer_get_time();
+        if (s_play_prev_us && s_play_prev_n) {
+            uint32_t exp_ms = (uint32_t)((uint64_t)s_play_prev_n * 1000u / VL_STEREO_RATE);
+            uint32_t gap_ms = (uint32_t)((play_t0 - s_play_prev_us) / 1000);
+            if (gap_ms > exp_ms + 20 && s_play_underrun == s_play_urg_seen) {
+                s_play_stall++;
+                if (gap_ms - exp_ms > s_play_stall_max_ms) s_play_stall_max_ms = gap_ms - exp_ms;
+            }
+        }
+        s_play_prev_us = play_t0;
+        s_play_prev_n = n;
+        s_play_urg_seen = s_play_underrun;
 
         esp_err_t r = audio_play_pcm(s_play_stage, n);
         if (r != ESP_OK) {
