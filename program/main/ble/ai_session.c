@@ -358,6 +358,12 @@ bool ai_session_take_sentence(const int16_t *pcm, size_t frames)
              mtu, (unsigned)payload);
 
     while (off < frames) {
+        /* 退页/断连/APP 结束会话时尽快停止分包(不再继续占 BLE 带宽) */
+        if (!s_active) {
+            ESP_LOGW(TAG, "上行中途会话结束, 停止于第 %u 帧", (unsigned)seq);
+            ok = false;
+            break;
+        }
         size_t n = frames - off;
         if (n > per) n = per;
         bool first = (seq == 0);
