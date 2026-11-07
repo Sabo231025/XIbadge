@@ -51,3 +51,26 @@ sealed interface CloudError {
         is Business -> "DashScope 业务错误: $dashCode${message?.let{" ($it)"}?:""}"
     }
 }
+
+/**
+ * 日志脱敏 + 截断：只用于 Log 输出，绝不把 API Key / Authorization 头写进日志。
+ *
+ * - `sk-xxx` → `sk-***`；`Bearer xxx` → `Bearer ***`
+ * - JSON 里的 api_key/apiKey 值 → `***`
+ * - 换行压平，超过 [maxLen] 截断并加 `…`
+ */
+fun redactForLog(text: String?, maxLen: Int = 300): String {
+    if (text.isNullOrBlank()) return "(空)"
+    var s = text
+        .replace(Regex("""sk-[A-Za-z0-9_\-.]{6,}"""), "sk-***")
+        .replace(Regex("""(?i)bearer\s+[A-Za-z0-9_\-.]{6,}"""), "Bearer ***")
+        .replace(
+            Regex("""(?i)"?(api[_-]?key|access[_-]?token)"?\s*[:=]\s*"[^"]*""""),
+            "\"api_key\":\"***\""
+        )
+        .replace(Regex("""[\r\n\t]+"""), " ")
+        .replace(Regex("""\s{2,}"""), " ")
+        .trim()
+    if (s.length > maxLen) s = s.take((maxLen - 1).coerceAtLeast(1)) + "…"
+    return s
+}

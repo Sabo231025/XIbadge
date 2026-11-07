@@ -3,6 +3,7 @@ package com.btdetails.badge.cloud
 import android.util.Log
 import com.btdetails.badge.AudioUtils
 import com.btdetails.badge.CloudError
+import com.btdetails.badge.redactForLog
 import com.btdetails.badge.runCatchingLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -336,6 +337,7 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                 }
             }
         } catch (t: Throwable) {
+            Log.e(TAG, "ASR 请求异常(${t::class.simpleName}): ${redactForLog(t.message)}", t)
             AsrOut.Failed("ASR 请求异常: ${t.message ?: t::class.simpleName}")
         }
     }
@@ -372,6 +374,7 @@ class DashScopeCloudPipeline : CloudAiPipeline {
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 synchronized(this@DashScopeCloudPipeline) { activeCalls.remove(call) }
+                Log.e(TAG, "LLM 网络失败(${e::class.simpleName}): ${redactForLog(e.message)}")
                 runCatching { channel.trySend(LlmOut.Failed(e.message ?: "LLM 网络失败")) }
                 channel.close()
             }
@@ -381,7 +384,11 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                 val peekBody = runCatching { response.peekBody(2048).string() }.getOrNull()
                 val err = classifyHttpOrBiz(response.code, peekBody)
                 if (err != null) {
-                    Log.e(TAG, "LLM HTTP 非 OK: HTTP=${response.code}; ${err.userHint()}")
+                    val detail = when (err) {
+                        is CloudError.Business -> "biz=${err.dashCode} msg=${redactForLog(err.message)}"
+                        else -> "body=${redactForLog(peekBody)}"
+                    }
+                    Log.e(TAG, "LLM HTTP 非 OK: HTTP=${response.code}; $detail; ${err.userHint()}")
                     channel.trySend(LlmOut.Failed(err.userHint()))
                     runCatching { response.close() }
                     channel.close(); return
@@ -409,6 +416,7 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                                     if (errObj != null) {
                                         val m = (errObj["message"] ?: errObj["code"])?.jsonPrimitive?.content
                                         val code = errObj["code"]?.jsonPrimitive?.content?.take(8) ?: ""
+                                        Log.e(TAG, "LLM SSE 错误帧: code=${redactForLog(code)} msg=${redactForLog(m)}")
                                         channel.trySend(LlmOut.Failed("云端返回错误: $code${m?.let{" ($it)"}?:""}"))
                                     }
                                     val c = obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject
@@ -473,10 +481,19 @@ class DashScopeCloudPipeline : CloudAiPipeline {
             }
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 if (receivedAny) channel.trySend(TtsOut.Finished)
-                else channel.trySend(TtsOut.Failed("WebSocket 未返回音频"))
+                else {
+                    Log.e(TAG, "TTS WebSocket 关闭但无音频: code=$code reason=${redactForLog(reason)}")
+                    channel.trySend(TtsOut.Failed("WebSocket 未返回音频"))
+                }
                 channel.close()
             }
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                Log.e(
+                    TAG,
+                    "TTS WebSocket 失败(${t::class.simpleName})" +
+                        "${response?.let { " HTTP=${it.code}" } ?: ""}: ${redactForLog(t.message)}",
+                    t
+                )
                 channel.trySend(TtsOut.Failed(t.message ?: "TTS WebSocket 失败"))
                 channel.close()
             }
@@ -494,8 +511,9 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                             channel.close()
                         }
                         "task-failed" -> {
-                            channel.trySend(TtsOut.Failed(
-                                h["message"]?.jsonPrimitive?.content ?: "TTS 返回任务失败"))
+                            val msg = h["message"]?.jsonPrimitive?.content ?: "TTS 返回任务失败"
+                            Log.e(TAG, "TTS task-failed: ${redactForLog(msg)}")
+                            channel.trySend(TtsOut.Failed(msg))
                             channel.close()
                         }
                     }
@@ -555,19 +573,20 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                 synchronized(this@DashScopeCloudPipeline) { activeCalls.remove(call) }
                 // P3.5: 网络层失败走 CloudError.Network
                 val err = CloudError.Network(e)
-                Log.e(TAG, "HTTP onFailure: ${err.userHint()}", e)
+                Log.e(TAG, "ASR 网络失败(${e::class.simpleName}): ${redactForLog(e.message)}", e)
                 if (cont.isActive) cont.resume(HttpBody.Err(err.userHint()))
             }
             override fun onResponse(call: Call, response: Response) {
                 synchronized(this@DashScopeCloudPipeline) { activeCalls.remove(call) }
                 val bodyText = runCatching { response.body?.string() }.getOrNull()
-                // P3.5: 先按 HTTP 码 / DashScope 业务 code 分类, 打分类日志
+                // P3.5: 先按 HTTP 码 / DashScope 业务 code 分类；日志带状态码 + 脱敏响应体摘要
                 val err = classifyHttpOrBiz(response.code, bodyText)
                 if (err != null) {
-                    Log.e(TAG, "HTTP 非 OK: HTTP=${response.code}; ${err.userHint()}")
-                    if (err is CloudError.RateLimited || err is CloudError.Server) {
-                        Log.w(TAG, "  原始响应片段: ${bodyText?.take(400)}")
+                    val detail = when (err) {
+                        is CloudError.Business -> "biz=${err.dashCode} msg=${redactForLog(err.message)}"
+                        else -> "body=${redactForLog(bodyText)}"
                     }
+                    Log.e(TAG, "HTTP 非 OK: HTTP=${response.code}; $detail; ${err.userHint()}")
                 }
                 response.close()
                 if (cont.isActive) {

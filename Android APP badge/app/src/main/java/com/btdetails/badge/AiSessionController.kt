@@ -64,6 +64,34 @@ object AiPhaseMachine {
 }
 
 /**
+ * 每轮失败闩：云端管线对同一次失败会先后发 `XxxFailed` 与 `AllFailed`，
+ * 控制器据此保证**同一轮只上报一次** `STATE(ERROR)`，避免设备端重复弹错。
+ */
+internal class TurnFailureLatch {
+    var failed = false
+        private set
+
+    /** 首次失败返回 true；同轮重复失败返回 false */
+    fun mark(): Boolean {
+        if (failed) return false
+        failed = true
+        return true
+    }
+
+    fun reset() {
+        failed = false
+    }
+}
+
+/** AllFailed.stage → 设备错误码（阶段名由云端管线给出：ASR / LLM / TTS / Input） */
+internal fun aiCodeForCloudFailure(stage: String): Int = when {
+    stage.contains("ASR", true) -> BleProtocol.AiErr.ASR_FAIL
+    stage.contains("LLM", true) -> BleProtocol.AiErr.LLM_FAIL
+    stage.contains("TTS", true) -> BleProtocol.AiErr.TTS_FAIL
+    else -> BleProtocol.AiErr.LLM_FAIL
+}
+
+/**
  * AI 对话会话控制器（v1.6，设备发起）。
  *
  * 线程模型（与 0x1204 两段式一致）:
@@ -73,6 +101,7 @@ object AiPhaseMachine {
  *
  * 会话生命周期: 设备 `SESSION_BEGIN` → ACK → 多轮 `SPEECH_START/END` → `SESSION_END`；
  * 任意失败只清本轮并回到 LISTEN，不销毁会话。
+ * `ERROR(0x07)` 不启用：与 `STATE(ERROR, code)` 语义重复且缺 turn 字段，保留给无会话的致命错误。
  */
 class AiSessionController(
     private val scope: CoroutineScope,
@@ -163,6 +192,8 @@ class AiSessionController(
     private var ttsBegun = false
     private var replyText = StringBuilder()
     private var userText = ""
+    /** 本轮是否已上报过失败（管线会对同一失败发两次事件） */
+    private val failureLatch = TurnFailureLatch()
 
     private val ttsResamplers = mutableMapOf<Int, PcmMonoResampler>()
 
@@ -266,6 +297,7 @@ class AiSessionController(
         sessionId = sid
         mode = BleProtocol.aiMsgMode(msg)
         inSession = true
+        failureLatch.reset()
         phase = AiPhaseMachine.reduce(AiPhaseMachine.PHASE_IDLE, AiPhaseMachine.Event.SESSION_BEGIN)
         transport.setSessionActive(true)
         ack(sid, true, BleProtocolGen.AI_ACK_OK)
@@ -289,6 +321,7 @@ class AiSessionController(
         sessionId = 0
         turnId = 0
         ttsBegun = false
+        failureLatch.reset()
         transport.setSessionActive(false)
         phase = AiPhaseMachine.PHASE_IDLE
         publish()
@@ -313,6 +346,7 @@ class AiSessionController(
         turnBytes = 0
         turnCorrupt = false
         ttsBegun = false
+        failureLatch.reset()
         replyText = StringBuilder()
         userText = ""
         phase = AiPhaseMachine.reduce(phase, AiPhaseMachine.Event.SPEECH_START)
@@ -500,13 +534,7 @@ class AiSessionController(
                 publish()
             }
             is CloudAiEvent.AllFailed -> {
-                val code = when {
-                    ev.stage.contains("ASR", true) -> BleProtocol.AiErr.ASR_FAIL
-                    ev.stage.contains("LLM", true) -> BleProtocol.AiErr.LLM_FAIL
-                    ev.stage.contains("TTS", true) -> BleProtocol.AiErr.TTS_FAIL
-                    else -> BleProtocol.AiErr.LLM_FAIL
-                }
-                failTurn(code)
+                failTurn(aiCodeForCloudFailure(ev.stage))
             }
         }
     }
@@ -520,6 +548,7 @@ class AiSessionController(
             BleProtocol.buildAiCtrlTtsEnd(sessionId, turnId, BleProtocolGen.AI_TTS_END_OK)
         )
         ttsBegun = false
+        failureLatch.reset()
         phase = AiPhaseMachine.reduce(phase, AiPhaseMachine.Event.TTS_FINISHED)
         pushState(BleProtocol.AiPhase.LISTEN, 0)
         publish()
@@ -556,21 +585,33 @@ class AiSessionController(
 
     /** 中断本轮（含打断/丢帧/超长）: 清缓冲、取消云端、回 LISTEN */
     private fun abortTurn(code: Int) {
-        cancelTurn(flush = true)
         if (!inSession) return
+        if (!failureLatch.mark()) {
+            Log.d(TAG, "本轮已上报失败, 忽略重复 code=$code")
+            return
+        }
+        val before = phase
+        cancelTurn(flush = true)
         phase = AiPhaseMachine.reduce(phase, AiPhaseMachine.Event.FAIL)
         pushState(BleProtocol.AiPhase.ERROR, code)
         pushUiError(code)
+        Log.w(TAG, "本轮作废 code=$code (${BleProtocol.aiErrorText(code)}), phase=$before → ERROR")
         // 采集阶段的失败不打断会话，短暂展示错误后回监听
         scheduleRecover()
     }
 
     private fun failTurn(code: Int) {
         if (!inSession) return
+        if (!failureLatch.mark()) {
+            Log.d(TAG, "本轮已上报失败, 忽略重复 code=$code")
+            return
+        }
+        val before = phase
         cancelTurn(flush = true)
         phase = AiPhaseMachine.reduce(phase, AiPhaseMachine.Event.FAIL)
         pushState(BleProtocol.AiPhase.ERROR, code)
         pushUiError(code)
+        Log.w(TAG, "本轮失败 code=$code (${BleProtocol.aiErrorText(code)}), phase=$before → ERROR")
         scheduleRecover()
     }
 

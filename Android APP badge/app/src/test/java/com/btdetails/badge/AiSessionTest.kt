@@ -116,4 +116,40 @@ class AiSessionTest {
             kotlin.math.abs(chunkedOut.size - whole.size) <= 2
         )
     }
+
+    @Test
+    fun failureLatch_reportsOncePerTurn() {
+        val latch = TurnFailureLatch()
+        // 管线对同一失败会先发 XxxFailed 再发 AllFailed: 只允许第一次通过
+        assertTrue(latch.mark())
+        assertEquals(false, latch.mark())
+        assertEquals(false, latch.mark())
+        // 新轮开始时复位
+        latch.reset()
+        assertTrue(latch.mark())
+    }
+
+    @Test
+    fun cloudFailure_mapsStageToDeviceErrorCode() {
+        assertEquals(BleProtocol.AiErr.ASR_FAIL, aiCodeForCloudFailure("ASR"))
+        assertEquals(BleProtocol.AiErr.LLM_FAIL, aiCodeForCloudFailure("LLM"))
+        assertEquals(BleProtocol.AiErr.TTS_FAIL, aiCodeForCloudFailure("TTS"))
+        // 输入/未知阶段按 LLM 失败上报（设备侧无需区分）
+        assertEquals(BleProtocol.AiErr.LLM_FAIL, aiCodeForCloudFailure("Input"))
+        assertEquals(BleProtocol.AiErr.LLM_FAIL, aiCodeForCloudFailure(""))
+    }
+
+    @Test
+    fun redactForLog_neverLeaksKeyAndTruncates() {
+        val key = "sk-abcdef1234567890"
+        val line = "HTTP 401 body={\"code\":\"InvalidApiKey\",\"api_key\":\"$key\"} Authorization: Bearer $key"
+        val safe = redactForLog(line)
+        assertEquals(false, safe.contains(key))
+        assertEquals(false, safe.contains("abcdef1234567890"))
+        assertTrue("应保留脱敏标记", safe.contains("sk-***"))
+        assertEquals("(空)", redactForLog(null))
+        val long = "x".repeat(500)
+        assertTrue("超长响应体必须截断", redactForLog(long).length <= 300)
+        assertEquals(false, redactForLog("line1\nline2\tline3").contains("\n"))
+    }
 }
