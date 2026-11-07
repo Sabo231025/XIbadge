@@ -71,7 +71,7 @@ object CloudDefaults {
     const val SYSTEM_PROMPT = "你是陪伴在用户身边的电子吧唧小助手，回答简洁有趣，每句话≤30字，口语化，像动漫角色一样可爱。"
     const val LLM_MODEL = "qwen-plus"
     const val ASR_MODEL = "qwen3-asr-flash"
-    const val TTS_MODEL = "cosyvoice-v1"
-    const val TTS_VOICE = "longxiaochun"
+    const val TTS_MODEL = "cosyvoice-v3-flash"
+    const val TTS_VOICE = "longanhuan_v3"
     const val DASHSCOPE_BASE = "https://dashscope.aliyuncs.com"
 }

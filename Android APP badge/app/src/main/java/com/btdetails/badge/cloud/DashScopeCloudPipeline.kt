@@ -487,38 +487,86 @@ class DashScopeCloudPipeline : CloudAiPipeline {
         data class Failed(val reason: String) : TtsOut
     }
 
+    /**
+     * TTS：CosyVoice WebSocket（DashScope /api-ws/v1/inference）。
+     *
+     * 官方三段式：run-task(streaming:duplex, payload.task_group/task/function/model/parameters)
+     * → 收到 task-started 后 continue-task 送文本 → finish-task。
+     * 下行 binary 帧即音频裸数据（format=pcm, 16-bit 单声道），无需自定义帧头；
+     * JSON 事件通过 header.event 区分 task-started / result-generated / task-finished / task-failed。
+     */
     private fun runTtsFlow(
         apiKey: String,
         model: String,
         voice: String,
         text: String,
     ): Flow<TtsOut> = callbackFlow {
-        val url = "wss://dashscope.aliyuncs.com/api-ws/v1/services/audio/tts/cosyvoice-v1?model=$model"
-        val headers = mapOf("Authorization" to "Bearer $apiKey")
-        /* 同 runAsr：mapOf 混入 Int/Double 会被推断成 Map<String, Any>，
-         * kotlinx 无 Any 序列化器 → 序列化抛异常。此处改用 buildJsonObject。 */
+        val url = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+        val headers = mapOf("Authorization" to "Bearer $apiKey") // 全 String，无混类型风险
+        val gracefulClose = AtomicBoolean(false)
+        val taskId = "task_${System.currentTimeMillis()}"
+        val sampleRate = 24000
+
+        /* 全部报文用 buildJsonObject 构造：mapOf 混入 Int/Double 会被推断成 Map<String, Any>，
+         * kotlinx 无 Any 序列化器 → SerializationException（ASR 曾因此 100% 失败）。 */
         val startMsg = buildJsonObject {
             putJsonObject("header") {
                 put("action", "run-task")
-                put("task_id", "task_${System.currentTimeMillis()}")
+                put("task_id", taskId)
+                put("streaming", "duplex")
             }
             putJsonObject("payload") {
-                put("voice", voice)
-                put("text", text)
-                put("format", "pcm")
-                put("sample_rate", 24000)
-                put("rate", 1.0)
+                put("task_group", "audio")
+                put("task", "tts")
+                put("function", "SpeechSynthesizer")
+                put("model", model)
+                putJsonObject("parameters") {
+                    put("text_type", "PlainText")
+                    put("voice", voice)
+                    put("format", "pcm")
+                    put("sample_rate", sampleRate)
+                    put("volume", 50)
+                    put("rate", 1.0)
+                    put("pitch", 1.0)
+                }
+                putJsonObject("input") { }
             }
         }.toString()
+        val continueMsg = buildJsonObject {
+            putJsonObject("header") {
+                put("action", "continue-task")
+                put("task_id", taskId)
+                put("streaming", "duplex")
+            }
+            putJsonObject("payload") {
+                putJsonObject("input") { put("text", text) }
+            }
+        }.toString()
+        val finishMsg = buildJsonObject {
+            putJsonObject("header") {
+                put("action", "finish-task")
+                put("task_id", taskId)
+                put("streaming", "duplex")
+            }
+            putJsonObject("payload") { putJsonObject("input") { } }
+        }.toString()
+
         val listener = object : WebSocketListener() {
             var receivedAny = false
+            var totalBytes = 0
+            var eventCount = 0
+
             override fun onOpen(ws: WebSocket, response: Response) {
+                DiagLog.i(TAG, "TTS 连接已建立, 发送 run-task task=$taskId model=$model voice=$voice")
                 ws.send(startMsg)
             }
+
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
                 ws.close(1000, null)
             }
+
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                DiagLog.i(TAG, "TTS WebSocket 关闭 code=$code 音频帧累计=${totalBytes}B 事件=$eventCount")
                 if (receivedAny) channel.trySend(TtsOut.Finished)
                 else {
                     DiagLog.e(TAG, "TTS WebSocket 关闭但无音频: code=$code reason=${redactForLog(reason)}")
@@ -526,59 +574,77 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                 }
                 channel.close()
             }
+
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                DiagLog.e(
-                    TAG,
-                    "TTS WebSocket 失败(${t::class.simpleName})" +
-                        "${response?.let { " HTTP=${it.code}" } ?: ""}: ${redactForLog(t.message)}",
-                    t
-                )
+                if (cancelled.get()) {
+                    // 打断/取消是预期路径, 降级为信息日志, 不当作失败
+                    DiagLog.i(TAG, "TTS WebSocket 已取消(${t::class.simpleName})")
+                } else {
+                    DiagLog.e(
+                        TAG,
+                        "TTS WebSocket 失败(${t::class.simpleName})" +
+                            "${response?.let { " HTTP=${it.code}" } ?: ""}: ${redactForLog(t.message)}",
+                        t
+                    )
+                }
                 channel.trySend(TtsOut.Failed(t.message ?: "TTS WebSocket 失败"))
                 channel.close()
             }
+
             override fun onMessage(ws: WebSocket, text: String) {
-                runCatching {
-                    val j = JSON_STRICT.parseToJsonElement(text).jsonObject
-                    val h = j["header"]?.jsonObject
-                    /* 必须显式处理终态并 close: DashScope 同一连接可承载多个任务,
-                     * 发完 task-finished 后不保证立刻断开, 只靠 onClosed 会让
-                     * runTtsFlow 的 collect 永不结束, 而外层 runOnceLocked 持有 runMutex,
-                     * 一次 TTS 异常就会让后续所有 AI 请求永久排队(界面假死)。 */
-                    when (h?.get("event")?.jsonPrimitive?.content) {
-                        "task-finished" -> {
-                            channel.trySend(TtsOut.Finished)
-                            channel.close()
+                val j = runCatching { JSON_STRICT.parseToJsonElement(text).jsonObject }.getOrNull()
+                val h = j?.get("header")?.jsonObject
+                val event = h?.get("event")?.jsonPrimitive?.content
+                eventCount++
+                when (event) {
+                    "task-started" -> {
+                        DiagLog.i(TAG, "TTS task-started, 发送 continue-task(textLen=${text.length}) + finish-task")
+                        ws.send(continueMsg)
+                        ws.send(finishMsg)
+                    }
+                    "result-generated" -> {
+                        // 每个 sentence-synthesis 事件后紧跟一帧 binary 音频；这里只留少量样本便于取证
+                        if (eventCount <= 4) {
+                            val sub = j["payload"]?.jsonObject?.get("output")?.jsonObject
+                                ?.get("type")?.jsonPrimitive?.content
+                            DiagLog.i(TAG, "TTS result-generated type=$sub")
                         }
-                        "task-failed" -> {
-                            val msg = h["message"]?.jsonPrimitive?.content ?: "TTS 返回任务失败"
-                            DiagLog.e(TAG, "TTS task-failed: ${redactForLog(msg)}")
-                            channel.trySend(TtsOut.Failed(msg))
-                            channel.close()
-                        }
+                    }
+                    "task-finished" -> {
+                        DiagLog.i(TAG, "TTS task-finished 音频累计=${totalBytes}B 约 ${totalBytes / (sampleRate * 2)}s, 关闭")
+                        gracefulClose.set(true)
+                        channel.trySend(TtsOut.Finished)
+                        channel.close()
+                        ws.close(1000, null)
+                    }
+                    "task-failed" -> {
+                        val code = h?.get("error_code")?.jsonPrimitive?.content ?: "Unknown"
+                        val msg = h?.get("error_message")?.jsonPrimitive?.content
+                            ?: j?.get("message")?.jsonPrimitive?.content
+                            ?: "TTS 任务失败"
+                        DiagLog.e(TAG, "TTS task-failed code=${redactForLog(code)} msg=${redactForLog(msg)}")
+                        gracefulClose.set(true)
+                        channel.trySend(TtsOut.Failed("$code: $msg"))
+                        channel.close()
+                        ws.close(1000, null)
+                    }
+                    else -> if (eventCount <= 4) {
+                        DiagLog.w(TAG, "TTS 未识别事件=${redactForLog(text, 200)}")
                     }
                 }
             }
+
+            /* 官方协议: binary 通道内容就是音频裸数据(本请求 format=pcm/16bit/mono/24k)。
+             * 每个 sentence-synthesis 事件后对应一帧；不做任何自造帧头解析。 */
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                val data = bytes.toByteArray()
-                if (data.size < 8) return
-                val magic = (data[0].toInt() and 0xFF)
-                if (magic != 0xA1) return // 非音频帧，跳过控制帧
-                val hdrLen = (data[1].toInt() and 0xFF) + (data[2].toInt() and 0xFF shl 8) +
-                        (data[3].toInt() and 0xFF shl 16)
-                val audioOff = 4 + hdrLen + 4
-                require(audioOff < data.size) { "TTS 帧头异常" }
-                val audioLen = ((data[4 + hdrLen].toInt() and 0xFF) shl 24) or
-                        ((data[5 + hdrLen].toInt() and 0xFF) shl 16) or
-                        ((data[6 + hdrLen].toInt() and 0xFF) shl 8) or
-                        (data[7 + hdrLen].toInt() and 0xFF)
-                val sampleRate = runCatching {
-                    val hdr = String(data, 4, hdrLen, Charsets.UTF_8)
-                    val j = JSON_STRICT.parseToJsonElement(hdr)
-                    j.jsonObject["sample_rate"]?.jsonPrimitive?.content?.toIntOrNull() ?: 24000
-                }.getOrDefault(24000)
-                val pcm = data.copyOfRange(audioOff, (audioOff + audioLen).coerceAtMost(data.size))
-                receivedAny = true
-                channel.trySend(TtsOut.Pcm(pcm, sampleRate, 1)).isSuccess
+                val pcm = bytes.toByteArray()
+                if (pcm.isEmpty()) return
+                totalBytes += pcm.size
+                if (!receivedAny) {
+                    receivedAny = true
+                    DiagLog.i(TAG, "TTS 首帧音频 ${pcm.size}B (${sampleRate}Hz mono)")
+                }
+                channel.trySend(TtsOut.Pcm(pcm, sampleRate, 1))
             }
         }
         val req = Request.Builder().url(url)
@@ -587,7 +653,8 @@ class DashScopeCloudPipeline : CloudAiPipeline {
         val ws = okClient.newWebSocket(req, listener)
         synchronized(this@DashScopeCloudPipeline) { activeWs = ws }
         awaitClose {
-            runCatching { ws.cancel() }
+            // 已收到 task-finished 并主动 close 时不再 cancel, 避免 close 帧写入时抛 SocketException
+            if (!gracefulClose.get()) runCatching { ws.cancel() }
             synchronized(this@DashScopeCloudPipeline) { activeWs = null }
         }
     }.flowOn(Dispatchers.IO)

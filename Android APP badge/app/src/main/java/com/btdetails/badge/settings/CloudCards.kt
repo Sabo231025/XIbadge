@@ -221,11 +221,11 @@ internal fun SystemPromptCard(ctx: Context, vm: BadgeViewModel, systemPrompt: St
 internal fun TtsVoiceCard(ctx: Context, vm: BadgeViewModel, ttsVoice: String) {
     CardItem(Icons.Outlined.SpeakerPhone, "TTS 音色 CosyVoice Voice") {
         val voices = remember { listOf(
-            "longxiaochun" to "龙小纯（温柔女声，推荐）",
-            "longxiaofan" to "龙小凡（清亮女声）",
-            "longxiaobei" to "龙小北（正太少年）",
-            "zijie" to "子杰（男声）",
-            "minmei" to "敏梅（磁性女声）"
+            "longanhuan_v3" to "龙安欢（欢脱元气女，推荐）",
+            "longhuhu_v3" to "龙呼呼（天真女童）",
+            "longling_v3" to "龙铃（稚气少女）",
+            "longanyang" to "龙安洋（阳光男声）",
+            "longpaopao_v3" to "龙泡泡（飞天泡泡音）"
         ) }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             voices.forEach { (code, label) ->

@@ -1,5 +1,6 @@
 package com.btdetails.badge
 
+import android.os.SystemClock
 import android.util.Log
 import com.btdetails.badge.cloud.CloudAiEvent
 import com.btdetails.badge.cloud.CloudAiPipeline
@@ -190,6 +191,8 @@ class AiSessionController(
     private var timeoutJob: Job? = null
     private var recoverJob: Job? = null
     private var ttsBegun = false
+    /** 本句提交云端的时间点(≈SPEECH_END), 仅用于记录 SPEECH_END→TTS_BEGIN 时延 */
+    private var speechEndAtMs = 0L
     private var replyText = StringBuilder()
     private var userText = ""
     /** 本轮是否已上报过失败（管线会对同一失败发两次事件） */
@@ -347,6 +350,7 @@ class AiSessionController(
         turnCorrupt = false
         ttsBegun = false
         failureLatch.reset()
+        speechEndAtMs = 0L
         replyText = StringBuilder()
         userText = ""
         phase = AiPhaseMachine.reduce(phase, AiPhaseMachine.Event.SPEECH_START)
@@ -443,6 +447,8 @@ class AiSessionController(
         phase = AiPhaseMachine.reduce(phase, AiPhaseMachine.Event.SPEECH_LAST)
         pushState(BleProtocol.AiPhase.THINK, 0)
         publish()
+        // 本句提交云端 ≈ SPEECH_END 时刻; 仅记录时延, 不影响流程
+        speechEndAtMs = SystemClock.elapsedRealtime()
         startCloud(turnGen, pcm)
         scheduleTimeout(turnGen, BleProtocolGen.AI_THINK_TIMEOUT_MS)
     }
@@ -499,6 +505,9 @@ class AiSessionController(
                     ttsBegun = true
                     ttsResamplers.clear()
                     transport.sendCtrl(BleProtocol.buildAiCtrlTtsBegin(sessionId, turnId))
+                    if (speechEndAtMs > 0) {
+                        DiagLog.i(TAG, "时延: SPEECH_END→TTS_BEGIN ${SystemClock.elapsedRealtime() - speechEndAtMs}ms")
+                    }
                     phase = AiPhaseMachine.reduce(phase, AiPhaseMachine.Event.TTS_STARTED)
                     phase = BleProtocol.AiPhase.THINK
                 }
@@ -509,6 +518,9 @@ class AiSessionController(
                     ttsBegun = true
                     ttsResamplers.clear()
                     transport.sendCtrl(BleProtocol.buildAiCtrlTtsBegin(sessionId, turnId))
+                    if (speechEndAtMs > 0) {
+                        DiagLog.i(TAG, "时延: SPEECH_END→首帧音频 ${SystemClock.elapsedRealtime() - speechEndAtMs}ms")
+                    }
                 }
                 if (phase != BleProtocol.AiPhase.SPEAK) {
                     phase = BleProtocol.AiPhase.SPEAK
