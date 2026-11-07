@@ -2346,19 +2346,93 @@ void ble_init(void)
 
 
 
+/* ---------------- 广播恢复兜底 + 断连诊断 ----------------
+ * 只做"恢复广播"与诊断日志, 不改变正常路径行为, 也不新增常驻任务:
+ * 失败重试用一次性 esp_timer(200~500ms 区间, 取 300ms), 最多 5 次。
+ * 触发点: 断连后、广播启动完成事件回报失败、start_advertising 同步返回错误。 */
+#define ADV_RETRY_MAX        5
+#define ADV_RETRY_DELAY_MS   300
+
+static esp_timer_handle_t s_adv_retry_timer;
+static bool               s_adv_retry_timer_ok;
+static volatile bool      s_adv_retry_pending;
+static uint32_t           s_adv_retry_count;
+
+static void adv_retry_timer_cb(void *arg)
+{
+    (void)arg;
+    s_adv_retry_pending = false;
+    esp_err_t r = esp_ble_gap_start_advertising(&adv_params);
+    ESP_LOGW(CONN_TAG, "广播重试(定时器) 第 %u/%u 次 -> %s",
+             (unsigned)s_adv_retry_count, (unsigned)ADV_RETRY_MAX, esp_err_to_name(r));
+}
+
+static void adv_retry_schedule(const char *why)
+{
+    if (s_adv_retry_pending) {
+        return;   /* 已排一次, 不重复排 */
+    }
+    if (s_adv_retry_count >= ADV_RETRY_MAX) {
+        ESP_LOGE(CONN_TAG, "广播恢复失败: 已重试 %u 次仍失败(%s), 本次放弃",
+                 (unsigned)s_adv_retry_count, why);
+        s_adv_retry_count = 0;
+        return;
+    }
+    if (!s_adv_retry_timer_ok) {
+        esp_timer_create_args_t a = { .callback = adv_retry_timer_cb, .name = "adv_retry" };
+        if (esp_timer_create(&a, &s_adv_retry_timer) != ESP_OK) {
+            ESP_LOGE(CONN_TAG, "广播重试定时器创建失败(%s), 无法自动恢复广播", why);
+            return;
+        }
+        s_adv_retry_timer_ok = true;
+    }
+    s_adv_retry_count++;
+    s_adv_retry_pending = true;
+    esp_timer_stop(s_adv_retry_timer);
+    esp_timer_start_once(s_adv_retry_timer, ADV_RETRY_DELAY_MS * 1000ULL);
+    ESP_LOGW(CONN_TAG, "广播启动失败(%s) -> 第 %u/%u 次退避重试(%dms 后)",
+             why, (unsigned)s_adv_retry_count, (unsigned)ADV_RETRY_MAX, ADV_RETRY_DELAY_MS);
+}
+
+/* 统一发起广播并记录同步返回值; 同步失败立刻进入退避重试 */
+static esp_err_t adv_start_now(const char *why)
+{
+    esp_err_t r = esp_ble_gap_start_advertising(&adv_params);
+    ESP_LOGI(CONN_TAG, "广播启动请求(%s): %s", why, esp_err_to_name(r));
+    if (r != ESP_OK) {
+        adv_retry_schedule(why);
+    }
+    return r;
+}
+
+/* 断连/广播事件的现场快照: 连接态、AI notify、内部堆 */
+static void adv_diag_dump(const char *where)
+{
+    ESP_LOGI(CONN_TAG, "[诊断] %s: connected=%d ai_notify=%d 内部空闲=%uKB 最大连续=%uKB",
+             where, (int)s_voice_connected, (int)s_ai_state_notify_enabled,
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+}
+
 static void esp_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 {
     switch (event) {
         case ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT:
             ESP_LOGI(CONN_TAG, "Advertising data set, status %d", param->adv_data_raw_cmpl.status);
-            esp_ble_gap_start_advertising(&adv_params);
+            adv_start_now("广播数据就绪");
             break;
         case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
             if (param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
-                ESP_LOGE(CONN_TAG, "Advertising start failed, status %d", param->adv_start_cmpl.status);
+                ESP_LOGE(CONN_TAG, "Advertising start failed, status %d",
+                         param->adv_start_cmpl.status);
+                adv_diag_dump("广播启动失败");
+                adv_retry_schedule("广播启动完成事件失败");
                 break;
             }
+            s_adv_retry_count = 0;       /* 成功即清零, 下次断连重新计数 */
+            s_adv_retry_pending = false;
             ESP_LOGI(CONN_TAG, "Advertising start successfully");
+            adv_diag_dump("广播启动成功");
             break;
         case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
             if (param->adv_stop_cmpl.status != ESP_BT_STATUS_SUCCESS) {
@@ -3464,7 +3538,11 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
              * resumable 会话保留临时文件进度, 重连后发头包即可 RESUME 续传 */
             img_tx_on_disconnect();
             media_release_busy();
-            esp_ble_gap_start_advertising(&adv_params);
+            /* 清连接句柄(0xFFFF = 无效), 防止断连后残留的 notify 仍按旧 conn_id 发送 */
+            conn_id = 0xFFFF;
+            /* 断连现场快照: 连接态/ai_notify/内部堆(定位 status=8 与后续 147 的现场) */
+            adv_diag_dump("断连");
+            adv_start_now("断连后恢复");
             break;
         case ESP_GATTS_MTU_EVT:
             /* MTU 协商结果: 用于 NFC file_read 分片尺寸调优 / 0xF2 列表分包 */
