@@ -118,6 +118,21 @@ class AiSessionTest {
     }
 
     @Test
+    fun monoResampler_realTtsRun_twoThirdsAndFrameCount() {
+        /* 实测一轮 TTS(同一段文本): WS 32 帧 × 7110B = 227,520B @24k mono。
+         * 24k→16k 理论 = 227,520 × 2/3 = 151,680B；分块重采样必须与理论一致。 */
+        val chunk = 7_110
+        val r = PcmMonoResampler(24_000)
+        val acc = java.io.ByteArrayOutputStream()
+        repeat(32) { acc.write(r.resample(ByteArray(chunk))) }
+        assertEquals(151_680, acc.size())
+        assertEquals(0, acc.size() % 2)
+        /* 单帧 payload = MTU512 - 3 - 16 = 493, PCM16 取偶数 492；
+         * 151,680 / 492 上取整 = 309 帧（308 满帧 + 1 帧 144B）。 */
+        assertEquals(309, (acc.size() + 491) / 492)
+    }
+
+    @Test
     fun failureLatch_reportsOncePerTurn() {
         val latch = TurnFailureLatch()
         // 管线对同一失败会先发 XxxFailed 再发 AllFailed: 只允许第一次通过

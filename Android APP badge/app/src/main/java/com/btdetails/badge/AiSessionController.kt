@@ -199,6 +199,10 @@ class AiSessionController(
     private val failureLatch = TurnFailureLatch()
 
     private val ttsResamplers = mutableMapOf<Int, PcmMonoResampler>()
+    /** 本轮 TTS 对账: WS 原始字节(24k mono) / 重采样后字节(16k mono)，仅消费协程读写 */
+    private var ttsInBytes = 0
+    private var ttsInRate = 0
+    private var ttsOutBytes = 0
 
     init {
         scope.launch(Dispatchers.Default) { consume() }
@@ -504,6 +508,7 @@ class AiSessionController(
                 if (!ttsBegun) {
                     ttsBegun = true
                     ttsResamplers.clear()
+                    resetTtsReconciliation()
                     transport.sendCtrl(BleProtocol.buildAiCtrlTtsBegin(sessionId, turnId))
                     if (speechEndAtMs > 0) {
                         DiagLog.i(TAG, "时延: SPEECH_END→TTS_BEGIN ${SystemClock.elapsedRealtime() - speechEndAtMs}ms")
@@ -517,6 +522,7 @@ class AiSessionController(
                     // 防御: 没收到 TtsStarted 也先开流
                     ttsBegun = true
                     ttsResamplers.clear()
+                    resetTtsReconciliation()
                     transport.sendCtrl(BleProtocol.buildAiCtrlTtsBegin(sessionId, turnId))
                     if (speechEndAtMs > 0) {
                         DiagLog.i(TAG, "时延: SPEECH_END→首帧音频 ${SystemClock.elapsedRealtime() - speechEndAtMs}ms")
@@ -528,7 +534,10 @@ class AiSessionController(
                     publish()
                 }
                 scheduleTimeout(turnGen, BleProtocolGen.AI_SPEAK_STALL_MS)
+                if (ttsInRate == 0) ttsInRate = ev.sampleRate
+                ttsInBytes += ev.pcm.size
                 val pcm16k = to16kMono(ev)
+                ttsOutBytes += pcm16k.size
                 if (pcm16k.isNotEmpty()) transport.sendPcm(sessionId, pcm16k, last = false)
             }
             CloudAiEvent.TtsFinished -> finishTts()
@@ -554,6 +563,16 @@ class AiSessionController(
     private fun finishTts() {
         if (!ttsBegun) return
         timeoutJob?.cancel()
+        /* 对账第一段: WS 原始字节 → 16k 单声道重采样字节。
+         * 24k→16k 理论比为 2/3（线性插值尾部允许少 1 个采样点 = 2B）。 */
+        if (ttsInBytes > 0) {
+            val expect = if (ttsInRate == 24_000) ttsInBytes * 2 / 3 else ttsInBytes
+            DiagLog.i(
+                TAG,
+                "TTS 下行重采样: WS=${ttsInBytes}B@${ttsInRate}Hz → 16k=${ttsOutBytes}B " +
+                    "(理论 ${expect}B, 差 ${ttsOutBytes - expect}B)"
+            )
+        }
         // 空块 + last=true: 通知下行泵把已累积尾部打上 LAST
         transport.sendPcm(sessionId, ByteArray(0), last = true)
         transport.sendCtrl(
@@ -564,6 +583,13 @@ class AiSessionController(
         phase = AiPhaseMachine.reduce(phase, AiPhaseMachine.Event.TTS_FINISHED)
         pushState(BleProtocol.AiPhase.LISTEN, 0)
         publish()
+    }
+
+    /** 每轮 TtsStarted 复位对账计数与重采样器状态 */
+    private fun resetTtsReconciliation() {
+        ttsInBytes = 0
+        ttsInRate = 0
+        ttsOutBytes = 0
     }
 
     /** 24k/16k 单声道 → 16k 单声道；每轮 TtsStarted 已清空重采样器状态 */

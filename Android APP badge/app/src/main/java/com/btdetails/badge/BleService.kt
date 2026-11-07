@@ -2567,6 +2567,10 @@ class BleService : Service() {
     @Volatile private var aiTxEpoch = 0
     /** 下行合并目标: 约 100ms @16k/16bit/单声道 = 3200B */
     private val AI_PCM_MERGE_BYTES = 3200
+    /* 单句(一次 TTS_BEGIN→TTS_END)的写出行情, 仅由 aiTxPump 单协程读写。
+     * 用于对账: 16k 重采样后字节 → 0x0C02 实际写出字节/帧数。 */
+    private var aiSentPcmBytes = 0
+    private var aiSentFrames = 0
 
     /** 控制帧（0x0C03）：小包、低频，用 Write 有响应保证可靠 */
     fun sendAiCtrl(frame: ByteArray) {
@@ -2607,11 +2611,30 @@ class BleService : Service() {
                 if (msg.epoch != epochSeen) {
                     // 发生过打断: 丢弃旧代次的累积音频, 序号归零等待新句
                     acc.reset(); seq = 0; epochSeen = msg.epoch
+                    aiSentPcmBytes = 0; aiSentFrames = 0
                 }
                 when (msg) {
                     is AiTxMsg.Ctrl -> {
-                        // 控制帧前必须先落地已累积音频(非末帧), 保持顺序
-                        if (acc.size() > 0) seq = emitAiPcm(acc, sessionId, seq, final = false)
+                        val type = msg.frame.getOrNull(0)?.toInt()?.and(0xFF)
+                        val begin = type == BleProtocol.AiCtrlType.TTS_BEGIN
+                        /* 控制帧前必须先落地已累积音频, 保持顺序。
+                         * TTS_BEGIN 时若有上句残尾, 以 LAST 收掉再归零——否则该残尾会被
+                         * 当成新句首帧(seq=0/FIRST), 设备按 seq=0 开句时会话错位。 */
+                        if (acc.size() > 0) seq = emitAiPcm(acc, sessionId, seq, final = begin)
+                        when (type) {
+                            BleProtocol.AiCtrlType.TTS_BEGIN -> {
+                                /* 契约: 每句 seq 从 0 递增。正常结束时上句 last=true 已归零,
+                                 * 这里显式归零, 不依赖上句是否正常收尾。 */
+                                seq = 0
+                                aiSentPcmBytes = 0
+                                aiSentFrames = 0
+                            }
+                            BleProtocol.AiCtrlType.TTS_END -> DiagLog.i(
+                                TAG,
+                                "AI 语音下行完成: ${aiSentPcmBytes}B / $aiSentFrames 帧 " +
+                                    "(MTU=$negotiatedMtu, 单帧≤${aiPcmMaxPayload()}B)"
+                            )
+                        }
                         writeAiCtrl(msg.frame)
                     }
                     is AiTxMsg.Pcm -> {
@@ -2685,6 +2708,8 @@ class BleService : Service() {
                 return seq + 1
             }
             off += n; seq = (seq + 1) and 0xFFFF
+            aiSentPcmBytes += n
+            aiSentFrames++
             delay(2)
         }
         return seq
