@@ -44,6 +44,22 @@ esp_err_t voice_send_audio(const uint8_t *pcm, size_t len);
  */
 void voice_set_rx_callback(void (*cb)(const uint8_t *data, size_t len));
 
+/* ---------------- P1-B: AI 会话 0x0C03 / 0x0C04 (v1.6) ----------------
+ * 线程约束: 以下回调都在 BTC_TASK(GATTS 回调)里执行, 只允许做结构校验 + 入队,
+ * 禁止 LVGL/fatfs/重采样/播放 (BTC_TASK 栈约 4KB)。重活请投递到自己的 worker。 */
+void ble_ai_set_ctrl_callback(void (*cb)(const uint8_t *data, size_t len));
+void ble_set_disconnect_callback(void (*cb)(void));
+
+/* 设备->APP 0x0C04 ai_state 通知(msg 为完整 [type][len][payload])。
+ * 未连接/APP 未订阅 CCC 时返回 ESP_ERR_INVALID_STATE, 调用方按"会话外一律不发"处理。 */
+esp_err_t ble_ai_state_notify(const uint8_t *msg, size_t len);
+
+/* 设备->APP 0x0C01 上行 VS 流式语音帧(完整 16B 头 + PCM)。 */
+esp_err_t ble_voice_vs_notify(const uint8_t *frame, size_t len);
+
+/* 当前连接协商的 ATT MTU(未连接时为 23) */
+uint16_t ble_get_conn_mtu(void);
+
 /* 语音 GATT 服务是否已连接(手机已订阅下行) */
 bool ble_is_connected(void);
 

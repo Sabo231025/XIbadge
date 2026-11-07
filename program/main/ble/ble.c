@@ -896,6 +896,8 @@ static esp_gatt_srvc_id_t server_id_voice = {
 };
 static esp_bt_uuid_t voice_tx_uuid = { .len = ESP_UUID_LEN_16, .uuid.uuid16 = VOICE_TX_UUID };
 static esp_bt_uuid_t voice_rx_uuid = { .len = ESP_UUID_LEN_16, .uuid.uuid16 = VOICE_RX_UUID };
+static esp_bt_uuid_t voice_ai_ctrl_uuid = { .len = ESP_UUID_LEN_16, .uuid.uuid16 = VOICE_AI_CTRL_UUID };
+static esp_bt_uuid_t voice_ai_state_uuid = { .len = ESP_UUID_LEN_16, .uuid.uuid16 = VOICE_AI_STATE_UUID };
 static esp_bt_uuid_t voice_ccc_uuid = { .len = ESP_UUID_LEN_16, .uuid.uuid16 = BLE_CCC_UUID };
 
 static uint8_t attr_value_voice_tx[512] = {0};
@@ -907,6 +909,20 @@ static esp_attr_value_t char_val_voice_rx = {
 static esp_attr_control_t control_voice_tx  = { .auto_rsp = ESP_GATT_AUTO_RSP };
 static esp_attr_control_t control_voice_rx  = { .auto_rsp = ESP_GATT_AUTO_RSP };
 static esp_attr_control_t control_voice_ccc = { .auto_rsp = ESP_GATT_AUTO_RSP };
+/* P1-B: 0x0C03 控制包最大 2B 信封 + 238B 负载 = 240B, 属性上限留 4 字节余量 */
+static uint8_t attr_value_voice_ai_ctrl[244] = {0};
+static esp_attr_value_t char_val_voice_ai_ctrl = {
+    .attr_max_len = 244, .attr_len = 244, .attr_value = attr_value_voice_ai_ctrl };
+static esp_attr_control_t control_voice_ai_ctrl = { .auto_rsp = ESP_GATT_AUTO_RSP };
+static uint8_t attr_value_voice_ai_state[240] = {0};
+static esp_attr_value_t char_val_voice_ai_state = {
+    .attr_max_len = 240, .attr_len = 240, .attr_value = attr_value_voice_ai_state };
+static esp_attr_control_t control_voice_ai_state = { .auto_rsp = ESP_GATT_AUTO_RSP };
+/* 同 image_edit_ccc: AUTO_RSP 的 CCC 必须带 attr_max_len != 0 的值缓冲 */
+static uint8_t attr_value_voice_ai_state_ccc[2] = {0};
+static esp_attr_value_t char_val_voice_ai_state_ccc = {
+    .attr_max_len = 2, .attr_len = 2, .attr_value = attr_value_voice_ai_state_ccc };
+static esp_attr_control_t control_voice_ai_state_ccc = { .auto_rsp = ESP_GATT_AUTO_RSP };
 /* 同 image_edit_ccc: AUTO_RSP 的 CCC 必须带 attr_max_len != 0 的值缓冲 */
 static uint8_t attr_value_voice_ccc[2] = {0};
 static esp_attr_value_t char_val_voice_ccc = {
@@ -914,6 +930,18 @@ static esp_attr_value_t char_val_voice_ccc = {
 
 static uint16_t voice_ccc_handle = 0;
 static bool     s_voice_svc_ready = false;
+
+/* P1-B: AI 会话特征 0x0C03(APP->设备, Write 有响应) / 0x0C04(设备->APP, Notify) */
+static uint16_t voice_ai_ctrl_handle = 0;
+static uint16_t voice_ai_state_handle = 0;
+static uint16_t voice_ai_state_ccc_handle = 0;
+static bool     s_ai_state_notify_enabled = false;
+/* 语音服务有两个 CCC(TX 与 ai_state), 建库回调无特征句柄可依据, 只能靠步骤计数区分:
+ * 0 = 刚完成 TX CCC, 1 = 刚完成 ai_state CCC */
+static uint8_t  s_voice_descr_step = 0;
+/* AI 控制包回调与断链回调(由 ai_session 注册; 只在 GATTS 回调内触发) */
+static void (*s_ai_ctrl_cb)(const uint8_t *data, size_t len) = NULL;
+static void (*s_ble_disconnect_cb)(void) = NULL;
 
 /* ---------------- 媒体控制服务 0x0D00 (App 触发 SD 卡视频播放/停止) ----------------
  * 写特征 0x0D01: [cmd 1B][name 22B]
@@ -2557,11 +2585,37 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 } else if (param->add_char.char_uuid.uuid.uuid16 == (uint16_t)VOICE_RX_UUID) {
                     voice_rx_handle = param->add_char.attr_handle;
                     ESP_LOGI(CONN_TAG, "语音 RX(write)特征创建成功,句柄: %d", voice_rx_handle);
-                    esp_ble_gatts_start_service(voice_service_handle);
-                    s_voice_svc_ready = true;
-                    ESP_LOGI(CONN_TAG, "语音对话服务已启动, 可双向传输");
-                    /* 语音服务就绪后, 创建媒体控制服务 */
-                    GATTS_CREATE_SVC(gatts_if, &server_id_media, 6);
+                    /* P1-B: RX 之后继续加 ai_ctrl(0x0C03) -> ai_state(0x0C04) -> ai_state CCC,
+                     * 全部就绪后才 start_service, 保证句柄表顺序稳定可预期。 */
+                    GATTS_ADD_CHAR(
+                        voice_service_handle,
+                        &voice_ai_ctrl_uuid,
+                        ESP_GATT_PERM_WRITE_ENCRYPTED,   /* AI 控制: 仅加密链路可写 */
+                        ESP_GATT_CHAR_PROP_BIT_WRITE,     /* Write 有响应(APP 用 WRITE_TYPE_DEFAULT) */
+                        &char_val_voice_ai_ctrl,
+                        &control_voice_ai_ctrl
+                    );
+                } else if (param->add_char.char_uuid.uuid.uuid16 == (uint16_t)VOICE_AI_CTRL_UUID) {
+                    voice_ai_ctrl_handle = param->add_char.attr_handle;
+                    ESP_LOGI(CONN_TAG, "AI ctrl(write)特征创建成功,句柄: %d", voice_ai_ctrl_handle);
+                    GATTS_ADD_CHAR(
+                        voice_service_handle,
+                        &voice_ai_state_uuid,
+                        ESP_GATT_PERM_READ,
+                        ESP_GATT_CHAR_PROP_BIT_NOTIFY,
+                        &char_val_voice_ai_state,
+                        &control_voice_ai_state
+                    );
+                } else if (param->add_char.char_uuid.uuid.uuid16 == (uint16_t)VOICE_AI_STATE_UUID) {
+                    voice_ai_state_handle = param->add_char.attr_handle;
+                    ESP_LOGI(CONN_TAG, "AI state(notify)特征创建成功,句柄: %d", voice_ai_state_handle);
+                    GATTS_ADD_DESCR(
+                        voice_service_handle,
+                        &voice_ccc_uuid,
+                        ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
+                        &char_val_voice_ai_state_ccc,
+                        &control_voice_ai_state_ccc
+                    );
                 } else if (param->add_char.char_uuid.uuid.uuid16 == (uint16_t)MEDIA_CTRL_UUID) {
                     media_ctrl_handle = param->add_char.attr_handle;
                     ESP_LOGI(CONN_TAG, "媒体控制特征创建成功,句柄: %d", media_ctrl_handle);
@@ -2669,20 +2723,33 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     image_edit_ccc_handle = param->add_char_descr.attr_handle;
                     ESP_LOGI(CONN_TAG, "图传结果 CCC 描述符创建成功,句柄: %d", image_edit_ccc_handle);
                     esp_ble_gatts_start_service(image_service_handle);
-                    /* 图片服务就绪后, 创建语音对话服务 */
-                    GATTS_CREATE_SVC(gatts_if, &server_id_voice, 10);
+                    /* 图片服务就绪后, 创建语音对话服务
+                     * P1-B: 句柄数 10 -> 12 (服务声明1 + TX2+CCC1 + RX2 + ai_ctrl2 + ai_state2+CCC1 = 11) */
+                    GATTS_CREATE_SVC(gatts_if, &server_id_voice, 12);
                 } else if (param->add_char_descr.service_handle == voice_service_handle) {
-                    voice_ccc_handle = param->add_char_descr.attr_handle;
-                    ESP_LOGI(CONN_TAG, "语音 TX CCC 描述符创建成功,句柄: %d", voice_ccc_handle);
-                    /* 添加语音 RX(write)特征 */
-                    GATTS_ADD_CHAR(
-                        voice_service_handle,
-                        &voice_rx_uuid,
-                        ESP_GATT_PERM_WRITE_ENCRYPTED,   /* 下行音频: 仅加密链路可写(防窃听/伪造) */
-                        ESP_GATT_CHAR_PROP_BIT_WRITE,
-                        &char_val_voice_rx,
-                        &control_voice_rx
-                    );
+                    /* P1-B: 语音服务有两个 CCC, 用步骤计数区分 */
+                    if (s_voice_descr_step == 0) {
+                        voice_ccc_handle = param->add_char_descr.attr_handle;
+                        s_voice_descr_step = 1;
+                        ESP_LOGI(CONN_TAG, "语音 TX CCC 描述符创建成功,句柄: %d", voice_ccc_handle);
+                        /* 添加语音 RX(write)特征 */
+                        GATTS_ADD_CHAR(
+                            voice_service_handle,
+                            &voice_rx_uuid,
+                            ESP_GATT_PERM_WRITE_ENCRYPTED,   /* 下行音频: 仅加密链路可写(防窃听/伪造) */
+                            ESP_GATT_CHAR_PROP_BIT_WRITE,
+                            &char_val_voice_rx,
+                            &control_voice_rx
+                        );
+                    } else {
+                        voice_ai_state_ccc_handle = param->add_char_descr.attr_handle;
+                        ESP_LOGI(CONN_TAG, "AI state CCC 描述符创建成功,句柄: %d", voice_ai_state_ccc_handle);
+                        esp_ble_gatts_start_service(voice_service_handle);
+                        s_voice_svc_ready = true;
+                        ESP_LOGI(CONN_TAG, "语音对话服务已启动(含 AI 会话特征), 可双向传输");
+                        /* 语音服务就绪后, 创建媒体控制服务 */
+                        GATTS_CREATE_SVC(gatts_if, &server_id_media, 6);
+                    }
                 } else if (param->add_char_descr.service_handle == nfc_edit_service_handle) {
                     /* file_read CCC 与 capture_uid CCC 通过 char_handle 区分,
                      * 但此处没有直接的 char 句柄字段, 所以利用句柄数值:
@@ -3052,6 +3119,13 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 if (rx_cb) {
                     rx_cb(param->write.value, param->write.len);
                 }
+            } else if (param->write.handle == voice_ai_ctrl_handle) {
+                /* P1-B: 0x0C03 AI 控制包. GATTS 回调运行在 BTC_TASK(~4KB 栈),
+                 * 这里只做回调投递(ai_session 内部只做结构校验+入队), 不解析重活。 */
+                void (*ai_cb)(const uint8_t *, size_t) = s_ai_ctrl_cb;
+                if (ai_cb) {
+                    ai_cb(param->write.value, param->write.len);
+                }
             } else if (param->write.handle == media_ctrl_handle) {
                 /* 手机->设备: 媒体控制 [cmd 1B][name 22B] = 23 字节 */
                 if (param->write.len < 23) {
@@ -3145,6 +3219,12 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 ESP_LOGI(CONN_TAG, "BLE 时间同步: %llu", (unsigned long long)ts);
             } else if (param->write.handle == voice_ccc_handle) {
                 ESP_LOGI(CONN_TAG, "语音 TX CCC 写(启用/禁用通知): %d 字节", param->write.len);
+            } else if (param->write.handle == voice_ai_state_ccc_handle) {
+                if (param->write.len >= 2) {
+                    s_ai_state_notify_enabled = (param->write.value[0] & 0x01) != 0;
+                    ESP_LOGI(CONN_TAG, "AI state notify %s",
+                             s_ai_state_notify_enabled ? "已启用" : "已关闭");
+                }
             } else if (param->write.handle == image_edit_ccc_handle) {
                 /* APP 订阅/取消图传结果通知 */
                 if (param->write.len >= 2) {
@@ -3344,6 +3424,12 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
             ESP_BD_ADDR_HEX(param->disconnect.remote_bda), param->disconnect.reason);
             s_voice_connected = false;
             s_bond_done = false;
+            s_ai_state_notify_enabled = false;   /* 重连后需 APP 重新订阅 0x0C04 CCC */
+            /* P1-B: 通知 ai_session 丢弃组句缓冲/结束会话(不回包, 链路已断) */
+            void (*dcb)(void) = s_ble_disconnect_cb;
+            if (dcb) {
+                dcb();
+            }
             if (s_enc_timer) {
                 esp_timer_stop(s_enc_timer);   /* 断连后不再对旧地址发起加密 */
             }
@@ -3690,6 +3776,55 @@ esp_err_t voice_send_audio(const uint8_t *pcm, size_t len)
 bool ble_is_connected(void)
 {
     return s_voice_connected;
+}
+
+/* ---------------- P1-B: AI 会话对外 API (v1.6) ----------------
+ * 0x0C03/0x0C04 由 ai_session 独占使用; 这里只做"通道是否可用"的最终把关,
+ * 保证会话外(未连接/APP 未订阅)不会把手里的消息发出去。 */
+
+void ble_ai_set_ctrl_callback(void (*cb)(const uint8_t *data, size_t len))
+{
+    s_ai_ctrl_cb = cb;
+}
+
+void ble_set_disconnect_callback(void (*cb)(void))
+{
+    s_ble_disconnect_cb = cb;
+}
+
+uint16_t ble_get_conn_mtu(void)
+{
+    return s_img_list_mtu;
+}
+
+esp_err_t ble_ai_state_notify(const uint8_t *msg, size_t len)
+{
+    if (!s_voice_connected || !s_voice_svc_ready || voice_ai_state_handle == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_ai_state_notify_enabled) {
+        return ESP_ERR_INVALID_STATE;   /* APP 未订阅 0x0C04 CCC */
+    }
+    if (msg == NULL || len < AI_MSG_HDR_SIZE ||
+        len > (size_t)(AI_MSG_HDR_SIZE + AI_PAYLOAD_MAX)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return esp_ble_gatts_send_indicate(s_voice_gatts_if, conn_id,
+                                       voice_ai_state_handle, (uint16_t)len,
+                                       (uint8_t *)msg, false);
+}
+
+esp_err_t ble_voice_vs_notify(const uint8_t *frame, size_t len)
+{
+    if (!s_voice_connected || !s_voice_svc_ready || voice_tx_handle == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (frame == NULL || len < VS_HDR_SIZE || len > (size_t)VOICE_MAX_PAYLOAD) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return esp_ble_gatts_send_indicate(s_voice_gatts_if, conn_id,
+                                       voice_tx_handle, (uint16_t)len,
+                                       (uint8_t *)frame, false);
 }
 
 bool ble_get_peer_addr(uint8_t out_mac[6])
