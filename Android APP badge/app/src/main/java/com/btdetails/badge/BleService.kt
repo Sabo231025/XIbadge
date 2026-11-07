@@ -192,6 +192,18 @@ class BleService : Service() {
         /* TTS 下行合并目标长度: 约 100ms @44.1k 立体声 16bit = 17640 字节。
          * 太小 → 固件每段都要开关功放(爆音/断续); 太大 → 播报延迟明显。 */
         private const val VOICE_MERGE_BYTES = 17640
+        /* 语音页下行(文本朗读/PTT)默认改走 16k 单声道 VS 帧(0x0C02), 带宽从
+         * 176.4KB/s 降到 32KB/s。置 false 可回退到旧 44.1k 立体声 VA 帧。
+         * 非 AI 会话的 VS 帧由设备侧放行(见 device 侧 ai_session.c)。 */
+        private const val VOICE_DOWNLINK_16K = true
+        /** 非 AI 会话下发的 VS session_id(设备侧对会话外帧忽略该字段) */
+        private const val VOICE_VS_SESSION_ID = 0
+        /* 下行按时长匀速节流: 目标 1.25×实时(16k mono = 32KB/s → 40KB/s)。
+         * 实测 2~2.5× 突发会在设备侧打满 VS 队列(48 帧≈0.27s)/待播队列(16 句≈2.7s),
+         * 触发 seq 断裂整句作废; 16 句队列在 1.25× 下可吸收约 1.6s 余量。 */
+        private const val DL_RATE_BYTES_PER_SEC = 40_000
+        /** 每句起播预灌 200ms 音频, 降低首帧延迟; 计入预算, 不额外放大突发 */
+        private const val DL_PREFILL_BYTES = 6_400
         /** P3.4: 图传整体超时下限/每 MB 附加时间(粗略, 防止 1MB 图也等 180s). 正常 1MB≈30s, ×3 作为兜底 */
         private const val IMG_XFER_BASE_MS = 30_000L
         private const val IMG_XFER_PER_MB_MS = 90_000L
@@ -487,6 +499,7 @@ class BleService : Service() {
                     BluetoothDevice.PHY_LE_2M,
                     BluetoothDevice.PHY_OPTION_NO_PREFERRED
                 )
+                true
             }.getOrDefault(false)
             DiagLog.i(TAG, "AI 会话开始: 请求 2M PHY 结果=$phy")
         }
@@ -1425,11 +1438,10 @@ class BleService : Service() {
             if (characteristic.uuid == activeWriteChar) {
                 activeWriteToken?.trySend(status)
             }
-            /* AI 语音下行(0x0C02)的节拍令牌: 写真正完成后才允许发下一帧。
-             * 旧语音页也写同一特征, 但那时 aiWriteToken 为空队列且发送端不等待,
-             * 令牌最多堆到容量上限后被丢弃, 不影响旧链路。 */
+            /* 0x0C02 语音/PTT 下行的写完成令牌: 写真正完成后才允许发下一帧(AI 与语音页各一份) */
             if (characteristic.uuid == BleProtocol.CHAR_VOICE_RX) {
-                aiWriteToken.trySend(status)
+                aiPacer.onWriteComplete(status)
+                voicePacer.onWriteComplete(status)
             }
         }
 
@@ -2541,27 +2553,161 @@ class BleService : Service() {
     }
 
     private suspend fun voiceTxPump() {
+        val acc = ArrayList<ByteArray>()
+        var accLen = 0
+        var pending: ByteArray? = null
         try {
-            val acc = ArrayList<ByteArray>()
-            var accLen = 0
             while (true) {
-                /* 等到有数据; 随后累积到 VOICE_MERGE_BYTES, 或空闲 150ms 就下发,
-                 * 兼顾"少分段(少开关功放)"与"不过度增加播报延迟"。 */
-                val first = voiceTxCh.receive()
-                acc.add(first); accLen += first.size
+                /* 等到有数据; 随后累积到 VOICE_MERGE_BYTES(约 100ms @44.1k 立体声),
+                 * 或空闲 150ms 就下发, 兼顾"少分段(少开关功放)"与"不过度增加播报延迟"。 */
+                val first = pending ?: voiceTxCh.receive()
+                pending = null
+                acc.clear()
+                acc.add(first); accLen = first.size
+                var idle = false
                 while (accLen < VOICE_MERGE_BYTES) {
                     val next = withTimeoutOrNull(150L) { voiceTxCh.receiveCatching().getOrNull() }
-                        ?: break
+                    if (next == null) { idle = true; break }
                     acc.add(next); accLen += next.size
                 }
                 val merged = ByteArray(accLen)
                 var p = 0
                 for (b in acc) { System.arraycopy(b, 0, merged, p, b.size); p += b.size }
                 acc.clear(); accLen = 0
-                sendVoiceSegment(merged)
+
+                val g = gatt; val ch = charVoiceRx
+                if (g == null || ch == null) continue
+                ensureVoiceLinkTuned(g)
+                if (VOICE_DOWNLINK_16K) {
+                    /* 44.1k 立体声 → 16k 单声道(状态跨块保留): 32KB/s, 单帧 ≤492B */
+                    sendVoiceStream16k(g, ch, voiceStereoResampler.resample(merged))
+                } else {
+                    sendVoiceSegment(merged)
+                }
+
+                if (idle) {
+                    /* 句末: 再等 2s 看是否还有后续块(连续朗读通常 <150ms 就续上),
+                     * 确无则恢复链路参数并汇总本段行情。 */
+                    pending = withTimeoutOrNull(2000L) { voiceTxCh.receiveCatching().getOrNull() }
+                    if (pending == null) finishVoiceUtterance(g)
+                }
             }
         } finally {
             voiceTxPumpOn.set(false)
+        }
+    }
+
+    /**
+     * 语音页下行期间提升链路参数(与 AI 会话一致): 短连接间隔 + 2M PHY。
+     * 16k 单声道 32KB/s 需约 65 帧/s; 默认 BALANCED(30~50ms) 每事件 1 包只有 20~33 帧/s。
+     */
+    private fun ensureVoiceLinkTuned(g: BluetoothGatt) {
+        if (voiceLinkTuned) return
+        voiceLinkTuned = true
+        val ok = runCatching {
+            g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+        }.getOrDefault(false)
+        DiagLog.i(TAG, "语音页开始: 请求连接优先级 HIGH 结果=$ok (MTU=$negotiatedMtu)")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val phy = runCatching {
+                g.setPreferredPhy(
+                    BluetoothDevice.PHY_LE_2M,
+                    BluetoothDevice.PHY_LE_2M,
+                    BluetoothDevice.PHY_OPTION_NO_PREFERRED
+                )
+                true
+            }.getOrDefault(false)
+            DiagLog.i(TAG, "语音页开始: 请求 2M PHY 结果=$phy")
+        }
+    }
+
+    private fun finishVoiceUtterance(g: BluetoothGatt) {
+        voiceStereoResampler.reset()
+        voiceLinkTuned = false
+        val ok = runCatching {
+            g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+        }.getOrDefault(false)
+        DiagLog.i(TAG, "语音页结束: 恢复连接优先级 BALANCED 结果=$ok")
+        if (voiceSentFrames == 0) return
+        val elapsed = if (voiceUtterStartMs > 0L)
+            SystemClock.elapsedRealtime() - voiceUtterStartMs else 0L
+        val avg = voicePacer.costMs / voiceSentFrames
+        val bps = if (elapsed > 0L) voiceSentBytes * 1000L / elapsed else 0L
+        val realtime = BleProtocol.VS_SAMPLE_RATE * 2
+        val ratio = if (realtime > 0) bps.toDouble() / realtime else 0.0
+        DiagLog.i(
+            TAG,
+            "语音页 16k 下行完成: ${voiceSentBytes}B / $voiceSentFrames 帧, " +
+                "用时 ${elapsed}ms, 有效 ${bps}B/s (≈${"%.2f".format(ratio)}×实时), " +
+                "最大突发 ${voiceLimit.maxBurstBytes}B(≈${voiceLimit.maxBurstBytes / 32}ms 领先), " +
+                "单帧写均 ${avg}ms 峰值 ${voicePacer.maxCostMs}ms, " +
+                "201=${voicePacer.busy201} 143=${voicePacer.busy143} 回调超时=${voicePacer.ackTimeouts} " +
+                "(MTU=$negotiatedMtu, 单帧≤${aiPcmMaxPayload()}B)"
+        )
+        voiceSentBytes = 0; voiceSentFrames = 0
+        voiceUtterStartMs = 0L; voiceRateWindowMs = 0L
+        voiceRateFrames = 0; voiceRateBytes = 0
+        voicePacer.reset()
+        voiceLimit.reset()
+    }
+
+    /** 每秒一行的实测下行速率(语音页) */
+    private fun noteVoiceTxRate(bytes: Int) {
+        val now = SystemClock.elapsedRealtime()
+        if (voiceUtterStartMs == 0L) {
+            voiceUtterStartMs = now
+            voiceRateWindowMs = now
+            voiceRateBytes = bytes
+            voiceRateFrames = 1
+            return
+        }
+        voiceRateBytes += bytes
+        voiceRateFrames++
+        val dt = now - voiceRateWindowMs
+        if (dt >= 1000L) {
+            DiagLog.i(TAG, "语音页下行速率: ${voiceRateFrames * 1000L / dt}帧/s " +
+                "${voiceRateBytes * 1000L / dt}B/s")
+            voiceRateWindowMs = now
+            voiceRateFrames = 0
+            voiceRateBytes = 0
+        }
+    }
+
+    /** 16k 单声道 VS 帧下发(0x0C02, 与 AI 链路同一契约): 每 100ms 块 seq 从 0, 首末帧标 FIRST/LAST */
+    private suspend fun sendVoiceStream16k(
+        g: BluetoothGatt,
+        ch: BluetoothGattCharacteristic,
+        pcm: ByteArray
+    ) {
+        if (pcm.isEmpty()) return
+        val maxPcm = aiPcmMaxPayload()
+        if (maxPcm < 2) {
+            Log.w(TAG, "MTU 过小($negotiatedMtu), 16k 语音下行不可用")
+            return
+        }
+        var off = 0
+        var seq = 0
+        while (off < pcm.size) {
+            val n = min(pcm.size - off, maxPcm)
+            val chunk = pcm.copyOfRange(off, off + n)
+            val frame = BleProtocol.buildVoiceStreamFrame(
+                sessionId = VOICE_VS_SESSION_ID,
+                seq = seq,
+                pcm = chunk,
+                first = seq == 0,
+                last = off + n >= pcm.size
+            )
+            voiceLimit.pace(n)   // 按音频时长匀速(1.25×实时), 不允许整段突发
+            val st = voicePacer.write(g, ch, frame)
+            if (st != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(TAG, "语音页 16k 帧写入失败 off=$off/${pcm.size} status=$st")
+                return
+            }
+            off += n
+            seq++
+            voiceSentBytes += n
+            voiceSentFrames++
+            noteVoiceTxRate(n)
         }
     }
 
@@ -2629,21 +2775,134 @@ class BleService : Service() {
      * 用于对账: 16k 重采样后字节 → 0x0C02 实际写出字节/帧数。 */
     private var aiSentPcmBytes = 0
     private var aiSentFrames = 0
-    /** 0x0C02 写完成令牌: onCharacteristicWrite 回填, 让发送节拍跟随真实写完成(连续流水) */
-    private val aiWriteToken = Channel<Int>(capacity = 8)
+    /**
+     * 0x0C02 写节拍器: 写完成回调(onCharacteristicWrite)回填令牌, 让发送节拍跟随
+     * 真实写完成(连续流水), 而不是每帧硬等。AI 会话与语音页各用一份统计。
+     */
+    private inner class WritePacer {
+        val token = Channel<Int>(capacity = 8)
+        var costMs = 0L
+        var maxCostMs = 0L
+        var busy201 = 0
+        var busy143 = 0
+        var ackTimeouts = 0
+        private var ackMissing = false
+        private var ackStreak = 0
+
+        fun reset() {
+            costMs = 0L; maxCostMs = 0L
+            busy201 = 0; busy143 = 0; ackTimeouts = 0
+            ackMissing = false; ackStreak = 0
+            while (token.tryReceive().isSuccess) { /* 丢弃上一句迟到令牌 */ }
+        }
+
+        fun onWriteComplete(status: Int) {
+            token.trySend(status)
+        }
+
+        /**
+         * 单帧写入。返回 GATT_SUCCESS 表示已发出; 201/143 按 5ms 递增退避重试。
+         * 个别 ROM 对 NO_RESPONSE 不回调时最多等 AI_WRITE_ACK_MS, 之后按已发出
+         * 继续; 连续 5 帧不回调则本句降级为定时推进, 由下一帧的 201 自然限流。
+         */
+        suspend fun write(g: BluetoothGatt, ch: BluetoothGattCharacteristic, frame: ByteArray): Int {
+            var retry = 0
+            while (true) {
+                while (token.tryReceive().isSuccess) { /* 丢弃陈旧确认 */ }
+                val t0 = SystemClock.elapsedRealtime()
+                var st = g.safeWrite(ch, frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                if (st == BluetoothGatt.GATT_SUCCESS) {
+                    if (ackMissing) {
+                        delay(AI_BUSY_BACKOFF_MS)
+                    } else {
+                        val ack = withTimeoutOrNull(AI_WRITE_ACK_MS) { token.receive() }
+                        if (ack == null) {
+                            ackTimeouts++
+                            if (++ackStreak >= 5) {
+                                ackMissing = true
+                                DiagLog.w(TAG, "0x0C02: 连续 5 帧无写完成回调, 降级为定时推进")
+                            }
+                        } else {
+                            ackStreak = 0
+                            st = ack
+                        }
+                    }
+                }
+                val cost = SystemClock.elapsedRealtime() - t0
+                costMs += cost
+                if (cost > maxCostMs) maxCostMs = cost
+                when (st) {
+                    BluetoothGatt.GATT_SUCCESS -> return st
+                    GATT_STATUS_WRITE_BUSY -> busy201++
+                    GATT_STATUS_CONGESTED -> busy143++
+                }
+                if ((st != GATT_STATUS_WRITE_BUSY && st != GATT_STATUS_CONGESTED)
+                    || retry >= WRITE_BUSY_RETRY_MAX
+                ) {
+                    return st
+                }
+                retry++
+                /* 退避基数 5ms(旧路径 25ms): 一帧音频只值 30ms, 退避过久等于主动降低帧率 */
+                delay(AI_BUSY_BACKOFF_MS * retry)
+            }
+        }
+    }
+
+    private val aiPacer = WritePacer()
+    private val voicePacer = WritePacer()
+
+    /**
+     * 下行按时长匀速节流器(不靠硬 delay): 已发音频字节数 vs 真实耗时做预算,
+     * 超前于 [bytesPerSec] 时等待差额; 每句开头允许 [prefillBytes] 的预灌。
+     * [maxBurstBytes] 记录相对 1× 实时播放的最大领先量(≈设备待播队列压力)。
+     */
+    private class TxRateLimiter(private val bytesPerSec: Int, private val prefillBytes: Int) {
+        private var startMs = 0L
+        private var audioBytes = 0L
+        var maxBurstBytes = 0L
+            private set
+
+        fun reset() {
+            startMs = 0L
+            audioBytes = 0L
+            maxBurstBytes = 0L
+        }
+
+        suspend fun pace(bytes: Int) {
+            val now = SystemClock.elapsedRealtime()
+            if (startMs == 0L) {
+                startMs = now
+                audioBytes = -prefillBytes.toLong()   // 预灌额度
+            }
+            audioBytes += bytes
+            val elapsed = SystemClock.elapsedRealtime() - startMs
+            val realtimePerSec = BleProtocol.VS_SAMPLE_RATE * 2
+            val lead = audioBytes - elapsed * realtimePerSec / 1000L
+            if (lead > maxBurstBytes) maxBurstBytes = lead
+            val aheadMs = audioBytes * 1000L / bytesPerSec - elapsed
+            if (aheadMs > 0L) delay(aheadMs)
+        }
+    }
+
+    private val aiLimit = TxRateLimiter(DL_RATE_BYTES_PER_SEC, DL_PREFILL_BYTES)
+    private val voiceLimit = TxRateLimiter(DL_RATE_BYTES_PER_SEC, DL_PREFILL_BYTES)
     /** 行情统计: 每句从 TTS_BEGIN 起算, TTS_END 汇总(仅 aiTxPump 单协程读写) */
     private var aiUtterStartMs = 0L
-    private var aiWriteCostMs = 0L
-    private var aiWriteMaxMs = 0L
-    private var aiAckTimeouts = 0
-    private var aiBusy201 = 0
-    private var aiBusy143 = 0
     private var aiRateWindowMs = 0L
     private var aiRateFrames = 0
     private var aiRateBytes = 0
-    /** 该 ROM 是否不回调 NO_RESPONSE 写完成(连续多次超时后置位, 降级为定时推进) */
-    private var aiAckMissing = false
-    private var aiAckTimeoutStreak = 0
+
+    /* ---- 语音页 16k 下行统计(仅 voiceTxPump 单协程读写) ---- */
+    private var voiceSentBytes = 0
+    private var voiceSentFrames = 0
+    private var voiceUtterStartMs = 0L
+    private var voiceRateWindowMs = 0L
+    private var voiceRateFrames = 0
+    private var voiceRateBytes = 0
+    private var voiceLinkTuned = false
+    /** 44.1k 立体声(语音页既有输入) → 16k 单声道, 跨 100ms 块保留插值状态避免块边界爆音 */
+    private val voiceStereoResampler =
+        PcmStereoResampler(BleProtocol.VOICE_DOWNLINK_SR, BleProtocol.VS_SAMPLE_RATE)
 
     /** 控制帧（0x0C03）：小包、低频，用 Write 有响应保证可靠 */
     fun sendAiCtrl(frame: ByteArray) {
@@ -2707,14 +2966,17 @@ class BleService : Service() {
                             BleProtocol.AiCtrlType.TTS_END -> {
                                 val elapsed = if (aiUtterStartMs > 0L)
                                     SystemClock.elapsedRealtime() - aiUtterStartMs else 0L
-                                val avg = if (aiSentFrames > 0) aiWriteCostMs / aiSentFrames else 0L
+                                val avg = if (aiSentFrames > 0) aiPacer.costMs / aiSentFrames else 0L
                                 val bps = if (elapsed > 0L) aiSentPcmBytes * 1000L / elapsed else 0L
+                                val realtime = BleProtocol.VS_SAMPLE_RATE * 2
+                                val ratio = if (realtime > 0) bps.toDouble() / realtime else 0.0
                                 DiagLog.i(
                                     TAG,
                                     "AI 语音下行完成: ${aiSentPcmBytes}B / $aiSentFrames 帧, " +
-                                        "用时 ${elapsed}ms, 有效 ${bps}B/s, " +
-                                        "单帧写均 ${avg}ms 峰值 ${aiWriteMaxMs}ms, " +
-                                        "201=$aiBusy201 143=$aiBusy143 回调超时=$aiAckTimeouts " +
+                                        "用时 ${elapsed}ms, 有效 ${bps}B/s (≈${"%.2f".format(ratio)}×实时), " +
+                                        "最大突发 ${aiLimit.maxBurstBytes}B(≈${aiLimit.maxBurstBytes / 32}ms 领先), " +
+                                        "单帧写均 ${avg}ms 峰值 ${aiPacer.maxCostMs}ms, " +
+                                        "201=${aiPacer.busy201} 143=${aiPacer.busy143} 回调超时=${aiPacer.ackTimeouts} " +
                                         "(MTU=$negotiatedMtu, 单帧≤${aiPcmMaxPayload()}B)"
                                 )
                             }
@@ -2785,6 +3047,7 @@ class BleService : Service() {
                 first = seq == 0,
                 last = final && off + n >= data.size
             )
+            aiLimit.pace(n)   // 按音频时长匀速(1.25×实时), 不允许整段突发
             val st = writeAiFrame(g, ch, frame)
             if (st != BluetoothGatt.GATT_SUCCESS) {
                 Log.w(TAG, "AI 语音帧写入失败 off=$off/${data.size} status=$st")
@@ -2802,17 +3065,11 @@ class BleService : Service() {
     /** 每句开始: 清空统计与陈旧令牌, 首帧时刻用于计算有效带宽 */
     private fun resetAiTxStats() {
         aiUtterStartMs = 0L
-        aiWriteCostMs = 0L
-        aiWriteMaxMs = 0L
-        aiAckTimeouts = 0
-        aiBusy201 = 0
-        aiBusy143 = 0
         aiRateWindowMs = 0L
         aiRateFrames = 0
         aiRateBytes = 0
-        aiAckMissing = false
-        aiAckTimeoutStreak = 0
-        while (aiWriteToken.tryReceive().isSuccess) { /* 丢弃上句迟到令牌 */ }
+        aiPacer.reset()
+        aiLimit.reset()
     }
 
     /** 每秒一行的实测速率, 用于"改前/改后"对比 */
@@ -2840,59 +3097,13 @@ class BleService : Service() {
 
     /**
      * 单帧 0x0C02 写入: 写完成回调即发下一帧(连续流水), 不再固定 delay(2ms) 盲等。
-     *
-     * Android 同一 GATT 上只允许一个未完成写, 提前入队会被 201 拒绝, 所以节拍必须
-     * 由 [aiWriteToken](onCharacteristicWrite 回填)驱动; 个别 ROM 对 NO_RESPONSE
-     * 不回调时最多等 [AI_WRITE_ACK_MS], 之后按已发出继续, 由下一帧退避兜底。
+     * 节拍与退避逻辑见 [WritePacer.write]。
      */
     private suspend fun writeAiFrame(
         g: BluetoothGatt,
         ch: BluetoothGattCharacteristic,
         frame: ByteArray
-    ): Int {
-        var retry = 0
-        while (true) {
-            // 丢弃上一帧迟到/超时后才到的令牌, 避免把旧确认当成当前帧的
-            while (aiWriteToken.tryReceive().isSuccess) { /* drain */ }
-            val t0 = SystemClock.elapsedRealtime()
-            var st = g.safeWrite(ch, frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
-            if (st == BluetoothGatt.GATT_SUCCESS) {
-                if (aiAckMissing) {
-                    /* 该 ROM 从不回调 NO_RESPONSE 写完成: 用最小间隔连续推进,
-                     * 超速部分由下一帧的 201 退避自然限流。 */
-                    delay(AI_BUSY_BACKOFF_MS)
-                } else {
-                    val ack = withTimeoutOrNull(AI_WRITE_ACK_MS) { aiWriteToken.receive() }
-                    if (ack == null) {
-                        aiAckTimeouts++
-                        if (++aiAckTimeoutStreak >= 5) {
-                            aiAckMissing = true
-                            DiagLog.w(TAG, "AI 语音下行: 连续 5 帧无写完成回调, 降级为定时推进")
-                        }
-                    } else {
-                        aiAckTimeoutStreak = 0
-                        st = ack
-                    }
-                }
-            }
-            val cost = SystemClock.elapsedRealtime() - t0
-            aiWriteCostMs += cost
-            if (cost > aiWriteMaxMs) aiWriteMaxMs = cost
-            when (st) {
-                BluetoothGatt.GATT_SUCCESS -> return st
-                GATT_STATUS_WRITE_BUSY -> aiBusy201++
-                GATT_STATUS_CONGESTED -> aiBusy143++
-            }
-            if ((st != GATT_STATUS_WRITE_BUSY && st != GATT_STATUS_CONGESTED)
-                || retry >= WRITE_BUSY_RETRY_MAX
-            ) {
-                return st
-            }
-            retry++
-            /* 退避基数 5ms(旧路径 25ms): 一帧音频只值 30ms, 退避过久等于主动降低帧率 */
-            delay(AI_BUSY_BACKOFF_MS * retry)
-        }
-    }
+    ): Int = aiPacer.write(g, ch, frame)
 
     private suspend fun writeAiCtrl(frame: ByteArray) {
         val g = gatt; val ch = charAiCtrl

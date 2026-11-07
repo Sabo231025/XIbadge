@@ -181,3 +181,76 @@ class PcmMonoResampler(
         return samples * 2
     }
 }
+
+/**
+ * 流式重采样器：16-bit LE **立体声** → 目标采样率**单声道** 16-bit LE。
+ *
+ * 用于语音页下行（文本朗读/PTT 的输入都是 44.1k 立体声）：按约 100ms 合并块逐块
+ * 重采样到 16k 单声道，同时**跨块保留插值相位**，避免块边界处的相位跳变
+ * （听感是每 100ms 一次的轻微爆音）。L/R 取平均后单声道输出。
+ */
+class PcmStereoResampler(
+    private val inRate: Int = BleProtocol.VOICE_DOWNLINK_SR,
+    private val outRate: Int = BleProtocol.VS_SAMPLE_RATE
+) {
+    private val step = inRate.toDouble() / outRate
+    private var pos = 0.0
+    private var seen = 0
+    private var prevL = 0.0
+    private var prevR = 0.0
+
+    fun reset() {
+        pos = 0.0
+        seen = 0
+        prevL = 0.0
+        prevR = 0.0
+    }
+
+    /** 将一个 44.1k 立体声 16-bit LE chunk 重采样为目标采样率单声道 16-bit LE */
+    fun resample(chunk: ByteArray): ByteArray {
+        val n = chunk.size / 4
+        if (n == 0) return ByteArray(0)
+        val out = ByteArray(estimateOutBytes(n))
+        var w = 0
+        val g0 = seen
+        var p = pos
+        while (true) {
+            val i0 = p.toLong()
+            val frac = p - i0
+            val l0: Double
+            val r0: Double
+            val l1: Double
+            val r1: Double
+            if (i0 == g0 - 1L) {
+                // 左帧在上一 chunk 末尾，右帧是本 chunk 首帧
+                l0 = prevL; r0 = prevR
+                l1 = AudioUtils.le16(chunk, 0).toDouble()
+                r1 = AudioUtils.le16(chunk, 2).toDouble()
+            } else {
+                val idx = (i0 - g0).toInt()
+                if (idx < 0 || idx + 1 >= n) break // 右帧不在本 chunk，留到下一 chunk
+                l0 = AudioUtils.le16(chunk, idx * 4).toDouble()
+                r0 = AudioUtils.le16(chunk, idx * 4 + 2).toDouble()
+                l1 = AudioUtils.le16(chunk, (idx + 1) * 4).toDouble()
+                r1 = AudioUtils.le16(chunk, (idx + 1) * 4 + 2).toDouble()
+            }
+            val l = l0 + (l1 - l0) * frac
+            val r = r0 + (r1 - r0) * frac
+            val v = ((l + r) / 2.0).toInt().coerceIn(-32768, 32767)
+            out[w] = v.toByte()
+            out[w + 1] = (v shr 8).toByte()
+            w += 2
+            p += step
+        }
+        prevL = AudioUtils.le16(chunk, (n - 1) * 4).toDouble()
+        prevR = AudioUtils.le16(chunk, (n - 1) * 4 + 2).toDouble()
+        seen += n
+        pos = p
+        return if (w == out.size) out else out.copyOf(w)
+    }
+
+    private fun estimateOutBytes(n: Int): Int {
+        val samples = ((n - 1) / step + 2).toInt().coerceAtLeast(0)
+        return samples * 2
+    }
+}
