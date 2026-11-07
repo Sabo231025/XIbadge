@@ -40,6 +40,7 @@ class BadgeApplication : Application() {
         super.onCreate()
         instance = this
         CrashLogger.install(this)
+        DiagLog.init(this)
     }
 
     companion object {

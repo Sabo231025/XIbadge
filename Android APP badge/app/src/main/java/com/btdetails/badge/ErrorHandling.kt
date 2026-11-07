@@ -74,3 +74,60 @@ fun redactForLog(text: String?, maxLen: Int = 300): String {
     if (s.length > maxLen) s = s.take((maxLen - 1).coerceAtLeast(1)) + "…"
     return s
 }
+
+/**
+ * 兜底诊断日志：部分厂商 ROM(vivo) 在 persist.sys.log.ctrl=no 时直接丢弃第三方应用的
+ * logcat 输出, 且非 root 无法 setprop(实测 Permission denied)。调试构建下除 Log 外再
+ * 追加一份到应用外部私有目录 diag.log（adb pull 可直接取），release 仍只走 Log。
+ *
+ * 只在 BuildConfig.DEBUG 且 init(context) 被调用后落盘；写入失败静默忽略，绝不影响业务。
+ */
+object DiagLog {
+    private const val MAX_BYTES = 1024L * 1024
+    private const val FILE_NAME = "diag.log"
+    private val fmt = java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+
+    @Volatile private var target: java.io.File? = null
+
+    fun init(context: android.content.Context) {
+        if (!BuildConfig.DEBUG) return
+        runCatching {
+            val dir = context.getExternalFilesDir(null) ?: context.filesDir
+            target = java.io.File(dir, FILE_NAME)
+        }
+    }
+
+    fun i(tag: String, msg: String) {
+        android.util.Log.i(tag, msg)
+        append("I", tag, msg, null)
+    }
+
+    fun w(tag: String, msg: String) {
+        android.util.Log.w(tag, msg)
+        append("W", tag, msg, null)
+    }
+
+    fun e(tag: String, msg: String, tr: Throwable? = null) {
+        android.util.Log.e(tag, msg, tr)
+        append("E", tag, msg, tr)
+    }
+
+    private fun append(level: String, tag: String, msg: String, tr: Throwable?) {
+        val f = target ?: return
+        synchronized(this) {
+            runCatching {
+                if (f.length() > MAX_BYTES) f.delete()
+                java.io.FileWriter(f, true).use { w ->
+                    w.append(fmt.format(java.util.Date()))
+                        .append(' ').append(level).append(' ')
+                        .append(tag).append(": ").append(msg).append('\n')
+                    if (tr != null) {
+                        val sw = java.io.StringWriter()
+                        tr.printStackTrace(java.io.PrintWriter(sw))
+                        w.append(sw.toString())
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,10 +1,9 @@
 package com.btdetails.badge.cloud
 
-import android.util.Log
 import com.btdetails.badge.AudioUtils
 import com.btdetails.badge.CloudError
+import com.btdetails.badge.DiagLog
 import com.btdetails.badge.redactForLog
-import com.btdetails.badge.runCatchingLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -22,15 +21,16 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.Call
 import okhttp3.Callback
@@ -86,13 +86,17 @@ class DashScopeCloudPipeline : CloudAiPipeline {
 
     /* P2.5: 兼容端点 /compatible-mode/v1/chat/completions 只认 OpenAI 格式
      * {model, messages, stream(bool)}; 原 DashScope 原生 body(input/parameters,
-     * stream="true" 字符串) 会被端点忽略 → SSE 解析不到任何 delta, 回复恒空 */
+     * stream="true" 字符串) 会被端点忽略 → SSE 解析不到任何 delta, 回复恒空。
+     * 2026-11 实测: 该 Key 下 stream=true 的 SSE 只回一帧 role(delta.content="") 即断流
+     * (HTTP 200 / x-dashscope-finished:false / 无 [DONE] / 无异常), HTTP/1.1、HTTP/2、
+     * Accept: text/event-stream、X-DashScope-SSE: enable 均无改善; 同一 model+messages
+     * 改 stream=false 能正常返回 choices[0].message.content。故改为非流式整段请求,
+     * 仍以单条 LlmDelta + Done 下发, 上层事件形状不变。 */
     @Serializable
     private data class OpenAiChatReq(
         val model: String,
         val messages: List<LlmMessage>,
-        val stream: Boolean = true,
-        @SerialName("incremental_output") val incrementalOutput: Boolean = true,
+        val stream: Boolean = false,
     )
     @Serializable
     private data class LlmMessage(val role: String, val content: String)
@@ -233,6 +237,8 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                     }
                 }
             }
+            /* 观察点: "收到但没解析" vs "根本没收到" —— 与 runLlmFlow 里的原始帧样本对照看 */
+            DiagLog.i(TAG, "LLM 解析文本 len=${replyText.length}: ${redactForLog(replyText.toString(), 200)}")
             if (!aborted && !llmOk) {
                 val ev1 = CloudAiEvent.LlmFailed("LLM 未结束")
                 sendEvent(ev1); emit(ev1)
@@ -295,6 +301,42 @@ class DashScopeCloudPipeline : CloudAiPipeline {
         data class Failed(val reason: String) : AsrOut
     }
 
+    /**
+     * 16-bit PCM → WAV(RIFF) 字节。ASR 用 Data URI 内联音频，必须带容器头，
+     * 裸 PCM 无法被 qwen3-asr-flash 按格式识别。
+     */
+    private fun pcm16ToWav(pcm: ByteArray, sampleRate: Int, channels: Int): ByteArray {
+        val blockAlign = channels * 2
+        val byteRate = sampleRate * blockAlign
+        val out = ByteArray(44 + pcm.size)
+        fun putIntLE(off: Int, v: Int) {
+            out[off] = (v and 0xFF).toByte()
+            out[off + 1] = ((v shr 8) and 0xFF).toByte()
+            out[off + 2] = ((v shr 16) and 0xFF).toByte()
+            out[off + 3] = ((v shr 24) and 0xFF).toByte()
+        }
+        "RIFF".toByteArray(Charsets.US_ASCII).copyInto(out, 0)
+        putIntLE(4, 36 + pcm.size)
+        "WAVE".toByteArray(Charsets.US_ASCII).copyInto(out, 8)
+        "fmt ".toByteArray(Charsets.US_ASCII).copyInto(out, 12)
+        putIntLE(16, 16)              // fmt 块长度
+        putIntLE(20, 1)               // PCM
+        out[22] = channels.toByte()
+        putIntLE(24, sampleRate)
+        putIntLE(28, byteRate)
+        out[32] = blockAlign.toByte()
+        out[34] = 16                  // 位深
+        "data".toByteArray(Charsets.US_ASCII).copyInto(out, 36)
+        putIntLE(40, pcm.size)
+        pcm.copyInto(out, 44)
+        return out
+    }
+
+    /**
+     * ASR：qwen3-asr-flash 的 OpenAI 兼容同步接口（整句上传，不做边说边转）。
+     * 音频以 `data:audio/wav;base64,...` 内联，请求体全部用 buildJsonObject 构造，
+     * 避免 mapOf 混类型被推断成 Map<String, Any> 而无序列化器。
+     */
     private suspend fun runAsr(
         apiKey: String,
         model: String,
@@ -303,47 +345,53 @@ class DashScopeCloudPipeline : CloudAiPipeline {
         channels: Int
     ): AsrOut = withContext(Dispatchers.IO) {
         try {
-            val b64 = android.util.Base64.encodeToString(pcm, android.util.Base64.NO_WRAP)
-            /* 必须用 buildJsonObject 构造请求体：mapOf 混入 Int/String 时会被推断成
-             * Map<String, Any>，kotlinx 没有 Any 的序列化器 → 抛 SerializationException
-             * （音频路径 ASR 曾因此 100% 失败，设备侧只看到 AI_ERR_ASR_FAIL=2）。 */
+            val wav = pcm16ToWav(pcm, sampleRate, channels)
+            val dataUri = "data:audio/wav;base64," +
+                android.util.Base64.encodeToString(wav, android.util.Base64.NO_WRAP)
             val bodyObj = buildJsonObject {
                 put("model", model)
-                putJsonObject("input") {
-                    put("audio_sample_rate", sampleRate)
-                    put("audio_format", "pcm")
-                    put("audio_channels", channels)
-                    put("audio_data", b64)
+                putJsonArray("messages") {
+                    addJsonObject {
+                        put("role", "user")
+                        putJsonArray("content") {
+                            addJsonObject {
+                                put("type", "input_audio")
+                                putJsonObject("input_audio") { put("data", dataUri) }
+                            }
+                        }
+                    }
                 }
-                putJsonObject("parameters") {
-                    put("start_time_sampling", "true")
-                }
+                put("stream", false)
+                putJsonObject("asr_options") { put("enable_itn", true) }
             }
             val body = bodyObj.toString().toRequestBody(MEDIA_JSON)
             val req = Request.Builder()
-                .url("$DASHSCOPE/api/v1/services/audio/asr/paraformer-realtime-v2/recognition")
+                .url("$DASHSCOPE/compatible-mode/v1/chat/completions")
                 .addHeader("Authorization", "Bearer $apiKey")
                 .addHeader("Content-Type", "application/json")
                 .post(body).build()
             when (val r = okHttpAwaitBody(req)) {
                 is HttpBody.Err -> AsrOut.Failed(r.hint)
                 is HttpBody.Ok -> {
+                    /* 观察点 1: 服务端实际返回体(脱敏/截断) —— 判断是"没收到"还是"收到但没解析" */
+                    DiagLog.i(TAG, "ASR 响应体 ${r.body.length}B: ${redactForLog(r.body, 400)}")
                     val text = runCatching {
                         val el = JSON_STRICT.parseToJsonElement(r.body).jsonObject
-                        val output = el["output"]?.jsonObject
-                        val sentence = output?.get("sentence")?.jsonArray
-                        if (sentence != null && sentence.isNotEmpty()) {
-                            sentence.joinToString(" ") { it.jsonObject["text"]?.jsonPrimitive?.content ?: "" }
-                        } else {
-                            output?.get("text")?.jsonPrimitive?.content
-                        }
+                        el["choices"]?.jsonArray?.firstOrNull()?.jsonObject
+                            ?.get("message")?.jsonObject
+                            ?.get("content")?.jsonPrimitive?.content
                     }.getOrNull()
+                    // 观察点 2: 解析后文本
+                    DiagLog.i(TAG, "ASR 解析文本 len=${text?.length ?: -1}: ${redactForLog(text, 120)}")
                     if (text.isNullOrBlank()) AsrOut.Failed("ASR 返回空结果（可能没有说话声或音频格式不符）")
-                    else AsrOut.Ok(text)
+                    else {
+                        DiagLog.i(TAG, "ASR 成功 bytes=${pcm.size} wav=${wav.size} textLen=${text.length}")
+                        AsrOut.Ok(text)
+                    }
                 }
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "ASR 请求异常(${t::class.simpleName}): ${redactForLog(t.message)}", t)
+            DiagLog.e(TAG, "ASR 请求异常(${t::class.simpleName}): ${redactForLog(t.message)}", t)
             AsrOut.Failed("ASR 请求异常: ${t.message ?: t::class.simpleName}")
         }
     }
@@ -367,80 +415,62 @@ class DashScopeCloudPipeline : CloudAiPipeline {
             messages = listOf(
                 LlmMessage("system", systemPrompt),
                 LlmMessage("user", userText)
-            )
+            ),
+            stream = false
         ))
+        DiagLog.i(TAG, "LLM 请求体: $body")
         val req = Request.Builder()
             .url("$DASHSCOPE/compatible-mode/v1/chat/completions")
             .addHeader("Authorization", "Bearer $apiKey")
             .addHeader("Content-Type", "application/json")
-            // SSE 启用：incremental_output=true
             .post(body.toRequestBody(MEDIA_JSON)).build()
         val call = okClient.newCall(req)
         synchronized(this@DashScopeCloudPipeline) { activeCalls.add(call) }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 synchronized(this@DashScopeCloudPipeline) { activeCalls.remove(call) }
-                Log.e(TAG, "LLM 网络失败(${e::class.simpleName}): ${redactForLog(e.message)}")
+                DiagLog.e(TAG, "LLM 网络失败(${e::class.simpleName}): ${redactForLog(e.message)}")
                 runCatching { channel.trySend(LlmOut.Failed(e.message ?: "LLM 网络失败")) }
                 channel.close()
             }
             override fun onResponse(call: Call, response: Response) {
                 synchronized(this@DashScopeCloudPipeline) { activeCalls.remove(call) }
-                // P3.5: 先检查 HTTP 非 2xx, 401/429/5xx 直接给出分类错误, 不再假装"AI 不回复"
-                val peekBody = runCatching { response.peekBody(2048).string() }.getOrNull()
-                val err = classifyHttpOrBiz(response.code, peekBody)
-                if (err != null) {
-                    val detail = when (err) {
-                        is CloudError.Business -> "biz=${err.dashCode} msg=${redactForLog(err.message)}"
-                        else -> "body=${redactForLog(peekBody)}"
-                    }
-                    Log.e(TAG, "LLM HTTP 非 OK: HTTP=${response.code}; $detail; ${err.userHint()}")
-                    channel.trySend(LlmOut.Failed(err.userHint()))
-                    runCatching { response.close() }
-                    channel.close(); return
-                }
-                val src = response.body?.source() ?: run {
-                    channel.trySend(LlmOut.Failed("响应体为空"))
-                    channel.close(); return
-                }
                 try {
-                    val reader = src.inputStream().bufferedReader(Charsets.UTF_8)
-                    var doneSent = false
-                    while (!doneSent && !cancelled.get()) {
-                        val line = reader.readLine() ?: break
-                        val s = line.trim()
-                        if (s.startsWith("data:")) {
-                            val payload = s.removePrefix("data:").trim()
-                            if (payload == "[DONE]") {
-                                channel.trySend(LlmOut.Done)
-                                doneSent = true
-                            } else {
-                                runCatchingLog(TAG, "LLM SSE 行解析") {
-                                    val obj = JSON_STRICT.parseToJsonElement(payload).jsonObject
-                                    // P3.5: SSE 错误帧: {"error":{...}} 提前失败
-                                    val errObj = obj["error"]?.jsonObject
-                                    if (errObj != null) {
-                                        val m = (errObj["message"] ?: errObj["code"])?.jsonPrimitive?.content
-                                        val code = errObj["code"]?.jsonPrimitive?.content?.take(8) ?: ""
-                                        Log.e(TAG, "LLM SSE 错误帧: code=${redactForLog(code)} msg=${redactForLog(m)}")
-                                        channel.trySend(LlmOut.Failed("云端返回错误: $code${m?.let{" ($it)"}?:""}"))
-                                    }
-                                    val c = obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject
-                                    val delta = c?.get("delta")?.jsonObject?.get("content")?.jsonPrimitive?.content
-                                        ?: c?.get("message")?.jsonObject?.get("content")?.jsonPrimitive?.content
-                                    if (!delta.isNullOrEmpty()) channel.trySend(LlmOut.Delta(delta))
-                                    if (c?.get("finish_reason")?.jsonPrimitive?.content?.isNotBlank() == true) {
-                                        channel.trySend(LlmOut.Done)
-                                        doneSent = true
-                                    }
-                                }
-                            }
+                    /* 整段非流式响应: 服务端返回完整 choices[0].message.content。
+                     * 观察点 1: 原始响应体(脱敏/截断); 观察点 2: 解析后文本。 */
+                    val raw = runCatching { response.body?.string() }.getOrNull().orEmpty()
+                    DiagLog.i(
+                        TAG,
+                        "LLM 响应 HTTP=${response.code} proto=${response.protocol} ${raw.length}B: " +
+                            redactForLog(raw, 400)
+                    )
+                    val err = classifyHttpOrBiz(response.code, raw)
+                    if (err != null) {
+                        val detail = when (err) {
+                            is CloudError.Business -> "biz=${err.dashCode} msg=${redactForLog(err.message)}"
+                            else -> "body=${redactForLog(raw)}"
+                        }
+                        DiagLog.e(TAG, "LLM 失败: HTTP=${response.code}; $detail; ${err.userHint()}")
+                        channel.trySend(LlmOut.Failed(err.userHint()))
+                    } else {
+                        val text = runCatching {
+                            JSON_STRICT.parseToJsonElement(raw).jsonObject["choices"]?.jsonArray
+                                ?.firstOrNull()?.jsonObject?.get("message")?.jsonObject
+                                ?.get("content")?.jsonPrimitive?.content
+                        }.getOrNull()
+                        DiagLog.i(TAG, "LLM 解析文本 len=${text?.length ?: -1}: ${redactForLog(text, 200)}")
+                        if (text.isNullOrBlank()) {
+                            channel.trySend(LlmOut.Failed("LLM 返回空内容"))
+                        } else {
+                            // 非流式整段返回, 仍按既有事件形状下发单条 Delta + Done
+                            channel.trySend(LlmOut.Delta(text))
+                            channel.trySend(LlmOut.Done)
                         }
                     }
-                    // EOF 退出但既未 [DONE] 也未 finish_reason 时兜底补发（避免重复 Done）
-                    if (!cancelled.get() && !doneSent) channel.trySend(LlmOut.Done)
-                } catch (_: IOException) { /* SSE 结束 */ }
-                finally {
+                } catch (e: IOException) {
+                    DiagLog.w(TAG, "LLM 读取中断(${e::class.simpleName}): ${redactForLog(e.message)}")
+                    channel.trySend(LlmOut.Failed(e.message ?: "LLM 读取中断"))
+                } finally {
                     runCatching { response.close() }
                     channel.close()
                 }
@@ -465,18 +495,21 @@ class DashScopeCloudPipeline : CloudAiPipeline {
     ): Flow<TtsOut> = callbackFlow {
         val url = "wss://dashscope.aliyuncs.com/api-ws/v1/services/audio/tts/cosyvoice-v1?model=$model"
         val headers = mapOf("Authorization" to "Bearer $apiKey")
-        val startMsg = JSON_STRICT.encodeToString(
-            mapOf(
-                "header" to mapOf("action" to "run-task", "task_id" to "task_${System.currentTimeMillis()}"),
-                "payload" to mapOf(
-                    "voice" to voice,
-                    "text" to text,
-                    "format" to "pcm",
-                    "sample_rate" to 24000,
-                    "rate" to 1.0
-                )
-            )
-        )
+        /* 同 runAsr：mapOf 混入 Int/Double 会被推断成 Map<String, Any>，
+         * kotlinx 无 Any 序列化器 → 序列化抛异常。此处改用 buildJsonObject。 */
+        val startMsg = buildJsonObject {
+            putJsonObject("header") {
+                put("action", "run-task")
+                put("task_id", "task_${System.currentTimeMillis()}")
+            }
+            putJsonObject("payload") {
+                put("voice", voice)
+                put("text", text)
+                put("format", "pcm")
+                put("sample_rate", 24000)
+                put("rate", 1.0)
+            }
+        }.toString()
         val listener = object : WebSocketListener() {
             var receivedAny = false
             override fun onOpen(ws: WebSocket, response: Response) {
@@ -488,13 +521,13 @@ class DashScopeCloudPipeline : CloudAiPipeline {
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 if (receivedAny) channel.trySend(TtsOut.Finished)
                 else {
-                    Log.e(TAG, "TTS WebSocket 关闭但无音频: code=$code reason=${redactForLog(reason)}")
+                    DiagLog.e(TAG, "TTS WebSocket 关闭但无音频: code=$code reason=${redactForLog(reason)}")
                     channel.trySend(TtsOut.Failed("WebSocket 未返回音频"))
                 }
                 channel.close()
             }
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                Log.e(
+                DiagLog.e(
                     TAG,
                     "TTS WebSocket 失败(${t::class.simpleName})" +
                         "${response?.let { " HTTP=${it.code}" } ?: ""}: ${redactForLog(t.message)}",
@@ -518,7 +551,7 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                         }
                         "task-failed" -> {
                             val msg = h["message"]?.jsonPrimitive?.content ?: "TTS 返回任务失败"
-                            Log.e(TAG, "TTS task-failed: ${redactForLog(msg)}")
+                            DiagLog.e(TAG, "TTS task-failed: ${redactForLog(msg)}")
                             channel.trySend(TtsOut.Failed(msg))
                             channel.close()
                         }
@@ -579,7 +612,7 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                 synchronized(this@DashScopeCloudPipeline) { activeCalls.remove(call) }
                 // P3.5: 网络层失败走 CloudError.Network
                 val err = CloudError.Network(e)
-                Log.e(TAG, "ASR 网络失败(${e::class.simpleName}): ${redactForLog(e.message)}", e)
+                DiagLog.e(TAG, "ASR 网络失败(${e::class.simpleName}): ${redactForLog(e.message)}", e)
                 if (cont.isActive) cont.resume(HttpBody.Err(err.userHint()))
             }
             override fun onResponse(call: Call, response: Response) {
@@ -592,7 +625,7 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                         is CloudError.Business -> "biz=${err.dashCode} msg=${redactForLog(err.message)}"
                         else -> "body=${redactForLog(bodyText)}"
                     }
-                    Log.e(TAG, "HTTP 非 OK: HTTP=${response.code}; $detail; ${err.userHint()}")
+                    DiagLog.e(TAG, "HTTP 非 OK: HTTP=${response.code}; $detail; ${err.userHint()}")
                 }
                 response.close()
                 if (cont.isActive) {
