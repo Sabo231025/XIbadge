@@ -1,10 +1,12 @@
 #include "voice_capture.h"
 #include "voice_loop.h"
+#include "ai_session.h"
 
 #include "audio.h"      /* audio_init_mic / audio_record / audio_play_pcm */
 #include "gpio.h"       /* PIN_KEY */
 #include "fatfs.h"      /* fatfs_write_file */
 #include "ble.h"        /* voice_send_audio / voice_set_rx_callback / voice_hdr_t */
+#include "ble_protocol.h"   /* P1-B: VS 帧 magic/头长(与 APP 同源) */
 #include "esp_log.h"
 #include "freertos/queue.h"
 #include "esp_heap_caps.h"
@@ -183,6 +185,12 @@ esp_err_t voice_capture_init(void)
     esp_err_t lret = voice_loop_init();
     if (lret != ESP_OK) {
         ESP_LOGE(TAG, "本地回环链路初始化失败: %s", esp_err_to_name(lret));
+    }
+
+    /* P1-B: AI 会话(0x0C03/0x0C04 + VS 组句/上行), 注册 0x0C03 写回调与断链回调 */
+    esp_err_t aret = ai_session_init();
+    if (aret != ESP_OK) {
+        ESP_LOGE(TAG, "AI 会话初始化失败: %s", esp_err_to_name(aret));
     }
 
     ESP_LOGI(TAG, "语音采集初始化完成 (上行 %dHz 单声道 / 下行 44.1k 立体声)", VOICE_TARGET_RATE_HZ);
@@ -399,6 +407,14 @@ static bool voice_downlink_begin(const uint8_t *data, size_t len)
 static void voice_downlink_rx(const uint8_t *data, size_t len)
 {
     if (data == NULL || len == 0) return;
+
+    /* P1-B: 0x0C02 按 magic 分流。'VS' 走 AI 新链路(16k 单声道/seq 组句),
+     * 必须在取锁与 VA 路径之前分流并直接返回, 保证旧 'VA' 行为完全不变。 */
+    if (len >= 2 && data[0] == VS_MAGIC0 && data[1] == VS_MAGIC1) {
+        ai_session_on_rx_audio(data, len);
+        return;
+    }
+
     rx_asm_lock();
 
     if (!s_rx_asm.active) {

@@ -3111,8 +3111,9 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 }
 
             } else if (param->write.handle == voice_rx_handle) {
-                /* 手机->设备: 下行音频(TTS, 44.1k 立体声 PCM)或控制帧 */
-                ESP_LOGI(CONN_TAG, "语音 RX 收到 %d 字节", param->write.len);
+                /* 手机->设备: 下行音频(TTS, 44.1k 立体声 PCM / P1-B 16k VS 帧)或控制帧。
+                 * P1-B 的 VS 帧每 15ms 一包, 逐包 INFO 会刷屏拖慢串口, 故降为 DEBUG。 */
+                ESP_LOGD(CONN_TAG, "语音 RX 收到 %d 字节", param->write.len);
                 /* 快照回调指针避免与 voice_set_rx_callback 竞争(注册期一般在初始化阶段,
                  * 但 voice_capture_set_state_cb 等可能在运行期被调用) */
                 void (*rx_cb)(const uint8_t *, size_t) = s_voice_rx_cb;
