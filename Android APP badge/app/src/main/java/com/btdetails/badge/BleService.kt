@@ -2523,6 +2523,7 @@ class BleService : Service() {
         val data = if (pad == 0) pcm else pcm + ByteArray(pad)
         var offset = 0
         var firstChunk = true
+        var frames = 0
         while (offset < data.size) {
             val chunkLen = min(data.size - offset, maxPcm)
             val chunk = data.copyOfRange(offset, offset + chunkLen)
@@ -2545,8 +2546,10 @@ class BleService : Service() {
                 return
             }
             offset += chunkLen
+            frames++
             delay(2)
         }
+        DiagLog.i(TAG, "语音下行完成: ${data.size}B / $frames 帧 (MTU=$negotiatedMtu)")
     }
 
     /* -------------------- AI 会话下行 (v1.6) --------------------

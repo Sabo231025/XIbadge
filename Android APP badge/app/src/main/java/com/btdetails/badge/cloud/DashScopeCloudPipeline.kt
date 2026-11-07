@@ -51,8 +51,9 @@ import kotlin.coroutines.resumeWithException
 /**
  * 通义 DashScope 云端 AI 管线：ASR(Paraformer) → LLM(千问兼容 SSE) → TTS(CosyVoice WS 流式)
  *
- * 流式结果通过 Flow<CloudAiEvent> 暴露。UI 端 collectLatest 后把 TtsPcmChunk
- * 转推 BleService.sendVoicePcm 播放。
+ * 流式结果通过 Flow<CloudAiEvent> 暴露。UI 端 collect 后把 TtsPcmChunk
+ * 转推 BleService.sendVoicePcm 播放。注意不能用 collectLatest：TTS 帧成簇到达，
+ * 会被取消而静默丢块。
  *
  * V1.1 优化：
  *  - OkHttp timeout：读超时 30s（SSE 长连接通过 Tts/Asr 单次请求更短）

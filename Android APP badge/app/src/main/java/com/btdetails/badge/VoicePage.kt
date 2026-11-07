@@ -71,7 +71,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -119,7 +118,13 @@ fun VoicePageScreen(
     var lastRetry by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     LaunchedEffect(vm, ble) {
-        vm.cloudPipeline.events.collectLatest { ev ->
+        /* 必须用 collect 而非 collectLatest: TTS 音频帧成簇到达(间隔 1~3ms),
+         * collectLatest 会在下一事件到来时取消上一块的 withContext 重采样,
+         * 实测静默丢掉 4/32 块(应发 32 块只收到 28 块)。
+         * 音频要求"每块必写": 顺序 collect 保证正常结束时最后一块也入队。
+         * 打断丢弃由 AI 链路 flushAiTx() 负责, 与本收集器无关;
+         * 离开页面时 LaunchedEffect 取消, 在途重采样随之中止。 */
+        vm.cloudPipeline.events.collect { ev ->
             when (ev) {
                 CloudAiEvent.AsrStarted -> stageHint = "识别中…"
                 is CloudAiEvent.AsrResult -> {
