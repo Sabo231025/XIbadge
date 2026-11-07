@@ -32,7 +32,7 @@
 static const char *TAG = "AISESS";
 
 #define AI_CTRL_Q_LEN   8
-#define AI_VS_Q_LEN     24
+#define AI_VS_Q_LEN     48   /* APP 整段 TTS 以 2~2.5 倍实时灌入, 24 帧(≈0.13s)缓冲太浅, 加到 ≈0.27s */
 
 #define VS_UPLINK_PAYLOAD   320u   /* 10ms @16k mono = 320B, 严格小于 493B 上限 */
 
