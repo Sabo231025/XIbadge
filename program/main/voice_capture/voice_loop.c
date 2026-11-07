@@ -65,6 +65,7 @@ static volatile uint8_t s_level;       /* 0..100, 供 VU/嘴型 */
 static SemaphoreHandle_t s_start_sem;  /* 唤醒采集任务 */
 static SemaphoreHandle_t s_play_done;  /* 回放消费完成 */
 static SemaphoreHandle_t s_ring_mux;
+static SemaphoreHandle_t s_buf_mux;    /* 懒分配缓冲的互斥(采集与下行可能同时首次使用) */
 
 /* 句子缓冲(16k mono, PSRAM) */
 static int16_t *s_sent;
@@ -93,12 +94,17 @@ static const int16_t *s_play_src;
 static size_t   s_play_src_n;
 static bool     s_play_is_dl;          /* 本次回放来自手机下行(TTS) */
 
+/* 下行源格式: 16k 单声道(需重采样) / 44.1k 立体声(直通写环, 旧链路格式) */
+#define VL_DL_MONO16   0
+#define VL_DL_STEREO44 1
+
 /* 下行 TTS 请求槽: 零拷贝, 调用方保证 PCM 在播放结束回调前有效 */
 static SemaphoreHandle_t s_dl_mux;
 static SemaphoreHandle_t s_dl_sem;
 static volatile bool s_dl_busy;
 static const int16_t *s_dl_pcm;
 static size_t   s_dl_frames;
+static uint8_t  s_dl_kind = VL_DL_MONO16;
 
 /* P1-B 回调: 句子交由 BLE 接管 / 下行播放结束(触发 TTS_DONE) */
 static voice_loop_sentence_cb_t s_sentence_cb;
@@ -304,6 +310,27 @@ static void vl_player_task(void *arg)
     }
 }
 
+/* 44.1k 立体声直通写环(旧链路格式, 不重采样); 返回 false 表示被打断 */
+static bool vl_produce_stereo_direct(const int16_t *src, size_t frames)
+{
+    int64_t t0 = esp_timer_get_time();
+    size_t off = 0;
+    while (off < frames) {
+        size_t k = frames - off;
+        if (k > VL_PROD_CHUNK_FRAMES) k = VL_PROD_CHUNK_FRAMES;
+        if (!vl_ring_write(src + off * 2, k)) {
+            ESP_LOGW(TAG, "PLAY 下行立体声灌入被打断 (已灌 %u/%u 帧)",
+                     (unsigned)off, (unsigned)frames);
+            return false;
+        }
+        off += k;
+    }
+    ESP_LOGI(TAG, "PLAY 下行立体声灌入完成: %u 帧(%.0fms) 用时=%lldms",
+             (unsigned)frames, 1000.0 * (double)frames / (double)VL_STEREO_RATE,
+             (long long)((esp_timer_get_time() - t0) / 1000));
+    return true;
+}
+
 /* 下行 TTS 生产任务: 独立于调用者(ai_session worker)同步重采样/等环空间,
  * 这样播放期间 ctrl 消息(尤其 INTERRUPT)仍能被及时处理。 */
 static void vl_dl_producer_task(void *arg)
@@ -314,9 +341,11 @@ static void vl_dl_producer_task(void *arg)
 
         const int16_t *src;
         size_t n;
+        uint8_t kind;
         xSemaphoreTake(s_dl_mux, portMAX_DELAY);
         src = s_dl_pcm;
         n = s_dl_frames;
+        kind = s_dl_kind;
         s_dl_pcm = NULL;
         s_dl_frames = 0;
         xSemaphoreGive(s_dl_mux);
@@ -328,8 +357,13 @@ static void vl_dl_producer_task(void *arg)
             continue;
         }
 
-        ESP_LOGI(TAG, "PLAY 下行 TTS 开始: %u 样本(%.0fms@16k)",
-                 (unsigned)n, 1000.0 * (double)n / (double)VL_MONO_RATE);
+        if (kind == VL_DL_STEREO44) {
+            ESP_LOGI(TAG, "PLAY 下行 TTS 开始: %u 帧(%.0fms@44.1k 立体声, 直通)",
+                     (unsigned)n, 1000.0 * (double)n / (double)VL_STEREO_RATE);
+        } else {
+            ESP_LOGI(TAG, "PLAY 下行 TTS 开始: %u 样本(%.0fms@16k)",
+                     (unsigned)n, 1000.0 * (double)n / (double)VL_MONO_RATE);
+        }
 
         vl_ring_reset();
         while (xSemaphoreTake(s_play_done, 0) == pdTRUE) { }
@@ -342,7 +376,13 @@ static void vl_dl_producer_task(void *arg)
         s_cancel = false;
         s_phase = VL_PHASE_PLAY;
 
-        if (!vl_produce_source(src, n)) {
+        bool produced;
+        if (kind == VL_DL_STEREO44) {
+            produced = vl_produce_stereo_direct(src, n);
+        } else {
+            produced = vl_produce_source(src, n);
+        }
+        if (!produced) {
             ESP_LOGW(TAG, "PLAY 下行灌入被打断, 回放任务按中断收尾");
         }
         s_ring_eof = true;   /* 灌入结束(无论成败), 让消费者能收尾 */
@@ -354,6 +394,7 @@ static void vl_dl_producer_task(void *arg)
 static bool vl_ensure_buffers(void)
 {
     static bool logged;
+    if (s_buf_mux) xSemaphoreTake(s_buf_mux, portMAX_DELAY);
     if (s_sent == NULL) {
         s_sent = heap_caps_malloc((size_t)VL_SENT_MAX_SAMPLES * 2, MALLOC_CAP_SPIRAM);
         s_sent_cap = VL_SENT_MAX_SAMPLES;
@@ -374,6 +415,7 @@ static bool vl_ensure_buffers(void)
                  (void *)s_sent, (void *)s_ring, (void *)s_cap_chunk, (void *)s_prod_stage,
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                  (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
+        if (s_buf_mux) xSemaphoreGive(s_buf_mux);
         return false;
     }
     if (!logged) {
@@ -382,6 +424,7 @@ static bool vl_ensure_buffers(void)
                  (unsigned)(VL_SENT_MAX_SAMPLES * 2 / 1024), VL_SENTENCE_MAX_MS / 1000,
                  (unsigned)(VL_RING_FRAMES * 4 / 1024), (unsigned)(VL_CAP_BYTES / 1024));
     }
+    if (s_buf_mux) xSemaphoreGive(s_buf_mux);
     return true;
 }
 
@@ -651,12 +694,13 @@ esp_err_t voice_loop_init(void)
     if (s_inited) return ESP_OK;
 
     s_ring_mux = xSemaphoreCreateMutex();
+    s_buf_mux = xSemaphoreCreateMutex();
     s_start_sem = xSemaphoreCreateBinary();
     s_play_done = xSemaphoreCreateBinary();
     s_dl_mux = xSemaphoreCreateMutex();
     s_dl_sem = xSemaphoreCreateBinary();
-    if (s_ring_mux == NULL || s_start_sem == NULL || s_play_done == NULL ||
-        s_dl_mux == NULL || s_dl_sem == NULL) {
+    if (s_ring_mux == NULL || s_buf_mux == NULL || s_start_sem == NULL ||
+        s_play_done == NULL || s_dl_mux == NULL || s_dl_sem == NULL) {
         ESP_LOGE(TAG, "回环信号量创建失败");
         return ESP_ERR_NO_MEM;
     }
@@ -737,10 +781,15 @@ void voice_loop_set_play_end_cb(voice_loop_play_end_cb_t cb)
     s_play_end_cb = cb;
 }
 
-esp_err_t voice_loop_play_pcm16(const int16_t *pcm16k, size_t frames)
+static esp_err_t vl_dl_submit(const int16_t *pcm, size_t frames, uint8_t kind)
 {
-    if (!s_inited || pcm16k == NULL || frames < 2) {
+    if (!s_inited || pcm == NULL || frames < 2) {
         return ESP_ERR_INVALID_ARG;
+    }
+    /* 首次下行可能早于任何一次录音(此前缓冲是懒分配的, 会导致 s_prod_stage/s_ring 为 NULL
+     * 而在 vloop_dl 里 StoreProhibited 复位), 这里补上分配 */
+    if (!vl_ensure_buffers()) {
+        return ESP_ERR_NO_MEM;
     }
     xSemaphoreTake(s_dl_mux, portMAX_DELAY);
     if (s_dl_busy) {
@@ -748,11 +797,22 @@ esp_err_t voice_loop_play_pcm16(const int16_t *pcm16k, size_t frames)
         return ESP_ERR_INVALID_STATE;   /* 上一句还在播, 由调用方决定排队或报错 */
     }
     s_dl_busy = true;
-    s_dl_pcm = pcm16k;
+    s_dl_pcm = pcm;
     s_dl_frames = frames;
+    s_dl_kind = kind;
     xSemaphoreGive(s_dl_mux);
     xSemaphoreGive(s_dl_sem);
     return ESP_OK;
+}
+
+esp_err_t voice_loop_play_pcm16(const int16_t *pcm16k, size_t frames)
+{
+    return vl_dl_submit(pcm16k, frames, VL_DL_MONO16);
+}
+
+esp_err_t voice_loop_play_pcm44_stereo(const int16_t *pcm44, size_t frames)
+{
+    return vl_dl_submit(pcm44, frames, VL_DL_STEREO44);
 }
 
 uint8_t voice_loop_get_level(void)

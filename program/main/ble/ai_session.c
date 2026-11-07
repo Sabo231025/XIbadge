@@ -74,9 +74,13 @@ static StaticQueue_t     s_vs_q_ctrl;
 /* ---- VS 下行组句(仅 worker 访问) ---- */
 static int16_t          *s_vs_buf;
 static size_t            s_vs_cap_bytes;
-static size_t            s_vs_frames;      /* 已收 16k 采样数 */
+static size_t            s_vs_frames;      /* 已收采样数(mono=样本, stereo=左右交错样本) */
 static uint16_t          s_vs_expect_seq;
 static bool              s_vs_assembling;
+static bool              s_vs_stereo;      /* 本句格式: false=16k mono(新), true=44.1k stereo(旧) */
+static uint32_t          s_vs_rx_pkts;     /* 本句已收 VS 帧数(对账) */
+static uint32_t          s_vs_rx_bytes;    /* 本句已收 payload 字节数(对账) */
+static volatile uint32_t s_tts_expect_ms;  /* 最近一次提交播放的期望时长(对账) */
 
 static volatile bool     s_vs_reset_req;   /* 断链/会话结束: worker 释放组句缓冲 */
 static volatile bool     s_disconnect_req;
@@ -487,6 +491,12 @@ static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool comple
         return;
     }
 
+    /* 播完即对账(与会话是否仍在无关): 实际播放时长 vs 组句期望时长 */
+    uint32_t expect = s_tts_expect_ms;
+    ESP_LOGI(TAG, "TTS 播放对账: 实际=%ums 期望=%ums 差=%+ldms 播放帧=%u(44.1k)",
+             (unsigned)played_ms, (unsigned)expect,
+             (long)(played_ms - expect), (unsigned)played_frames);
+
     bool send = false;
     uint32_t sid = 0;
     uint16_t turn = 0;
@@ -522,6 +532,16 @@ static void ai_vs_release(void)
     s_vs_frames = 0;
     s_vs_assembling = false;
     s_vs_expect_seq = 0;
+    s_vs_stereo = false;
+    s_vs_rx_pkts = 0;
+    s_vs_rx_bytes = 0;
+}
+
+/* 打断/会话结束: 丢弃队列中本句残留帧 + 释放组句缓冲(仅 worker 调用) */
+static void ai_vs_flush(void)
+{
+    if (s_vs_q) xQueueReset(s_vs_q);
+    ai_vs_release();
 }
 
 /* 按需扩容(PSRAM), 上限 AI_TURN_MAX_BYTES(30s@16k) */
@@ -557,15 +577,28 @@ static bool ai_vs_reserve(size_t need_frames)
 /* 收齐一句后交 voice_loop 播放(零拷贝, 缓冲由播放结束回调释放) */
 static void ai_vs_finish_sentence(void)
 {
-    size_t frames = s_vs_frames;
+    size_t samples = s_vs_frames;
+    bool stereo = s_vs_stereo;
+    uint32_t pkts = s_vs_rx_pkts;
+    uint32_t bytes = s_vs_rx_bytes;
     int16_t *buf = s_vs_buf;
     s_vs_buf = NULL;
     s_vs_cap_bytes = 0;
     s_vs_frames = 0;
     s_vs_assembling = false;
+    s_vs_stereo = false;
+    s_vs_rx_pkts = 0;
+    s_vs_rx_bytes = 0;
 
-    if (frames < 2 || buf == NULL) {
+    size_t play_frames = stereo ? samples / 2 : samples;
+    uint32_t expect_ms = stereo
+        ? (uint32_t)((uint64_t)samples * 1000u / (VOICE_DOWNLINK_SR * 2u))
+        : (uint32_t)((uint64_t)samples * 1000u / VS_SAMPLE_RATE);
+
+    if (play_frames < 2 || buf == NULL) {
         if (buf) free(buf);
+        ESP_LOGW(TAG, "下行 TTS 组句为空: 帧=%lu 字节=%lu, 丢弃",
+                 (unsigned long)pkts, (unsigned long)bytes);
         if (s_tts_end_seen && !s_tts_done_sent) {
             /* 空 TTS: 也回 TTS_DONE(0), 让 APP 不空等 */
             ai_on_play_end(0, 0, true);
@@ -573,10 +606,15 @@ static void ai_vs_finish_sentence(void)
         return;
     }
 
-    ESP_LOGI(TAG, "下行 TTS 组句完成: %u 样本(%.0fms), 提交播放",
-             (unsigned)frames, 1000.0 * (double)frames / (double)VS_SAMPLE_RATE);
+    s_tts_expect_ms = expect_ms;
+    ESP_LOGI(TAG, "下行 TTS 组句完成: 格式=%s 帧=%lu 字节=%lu 样本=%u 期望=%ums, 提交播放",
+             stereo ? "44.1k/2ch(旧)" : "16k/1ch(新)",
+             (unsigned long)pkts, (unsigned long)bytes, (unsigned)samples,
+             (unsigned)expect_ms);
 
-    esp_err_t r = voice_loop_play_pcm16(buf, frames);
+    esp_err_t r = stereo
+        ? voice_loop_play_pcm44_stereo(buf, play_frames)
+        : voice_loop_play_pcm16(buf, samples);
     if (r != ESP_OK) {
         ESP_LOGW(TAG, "下行播放提交失败: %s (播放器忙或未初始化)", esp_err_to_name(r));
         free(buf);
@@ -602,10 +640,22 @@ static void ai_handle_vs(const uint8_t *d, size_t len)
     uint8_t ch = d[13];
     uint8_t codec = d[14];
 
-    if (sr != VS_SAMPLE_RATE || ch != VS_CHANNELS || codec != VS_CODEC_PCM16 ||
-        plen != len - VS_HDR_SIZE || plen > VS_MAX_PAYLOAD || (plen & 1u)) {
+    /* 按头里的 sr/ch 分流: 16k 单声道走新路径; 44.1k 立体声保留旧链路格式。
+     * 两种格式 header 结构相同, 只是后续播放的升采样策略不同。 */
+    bool hdr_16k = (sr == VS_SAMPLE_RATE && ch == VS_CHANNELS);
+    bool hdr_44k = (sr == VOICE_DOWNLINK_SR && ch == VOICE_DOWNLINK_CH);
+    if (codec != VS_CODEC_PCM16 || plen != len - VS_HDR_SIZE ||
+        plen > VS_MAX_PAYLOAD || (plen & 1u) || (!hdr_16k && !hdr_44k)) {
+        ESP_LOGW(TAG, "VS 头非法: sr=%u ch=%u codec=%u plen=%u",
+                 (unsigned)sr, (unsigned)ch, (unsigned)codec, (unsigned)plen);
         ai_send_error(AI_ERR_BAD_FRAME);
         ai_log_drop("VS 头非法");
+        return;
+    }
+    if (hdr_44k && (plen & 3u)) {
+        /* 立体声帧必须 4 字节对齐(2ch × 16bit) */
+        ai_send_error(AI_ERR_BAD_FRAME);
+        ai_log_drop("VS 立体声帧非 4 字节对齐");
         return;
     }
 
@@ -623,9 +673,21 @@ static void ai_handle_vs(const uint8_t *d, size_t len)
         s_vs_frames = 0;
         s_vs_expect_seq = 0;
         s_vs_assembling = true;
+        s_vs_stereo = hdr_44k;
+        s_vs_rx_pkts = 0;
+        s_vs_rx_bytes = 0;
+        ESP_LOGI(TAG, "下行句开始: 格式=%s sid=%lu",
+                 hdr_44k ? "44.1k/2ch(旧)" : "16k/1ch(新)", (unsigned long)sid);
     }
     if (!s_vs_assembling) {
         ai_log_drop("VS 非首帧且无组句上下文");
+        return;
+    }
+    if (hdr_44k != s_vs_stereo) {
+        ESP_LOGW(TAG, "VS 句内 sr/ch 变化(%u/%u), 丢弃本句已收 %u 样本",
+                 (unsigned)sr, (unsigned)ch, (unsigned)s_vs_frames);
+        ai_send_error(AI_ERR_STREAM_LOSS);
+        ai_vs_release();
         return;
     }
     if (seq != s_vs_expect_seq) {
@@ -644,6 +706,8 @@ static void ai_handle_vs(const uint8_t *d, size_t len)
     }
     memcpy(s_vs_buf + s_vs_frames, d + VS_HDR_SIZE, plen);
     s_vs_frames += add;
+    s_vs_rx_pkts++;
+    s_vs_rx_bytes += plen;
     s_vs_expect_seq = (uint16_t)(seq + 1);
 
     if (flags & VS_FLAG_LAST) {
@@ -734,6 +798,7 @@ static void ai_handle_ctrl(const uint8_t *d, size_t len)
         ESP_LOGI(TAG, "INTERRUPT turn=%u reason=%u -> 停止下行播放",
                  (unsigned)turn, reason);
         voice_loop_cancel();
+        ai_vs_flush();      /* 清掉队列里本句未播/未组完的帧, 避免打断后残留 */
         break;
     }
     case AI_CTRL_SESSION_END: {
@@ -750,7 +815,7 @@ static void ai_handle_ctrl(const uint8_t *d, size_t len)
         s_rebegin_req = false;
         s_rebegin_waiting = false;
         voice_loop_cancel();
-        s_vs_reset_req = true;
+        ai_vs_flush();
         break;
     }
     case AI_CTRL_ERROR: {
@@ -854,11 +919,11 @@ static void ai_worker_task(void *arg)
     while (1) {
         if (s_disconnect_req) {
             s_disconnect_req = false;
-            ai_vs_release();
+            ai_vs_flush();
         }
         if (s_vs_reset_req) {
             s_vs_reset_req = false;
-            ai_vs_release();
+            ai_vs_flush();
         }
         /* 断连重连后自动重建会话(仅 AI 页停留期间, 带退避/上限) */
         ai_rebegin_step();

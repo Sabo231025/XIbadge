@@ -64,3 +64,12 @@ void voice_loop_set_play_end_cb(voice_loop_play_end_cb_t cb);
  * @return ESP_OK 已受理；ESP_ERR_INVALID_STATE 播放器忙（上一句未播完）。
  */
 esp_err_t voice_loop_play_pcm16(const int16_t *pcm16k, size_t frames);
+
+/**
+ * @brief 播放手机下行 TTS（44.1k 立体声 PCM16，旧链路格式）。
+ *        与 voice_loop_play_pcm16 共用同一个下行生产任务/环形缓冲/播放任务，
+ *        只做直通写环（不重采样），不新增任务。
+ * @param[in] pcm44  交错立体声 PCM，frames 为 44.1k 立体声帧数（每帧 4 字节）
+ * @return ESP_OK 已受理；ESP_ERR_INVALID_STATE 播放器忙
+ */
+esp_err_t voice_loop_play_pcm44_stereo(const int16_t *pcm44, size_t frames);
