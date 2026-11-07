@@ -2405,11 +2405,12 @@ static esp_err_t adv_start_now(const char *why)
     return r;
 }
 
-/* 断连/广播事件的现场快照: 连接态、AI notify、内部堆 */
-static void adv_diag_dump(const char *where)
+/* 事件现场快照: 连接态、AI notify、内部堆。
+ * connected/ai_notify 由调用方显式传入: 断连路径需要在清理标志前取"断前值"。 */
+static void adv_diag_dump(const char *where, int connected, int ai_notify)
 {
     ESP_LOGI(CONN_TAG, "[诊断] %s: connected=%d ai_notify=%d 内部空闲=%uKB 最大连续=%uKB",
-             where, (int)s_voice_connected, (int)s_ai_state_notify_enabled,
+             where, connected, ai_notify,
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
              (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
 }
@@ -2425,14 +2426,14 @@ static void esp_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
             if (param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
                 ESP_LOGE(CONN_TAG, "Advertising start failed, status %d",
                          param->adv_start_cmpl.status);
-                adv_diag_dump("广播启动失败");
+                adv_diag_dump("广播启动失败", 0, 0);
                 adv_retry_schedule("广播启动完成事件失败");
                 break;
             }
             s_adv_retry_count = 0;       /* 成功即清零, 下次断连重新计数 */
             s_adv_retry_pending = false;
             ESP_LOGI(CONN_TAG, "Advertising start successfully");
-            adv_diag_dump("广播启动成功");
+            adv_diag_dump("广播启动成功", 0, 0);
             break;
         case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
             if (param->adv_stop_cmpl.status != ESP_BT_STATUS_SUCCESS) {
@@ -3505,6 +3506,9 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
         case ESP_GATTS_DISCONNECT_EVT:
             ESP_LOGI(CONN_TAG, "Disconnected, remote "ESP_BD_ADDR_STR", reason 0x%02x",
             ESP_BD_ADDR_HEX(param->disconnect.remote_bda), param->disconnect.reason);
+            /* 断前快照: 连接态/AI notify 是否已订阅, 用于区分"对端掉线"与"设备主动清链" */
+            bool had_conn = s_voice_connected;
+            bool had_ai_notify = s_ai_state_notify_enabled;
             s_voice_connected = false;
             s_bond_done = false;
             s_ai_state_notify_enabled = false;   /* 重连后需 APP 重新订阅 0x0C04 CCC */
@@ -3540,8 +3544,8 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
             media_release_busy();
             /* 清连接句柄(0xFFFF = 无效), 防止断连后残留的 notify 仍按旧 conn_id 发送 */
             conn_id = 0xFFFF;
-            /* 断连现场快照: 连接态/ai_notify/内部堆(定位 status=8 与后续 147 的现场) */
-            adv_diag_dump("断连");
+            /* 断连现场快照: 断前连接态/ai_notify/内部堆(定位 status=8 与后续 147 的现场) */
+            adv_diag_dump("断连(断前快照)", (int)had_conn, (int)had_ai_notify);
             adv_start_now("断连后恢复");
             break;
         case ESP_GATTS_MTU_EVT:
