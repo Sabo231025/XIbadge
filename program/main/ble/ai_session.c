@@ -96,6 +96,25 @@ static volatile bool     s_disconnect_req;
 static volatile uint32_t s_drop;
 static void (*s_state_cb)(uint16_t turn, uint8_t phase, uint8_t code) = NULL;
 
+/* ---- 非会话 VS 下行(APP 文本朗读)的空口提速恢复 ----
+ * 文本朗读与 AI 对话同为 16k 单声道 32KB/s, 逐帧写 → 1 帧/连接间隔,
+ * 22.5ms 只有 21.9KB/s。首帧时请求 7.5~11.25ms, 末帧后 2s 无新句则恢复
+ * 15~30ms, 避免空闲常驻短间隔抬功耗。 */
+#define AI_OFFLINE_LINK_HOLD_MS  2000
+static esp_timer_handle_t s_offline_link_timer;
+
+static void ai_offline_link_restore(void *arg)
+{
+    (void)arg;
+    bool active;
+    portENTER_CRITICAL(&s_mux);
+    active = s_active;
+    portEXIT_CRITICAL(&s_mux);
+    if (!active) {
+        ble_request_ai_link_params(false);
+    }
+}
+
 /* ---- 断连重连后自动重建会话(仅 AI 页停留期间) ----
  * 触发: ble 在 APP 重新订阅 0x0C04 CCC 时回调 ai_on_ble_ready(服务发现+MTU 已就绪)。
  * 执行: worker 里带退避/上限地重发 SESSION_BEGIN; 不新增任务, 不占 BTC_TASK 栈。 */
@@ -276,6 +295,7 @@ esp_err_t ai_session_begin(uint32_t session_id, uint8_t mode, uint8_t ver)
     ESP_LOGI(TAG, "SESSION_BEGIN sid=%lu mode=%u ver=%u -> %s",
              (unsigned long)session_id, mode, ver, esp_err_to_name(r));
     /* 会话期把连接间隔压到 7.5~11.25ms: 手机侧 1 帧/连接事件, 22.5ms 只有 21.9KB/s */
+    if (s_offline_link_timer) esp_timer_stop(s_offline_link_timer);
     if (r == ESP_OK) ble_request_ai_link_params(true);
     return r;
 }
@@ -678,10 +698,19 @@ static void ai_handle_vs(const uint8_t *d, size_t len)
     portENTER_CRITICAL(&s_mux);
     active = s_active;
     portEXIT_CRITICAL(&s_mux);
-    if (!active) return;   /* 会话外: 静默丢弃(不回 ERROR) */
-    if (sid != s_sid) {
-        ai_log_drop("VS session_id 不匹配");
-        return;
+    if (active) {
+        if (sid != s_sid) {
+            ai_log_drop("VS session_id 不匹配");
+            return;
+        }
+    } else {
+        /* 非 AI 会话下行(APP 文本朗读): 契约同为 16k 单声道, 不校验 session_id。
+         * 旧 44.1k 'VA' 链路仍在 voice_capture 内按 magic 分流, 互不影响。
+         * 文本朗读同样需要 32KB/s, 首帧提速空口, 末帧后延时恢复。 */
+        if (flags & VS_FLAG_FIRST) {
+            if (s_offline_link_timer) esp_timer_stop(s_offline_link_timer);
+            ble_request_ai_link_params(true);
+        }
     }
 
     if (flags & VS_FLAG_FIRST) {
@@ -728,6 +757,12 @@ static void ai_handle_vs(const uint8_t *d, size_t len)
 
     if (flags & VS_FLAG_LAST) {
         ai_vs_finish_sentence();
+        if (!active && s_offline_link_timer) {
+            /* 非会话: 本段结束后 2s 无新句则恢复连接间隔(纯朗读场景) */
+            esp_timer_stop(s_offline_link_timer);
+            esp_timer_start_once(s_offline_link_timer,
+                                 (uint64_t)AI_OFFLINE_LINK_HOLD_MS * 1000);
+        }
     }
 }
 
@@ -1056,6 +1091,7 @@ void ai_session_on_disconnect(void)
 
     /* 组句缓冲只能在 worker 释放, 这里只置标志(不阻塞 BTC_TASK) */
     s_disconnect_req = true;
+    if (s_offline_link_timer) esp_timer_stop(s_offline_link_timer);
     if (s_wake) xSemaphoreGive(s_wake);
     if (wanted) {
         ESP_LOGW(TAG, "断连: 会话失效, 等 APP 重新订阅 0x0C04 后自动重建");
@@ -1092,6 +1128,17 @@ esp_err_t ai_session_init(void)
     if (s_wake == NULL || s_ctrl_q == NULL || s_vs_q == NULL) {
         ESP_LOGE(TAG, "队列/信号量创建失败");
         return ESP_ERR_NO_MEM;
+    }
+
+    /* 非会话朗读的空口提速恢复定时器(失败只影响恢复时机, 不影响放行) */
+    static const esp_timer_create_args_t link_targs = {
+        .callback = &ai_offline_link_restore,
+        .name = "ai_vs_link",
+    };
+    esp_err_t tr = esp_timer_create(&link_targs, &s_offline_link_timer);
+    if (tr != ESP_OK) {
+        s_offline_link_timer = NULL;
+        ESP_LOGW(TAG, "空口提速恢复定时器创建失败: %s", esp_err_to_name(tr));
     }
 
     BaseType_t r = xTaskCreate(ai_worker_task, "ai_sess", 4096, NULL, 5, NULL);
