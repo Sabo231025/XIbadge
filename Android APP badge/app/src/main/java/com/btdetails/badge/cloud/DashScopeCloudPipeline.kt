@@ -26,9 +26,12 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -301,19 +304,22 @@ class DashScopeCloudPipeline : CloudAiPipeline {
     ): AsrOut = withContext(Dispatchers.IO) {
         try {
             val b64 = android.util.Base64.encodeToString(pcm, android.util.Base64.NO_WRAP)
-            val bodyObj = mapOf(
-                "model" to model,
-                "input" to mapOf(
-                    "audio_sample_rate" to sampleRate,
-                    "audio_format" to "pcm",
-                    "audio_channels" to channels,
-                    "audio_data" to b64
-                ),
-                "parameters" to mapOf(
-                    "start_time_sampling" to "true"
-                )
-            )
-            val body = JSON_STRICT.encodeToString(bodyObj).toRequestBody(MEDIA_JSON)
+            /* 必须用 buildJsonObject 构造请求体：mapOf 混入 Int/String 时会被推断成
+             * Map<String, Any>，kotlinx 没有 Any 的序列化器 → 抛 SerializationException
+             * （音频路径 ASR 曾因此 100% 失败，设备侧只看到 AI_ERR_ASR_FAIL=2）。 */
+            val bodyObj = buildJsonObject {
+                put("model", model)
+                putJsonObject("input") {
+                    put("audio_sample_rate", sampleRate)
+                    put("audio_format", "pcm")
+                    put("audio_channels", channels)
+                    put("audio_data", b64)
+                }
+                putJsonObject("parameters") {
+                    put("start_time_sampling", "true")
+                }
+            }
+            val body = bodyObj.toString().toRequestBody(MEDIA_JSON)
             val req = Request.Builder()
                 .url("$DASHSCOPE/api/v1/services/audio/asr/paraformer-realtime-v2/recognition")
                 .addHeader("Authorization", "Bearer $apiKey")
