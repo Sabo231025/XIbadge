@@ -2454,13 +2454,13 @@ static void esp_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
             if (s_ai_fast_link && param->update_conn_params.status == 0 &&
                 param->update_conn_params.conn_int > 0) {
                 if (param->update_conn_params.conn_int > 9) {
-                    ESP_LOGW(CONN_TAG, "AI 加速未生效: 协商 conn_int=%d(%.2fms), 空口上限约 %uKB/s",
+                    ESP_LOGW(CONN_TAG, "AI 加速未生效: 协商 conn_int=%d(%.2fms), 空口上限约 %uB/s",
                              param->update_conn_params.conn_int,
                              param->update_conn_params.conn_int * 1.25,
                              (unsigned)((uint64_t)VS_MAX_PAYLOAD * 1000u /
                                         (uint32_t)(param->update_conn_params.conn_int * 5 / 4)));
                 } else {
-                    ESP_LOGI(CONN_TAG, "AI 加速已生效: conn_int=%d(%.2fms), 空口上限约 %uKB/s",
+                    ESP_LOGI(CONN_TAG, "AI 加速已生效: conn_int=%d(%.2fms), 空口上限约 %uB/s",
                              param->update_conn_params.conn_int,
                              param->update_conn_params.conn_int * 1.25,
                              (unsigned)((uint64_t)VS_MAX_PAYLOAD * 1000u /

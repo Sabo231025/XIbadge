@@ -90,6 +90,14 @@ static uint32_t s_rx_win_frames;
 static uint32_t s_rx_win_bytes;
 static uint32_t s_rx_gap_max_us;
 static uint32_t s_rx_qfull;
+/* 窗口结果的快照 + 待打印标志: 打印由 worker 执行, 不能在 BTC_TASK(3KB 栈)里 printf */
+static volatile bool     s_rx_log_pending;
+static volatile uint32_t s_rx_snap_ms;
+static volatile uint32_t s_rx_snap_fps;
+static volatile uint32_t s_rx_snap_bps;
+static volatile uint32_t s_rx_snap_gap_avg;
+static volatile uint32_t s_rx_snap_gap_max;
+static volatile uint32_t s_rx_snap_qfull;
 
 static volatile bool     s_vs_reset_req;   /* 断链/会话结束: worker 释放组句缓冲 */
 static volatile bool     s_disconnect_req;
@@ -963,6 +971,8 @@ static void ai_on_ble_ready(void)
 
 /* ---------------- worker / 入队接口 ---------------- */
 
+static void ai_rx_stats_log(void);   /* 定义在文件后半, worker 循环首行调用 */
+
 static void ai_worker_task(void *arg)
 {
     (void)arg;
@@ -970,6 +980,7 @@ static void ai_worker_task(void *arg)
     ai_vs_item_t v;
 
     while (1) {
+        ai_rx_stats_log();   /* 空口实测快照打印(BTC 里只记账, 见 ai_rx_stats) */
         if (s_disconnect_req) {
             s_disconnect_req = false;
             ai_vs_flush();
@@ -1013,7 +1024,8 @@ void ai_session_on_ctrl(const uint8_t *data, size_t len)
 
 /* 每秒汇总一次空口下行实测值: 帧/s、B/s、平均/最大帧间隔、队列满丢弃数。
  * 16k/1ch PCM16 的稳态需求是 32000 B/s(约 65 帧/s @493B)。
- * 只在 BTC_TASK 里调用, 仅做整数统计, 不引入浮点/阻塞。 */
+ * 本函数运行在 BTC_TASK(3072B 栈)内: 只做整数记账并把结果存快照,
+ * 格式化打印交给 worker —— 在 BTC 里 printf 会栈溢出(实测已触发 panic)。 */
 static void ai_rx_stats(size_t len)
 {
     int64_t now = esp_timer_get_time();
@@ -1038,17 +1050,43 @@ static void ai_rx_stats(size_t len)
     if (win_us < 1000000) return;
 
     uint32_t win_ms = (uint32_t)(win_us / 1000);
-    uint32_t avg_gap_ms = s_rx_win_frames ? (win_ms / s_rx_win_frames) : 0;
-    ESP_LOGI(TAG, "VS 空口实测: %lu 帧/s %lu B/s(需求 32000B/s) 平均间隔=%lums 最大间隔=%lums 队列满=%lu",
-             (unsigned long)((uint64_t)s_rx_win_frames * 1000u / win_ms),
-             (unsigned long)((uint64_t)s_rx_win_bytes * 1000u / win_ms),
-             (unsigned long)avg_gap_ms, (unsigned long)(s_rx_gap_max_us / 1000),
-             (unsigned long)s_rx_qfull);
+    portENTER_CRITICAL(&s_mux);
+    s_rx_snap_ms = win_ms;
+    s_rx_snap_fps = (uint32_t)((uint64_t)s_rx_win_frames * 1000u / win_ms);
+    s_rx_snap_bps = (uint32_t)((uint64_t)s_rx_win_bytes * 1000u / win_ms);
+    s_rx_snap_gap_avg = s_rx_win_frames ? (win_ms / s_rx_win_frames) : 0;
+    s_rx_snap_gap_max = s_rx_gap_max_us / 1000;
+    s_rx_snap_qfull = s_rx_qfull;
+    s_rx_log_pending = true;
+    portEXIT_CRITICAL(&s_mux);
     s_rx_win_t0 = now;
     s_rx_win_frames = 0;
     s_rx_win_bytes = 0;
     s_rx_gap_max_us = 0;
     s_rx_qfull = 0;
+}
+
+/* worker 内打印空口实测快照(BTC 里只记账) */
+static void ai_rx_stats_log(void)
+{
+    uint32_t ms, fps, bps, gap_avg, gap_max, qfull;
+    if (!s_rx_log_pending) return;
+    portENTER_CRITICAL(&s_mux);
+    if (!s_rx_log_pending) {
+        portEXIT_CRITICAL(&s_mux);
+        return;
+    }
+    s_rx_log_pending = false;
+    ms = s_rx_snap_ms;
+    fps = s_rx_snap_fps;
+    bps = s_rx_snap_bps;
+    gap_avg = s_rx_snap_gap_avg;
+    gap_max = s_rx_snap_gap_max;
+    qfull = s_rx_snap_qfull;
+    portEXIT_CRITICAL(&s_mux);
+    ESP_LOGI(TAG, "VS 空口实测: %lu 帧/s %lu B/s(需求 32000B/s) 窗口=%lums 平均间隔=%lums 最大间隔=%lums 队列满=%lu",
+             (unsigned long)fps, (unsigned long)bps, (unsigned long)ms,
+             (unsigned long)gap_avg, (unsigned long)gap_max, (unsigned long)qfull);
 }
 
 void ai_session_on_rx_audio(const uint8_t *data, size_t len)
