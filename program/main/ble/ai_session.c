@@ -593,12 +593,8 @@ static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool comple
         return;
     }
 
-    /* 播完即对账(与会话是否仍在无关): 实际播放时长 vs 组句期望时长 */
-    ESP_LOGI(TAG, "TTS 播放对账: 实际=%ums 期望=%ums 差=%+ldms 播放帧=%u(44.1k)",
-             (unsigned)played_ms, (unsigned)expect,
-             (long)(played_ms - expect), (unsigned)played_frames);
-
-    /* 上一句播完时若还有待播句, 立即接续, 不经过 worker 往返 */
+    /* 先接续再打日志: UART 一行要 5~10ms, 期间 worker 可能抢先提交新句占住播放器,
+     * 使这里的接续返回 INVALID_STATE 而丢句(实测每轮 5~6 次)。 */
     if (have_next) {
         esp_err_t r = next.stereo
             ? voice_loop_play_pcm44_stereo(next.buf, next.play_frames)
@@ -608,12 +604,20 @@ static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool comple
             s_play_buf = next.buf;
             s_speaking = true;
             portEXIT_CRITICAL(&s_mux);
+            ESP_LOGI(TAG, "TTS 播放对账: 实际=%ums 期望=%ums 差=%+ldms 播放帧=%u(44.1k)",
+                     (unsigned)played_ms, (unsigned)expect,
+                     (long)(played_ms - expect), (unsigned)played_frames);
             ESP_LOGI(TAG, "下行播放衔接: 已接续下一句, 剩余待播=%u", (unsigned)qdepth);
             return;
         }
         ESP_LOGW(TAG, "下行接续提交失败: %s, 丢弃该句", esp_err_to_name(r));
         free(next.buf);
     }
+
+    /* 播完即对账(与会话是否仍在无关): 实际播放时长 vs 组句期望时长 */
+    ESP_LOGI(TAG, "TTS 播放对账: 实际=%ums 期望=%ums 差=%+ldms 播放帧=%u(44.1k)",
+             (unsigned)played_ms, (unsigned)expect,
+             (long)(played_ms - expect), (unsigned)played_frames);
 
     bool send = false;
     uint32_t sid = 0;
