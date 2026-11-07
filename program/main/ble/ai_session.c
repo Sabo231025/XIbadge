@@ -1,0 +1,818 @@
+/*
+ * P1-B: AI 对话会话设备侧协议实现（协议真源 v1.6）
+ *
+ * 通道:
+ *   0x0C03 ai_ctrl  APP->设备, Write 有响应 (信封 [type 1B][len 1B][payload])
+ *   0x0C04 ai_state 设备->APP, Notify      (信封同上, 会话外一律不发)
+ *   0x0C02           下行: 'VS' 新链路 / 'VA' 旧链路(voice_capture 分流)
+ *   0x0C01           上行: 'VS' 流式语音
+ *
+ * 线程模型(硬约束: BTC_TASK 栈约 4KB):
+ *   on_ctrl / on_rx_audio 只做结构校验 + 深拷贝入队, 绝不做组句/播放/重采样;
+ *   解析、VS 组句、下行播放、上行分包全部在本模块 worker(4KB 栈)内完成。
+ *   上行分包在 voice_loop 采集任务里执行(由句子回调进入), 按 10ms/320B 限速。
+ */
+#include "ai_session.h"
+
+#include "ble.h"
+#include "ble_protocol.h"
+#include "voice_loop.h"
+
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
+#include <string.h>
+
+static const char *TAG = "AISESS";
+
+#define AI_CTRL_Q_LEN   8
+#define AI_VS_Q_LEN     24
+
+#define VS_UPLINK_PAYLOAD   320u   /* 10ms @16k mono = 320B, 严格小于 493B 上限 */
+
+typedef struct {
+    uint16_t len;
+    uint8_t  data[AI_MSG_HDR_SIZE + AI_PAYLOAD_MAX];
+} ai_ctrl_item_t;
+
+typedef struct {
+    uint16_t len;
+    uint8_t  data[VS_HDR_SIZE + VS_MAX_PAYLOAD];
+} ai_vs_item_t;
+
+/* ---- 状态(跨线程访问用 s_mux 保护) ---- */
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool     s_active;        /* 本地会话已开启 */
+static volatile bool     s_acked;         /* 收到 SESSION_ACK(ok=0) */
+static uint32_t          s_sid;
+static uint8_t           s_mode;
+static uint8_t           s_ver;
+static uint16_t          s_turn;          /* 当前 speech turn_id */
+static volatile bool     s_speech_open;   /* 本句已发 SPEECH_START */
+static volatile bool     s_speaking;      /* 下行 TTS 正在播 */
+static volatile bool     s_tts_done_sent;
+static volatile bool     s_tts_end_seen;
+static int16_t          *s_play_buf;      /* 正在播的下行 PCM(播放结束回调负责释放) */
+
+/* ---- 队列/任务 ---- */
+static QueueHandle_t     s_ctrl_q;
+static QueueHandle_t     s_vs_q;
+static SemaphoreHandle_t s_wake;
+static bool              s_inited;
+/* 队列存储放 PSRAM(24*509B + 8*240B ≈ 14KB), 不占内部 RAM(BT/LVGL 更缺内部堆) */
+static uint8_t          *s_ctrl_q_store;
+static uint8_t          *s_vs_q_store;
+static StaticQueue_t     s_ctrl_q_ctrl;
+static StaticQueue_t     s_vs_q_ctrl;
+
+/* ---- VS 下行组句(仅 worker 访问) ---- */
+static int16_t          *s_vs_buf;
+static size_t            s_vs_cap_bytes;
+static size_t            s_vs_frames;      /* 已收 16k 采样数 */
+static uint16_t          s_vs_expect_seq;
+static bool              s_vs_assembling;
+
+static volatile bool     s_vs_reset_req;   /* 断链/会话结束: worker 释放组句缓冲 */
+static volatile bool     s_disconnect_req;
+static volatile uint32_t s_drop;
+
+/* ---------------- 基础工具 ---------------- */
+
+static void ai_log_drop(const char *what)
+{
+    s_drop++;
+    if (s_drop == 1 || (s_drop % 50) == 0) {
+        ESP_LOGW(TAG, "%s 丢弃 (累计 %u)", what, (unsigned)s_drop);
+    }
+}
+
+static uint16_t ai_rd16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t ai_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void ai_wr16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void ai_wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+/* 会话内发送 0x0C04; 会话外直接拒绝(协议判据: 会话外一律不发) */
+static esp_err_t ai_send_state(uint8_t type, const uint8_t *payload, uint8_t plen)
+{
+    bool active;
+    portENTER_CRITICAL(&s_mux);
+    active = s_active;
+    portEXIT_CRITICAL(&s_mux);
+    if (!active) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint8_t msg[AI_MSG_HDR_SIZE + AI_PAYLOAD_MAX];
+    msg[0] = type;
+    msg[1] = plen;
+    if (plen && payload) {
+        memcpy(msg + AI_MSG_HDR_SIZE, payload, plen);
+    }
+    esp_err_t r = ble_ai_state_notify(msg, (size_t)AI_MSG_HDR_SIZE + plen);
+    if (r != ESP_OK && r != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "ai_state 0x%02X 发送失败: %s", type, esp_err_to_name(r));
+    }
+    return r;
+}
+
+static void ai_send_error(uint8_t code)
+{
+    uint8_t p[5];
+    portENTER_CRITICAL(&s_mux);
+    ai_wr32(p, s_sid);
+    portEXIT_CRITICAL(&s_mux);
+    p[4] = code;
+    ai_send_state(AI_STATE_ERROR, p, 5);
+}
+
+/* 当前 turn 已开启则复用, 未开启则分配新 turn 并发 SPEECH_START */
+static uint16_t ai_begin_speech_turn(void)
+{
+    uint16_t turn = 0;
+    bool active, acked, open;
+    uint32_t sid;
+
+    portENTER_CRITICAL(&s_mux);
+    active = s_active;
+    acked = s_acked;
+    open = s_speech_open;
+    sid = s_sid;
+    if (active && acked && !open) {
+        s_turn = (uint16_t)((s_turn + 1) & 0xFFFF);
+        if (s_turn == 0) s_turn = 1;
+        s_speech_open = true;
+        s_tts_done_sent = false;
+        s_tts_end_seen = false;
+        turn = s_turn;
+    } else if (active && acked && open) {
+        turn = s_turn;
+    }
+    portEXIT_CRITICAL(&s_mux);
+
+    if (turn == 0) return 0;
+
+    if (!open) {
+        uint8_t p[6];
+        ai_wr32(p, sid);
+        ai_wr16(p + 4, turn);
+        if (ai_send_state(AI_STATE_SPEECH_START, p, 6) != ESP_OK) {
+            portENTER_CRITICAL(&s_mux);
+            s_speech_open = false;
+            portEXIT_CRITICAL(&s_mux);
+            return 0;
+        }
+        ESP_LOGI(TAG, "SPEECH_START turn=%u", (unsigned)turn);
+    }
+    return turn;
+}
+
+/* ---------------- 会话生命周期(UI 调用) ---------------- */
+
+esp_err_t ai_session_begin(uint32_t session_id, uint8_t mode, uint8_t ver)
+{
+    if (!s_inited) return ESP_ERR_INVALID_STATE;
+
+    portENTER_CRITICAL(&s_mux);
+    s_sid = session_id;
+    s_mode = mode;
+    s_ver = ver;
+    s_active = true;
+    s_acked = false;
+    s_speech_open = false;
+    s_speaking = false;
+    s_turn = 0;
+    s_tts_done_sent = false;
+    s_tts_end_seen = false;
+    portEXIT_CRITICAL(&s_mux);
+
+    s_vs_reset_req = true;      /* 清掉上一会话残留组句 */
+    xSemaphoreGive(s_wake);
+
+    uint8_t p[6];
+    ai_wr32(p, session_id);
+    p[4] = mode;
+    p[5] = ver;
+    esp_err_t r = ai_send_state(AI_STATE_SESSION_BEGIN, p, 6);
+    ESP_LOGI(TAG, "SESSION_BEGIN sid=%lu mode=%u ver=%u -> %s",
+             (unsigned long)session_id, mode, ver, esp_err_to_name(r));
+    return r;
+}
+
+esp_err_t ai_session_end(uint8_t reason)
+{
+    bool active;
+    uint32_t sid;
+    portENTER_CRITICAL(&s_mux);
+    active = s_active;
+    sid = s_sid;
+    portEXIT_CRITICAL(&s_mux);
+    if (!active) return ESP_OK;   /* 会话外不发 */
+
+    uint8_t p[5];
+    ai_wr32(p, sid);
+    p[4] = reason;
+    ai_send_state(AI_STATE_SESSION_END, p, 5);
+    ESP_LOGI(TAG, "SESSION_END sid=%lu reason=%u", (unsigned long)sid, reason);
+
+    portENTER_CRITICAL(&s_mux);
+    s_active = false;
+    s_acked = false;
+    s_speech_open = false;
+    s_speaking = false;
+    portEXIT_CRITICAL(&s_mux);
+
+    voice_loop_cancel();
+    s_vs_reset_req = true;
+    xSemaphoreGive(s_wake);
+    return ESP_OK;
+}
+
+esp_err_t ai_session_mode_changed(uint8_t mode)
+{
+    bool active;
+    uint32_t sid;
+    portENTER_CRITICAL(&s_mux);
+    active = s_active;
+    s_mode = mode;
+    sid = s_sid;
+    portEXIT_CRITICAL(&s_mux);
+    if (!active) return ESP_ERR_INVALID_STATE;
+
+    uint8_t p[5];
+    ai_wr32(p, sid);
+    p[4] = mode;
+    esp_err_t r = ai_send_state(AI_STATE_MODE_CHANGED, p, 5);
+    ESP_LOGI(TAG, "MODE_CHANGED mode=%u -> %s", mode, esp_err_to_name(r));
+    return r;
+}
+
+esp_err_t ai_session_speak_start(void)
+{
+    uint16_t turn = ai_begin_speech_turn();
+    return turn ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
+esp_err_t ai_session_barge_in(void)
+{
+    bool active, acked, speaking;
+    uint32_t sid;
+    uint16_t turn;
+
+    portENTER_CRITICAL(&s_mux);
+    active = s_active;
+    acked = s_acked;
+    speaking = s_speaking;
+    sid = s_sid;
+    turn = s_turn;
+    portEXIT_CRITICAL(&s_mux);
+
+    if (!active || !acked) return ESP_ERR_INVALID_STATE;
+    if (!speaking) return ESP_ERR_INVALID_STATE;
+
+    uint8_t p[7];
+    ai_wr32(p, sid);
+    ai_wr16(p + 4, turn);
+    p[6] = AI_BARGE_KEY;
+    esp_err_t r = ai_send_state(AI_STATE_BARGE_IN, p, 7);
+    ESP_LOGI(TAG, "BARGE_IN turn=%u trigger=key -> %s", (unsigned)turn, esp_err_to_name(r));
+
+    voice_loop_cancel();   /* 打断本地 TTS 播放, 播放结束回调会释放缓冲 */
+    return r;
+}
+
+bool ai_session_active(void)
+{
+    return s_active;
+}
+
+bool ai_session_ready(void)
+{
+    return s_active && s_acked;
+}
+
+/* ---------------- VS 上行(voice_loop 采集任务上下文) ---------------- */
+
+bool ai_session_take_sentence(const int16_t *pcm, size_t frames)
+{
+    if (pcm == NULL || frames < 2) return false;
+
+    bool active, acked;
+    portENTER_CRITICAL(&s_mux);
+    active = s_active;
+    acked = s_acked;
+    portEXIT_CRITICAL(&s_mux);
+    if (!active || !acked) return false;   /* 未就绪: 走 P1-A 本地回环 */
+
+    uint16_t mtu = ble_get_conn_mtu();
+    size_t payload = VS_UPLINK_PAYLOAD;
+    if (mtu < 100) {
+        ESP_LOGW(TAG, "上行放弃: ATT MTU=%u 过小(需 >=100)", mtu);
+        ai_send_error(AI_ERR_UNSUPPORTED);
+        return false;
+    }
+    size_t room = (size_t)mtu - 3u - (size_t)VS_HDR_SIZE;
+    if (payload > room) payload = room;
+    payload &= ~(size_t)1;                 /* 16-bit 采样, 保证偶数字节 */
+    if (payload < 2) payload = 2;
+
+    uint16_t turn = ai_begin_speech_turn();
+    if (turn == 0) return false;
+
+    uint32_t sid;
+    portENTER_CRITICAL(&s_mux);
+    sid = s_sid;
+    portEXIT_CRITICAL(&s_mux);
+
+    uint8_t frame[VS_HDR_SIZE + VS_UPLINK_PAYLOAD];
+    size_t per = payload / 2;              /* 每帧采样数 */
+    size_t off = 0;
+    uint16_t seq = 0;
+    size_t sent_samples = 0;
+    bool ok = true;
+
+    ESP_LOGI(TAG, "VS 上行开始: %u 样本(%.0fms) mtu=%u 每帧=%u 字节",
+             (unsigned)frames, 1000.0 * (double)frames / (double)VS_SAMPLE_RATE,
+             mtu, (unsigned)payload);
+
+    while (off < frames) {
+        size_t n = frames - off;
+        if (n > per) n = per;
+        bool first = (seq == 0);
+        bool last = (off + n >= frames);
+
+        frame[0] = VS_MAGIC0;
+        frame[1] = VS_MAGIC1;
+        ai_wr32(frame + 2, sid);
+        ai_wr16(frame + 6, seq);
+        frame[8] = (uint8_t)((first ? VS_FLAG_FIRST : 0) | (last ? VS_FLAG_LAST : 0));
+        ai_wr16(frame + 9, (uint16_t)(n * 2));
+        ai_wr16(frame + 11, (uint16_t)VS_SAMPLE_RATE);
+        frame[13] = (uint8_t)VS_CHANNELS;
+        frame[14] = (uint8_t)VS_CODEC_PCM16;
+        frame[15] = 0;
+        memcpy(frame + VS_HDR_SIZE, pcm + off, n * 2);
+
+        esp_err_t r = ble_voice_vs_notify(frame, VS_HDR_SIZE + n * 2);
+        if (r != ESP_OK) {
+            ESP_LOGW(TAG, "VS 上行第 %u 帧失败: %s (已发 %u 样本)",
+                     (unsigned)seq, esp_err_to_name(r), (unsigned)sent_samples);
+            ok = false;
+            break;
+        }
+        off += n;
+        sent_samples += n;
+        seq++;
+        vTaskDelay(pdMS_TO_TICKS(10));     /* 10ms 一帧, 与实时速率一致 */
+    }
+
+    if (ok) {
+        ESP_LOGI(TAG, "VS 上行完成: %u 帧 / %u 样本", (unsigned)seq, (unsigned)sent_samples);
+    }
+
+    /* SPEECH_END.frames 为"本句上行 VS 帧数"(APP 侧用已收帧数做核对), 非采样数 */
+    uint16_t dur_ms = (uint16_t)((uint64_t)sent_samples * 1000u / VS_SAMPLE_RATE);
+    uint8_t p[11];
+    ai_wr32(p, sid);
+    ai_wr16(p + 4, turn);
+    ai_wr16(p + 6, seq);
+    ai_wr16(p + 8, dur_ms);
+    p[10] = ok ? AI_SPEECH_END_PTT_RELEASE : AI_SPEECH_END_ABORTED;
+    ai_send_state(AI_STATE_SPEECH_END, p, 11);
+
+    portENTER_CRITICAL(&s_mux);
+    s_speech_open = false;
+    portEXIT_CRITICAL(&s_mux);
+
+    if (!ok) ai_send_error(AI_ERR_STREAM_LOSS);
+    return true;   /* 已接管: 即使中途失败也不再本地回放, 避免与 APP 重复 */
+}
+
+/* ---------------- 下行播放结束(voice_loop 播放任务上下文) ---------------- */
+
+static void ai_on_play_end(size_t played_frames, uint32_t played_ms, bool completed)
+{
+    int16_t *buf;
+    portENTER_CRITICAL(&s_mux);
+    buf = s_play_buf;
+    s_play_buf = NULL;
+    s_speaking = false;
+    portEXIT_CRITICAL(&s_mux);
+    if (buf) free(buf);
+
+    if (!completed) {
+        ESP_LOGW(TAG, "下行 TTS 被打断, 不回 TTS_DONE");
+        return;
+    }
+
+    bool send = false;
+    uint32_t sid = 0;
+    uint16_t turn = 0;
+    portENTER_CRITICAL(&s_mux);
+    if (s_active && !s_tts_done_sent) {
+        s_tts_done_sent = true;
+        send = true;
+        sid = s_sid;
+        turn = s_turn;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (!send) return;
+
+    if (played_ms > 0xFFFF) played_ms = 0xFFFF;
+    uint8_t p[8];
+    ai_wr32(p, sid);
+    ai_wr16(p + 4, turn);
+    ai_wr16(p + 6, (uint16_t)played_ms);
+    ai_send_state(AI_STATE_TTS_DONE, p, 8);
+    ESP_LOGI(TAG, "TTS_DONE turn=%u played=%ums frames=%u",
+             (unsigned)turn, (unsigned)played_ms, (unsigned)played_frames);
+}
+
+/* ---------------- VS 下行组句(worker) ---------------- */
+
+static void ai_vs_release(void)
+{
+    if (s_vs_buf) {
+        free(s_vs_buf);
+        s_vs_buf = NULL;
+    }
+    s_vs_cap_bytes = 0;
+    s_vs_frames = 0;
+    s_vs_assembling = false;
+    s_vs_expect_seq = 0;
+}
+
+/* 按需扩容(PSRAM), 上限 AI_TURN_MAX_BYTES(30s@16k) */
+static bool ai_vs_reserve(size_t need_frames)
+{
+    size_t need_bytes = need_frames * 2;
+    if (need_bytes <= s_vs_cap_bytes) return true;
+    if (need_bytes > (size_t)AI_TURN_MAX_BYTES) {
+        ESP_LOGW(TAG, "单句超过 %dKB 上限, 丢弃", AI_TURN_MAX_BYTES / 1024);
+        return false;
+    }
+    size_t cap = s_vs_cap_bytes ? s_vs_cap_bytes : (64u * 1024u);
+    while (cap < need_bytes) cap *= 2;
+    if (cap > (size_t)AI_TURN_MAX_BYTES) cap = AI_TURN_MAX_BYTES;
+
+    int16_t *nb = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (nb == NULL) nb = malloc(cap);
+    if (nb == NULL) {
+        ESP_LOGE(TAG, "下行组句扩容失败: 需 %uKB (PSRAM 空闲=%uKB)",
+                 (unsigned)(cap / 1024),
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+        return false;
+    }
+    if (s_vs_buf) {
+        memcpy(nb, s_vs_buf, s_vs_frames * 2);
+        free(s_vs_buf);
+    }
+    s_vs_buf = nb;
+    s_vs_cap_bytes = cap;
+    return true;
+}
+
+/* 收齐一句后交 voice_loop 播放(零拷贝, 缓冲由播放结束回调释放) */
+static void ai_vs_finish_sentence(void)
+{
+    size_t frames = s_vs_frames;
+    int16_t *buf = s_vs_buf;
+    s_vs_buf = NULL;
+    s_vs_cap_bytes = 0;
+    s_vs_frames = 0;
+    s_vs_assembling = false;
+
+    if (frames < 2 || buf == NULL) {
+        if (buf) free(buf);
+        if (s_tts_end_seen && !s_tts_done_sent) {
+            /* 空 TTS: 也回 TTS_DONE(0), 让 APP 不空等 */
+            ai_on_play_end(0, 0, true);
+        }
+        return;
+    }
+
+    ESP_LOGI(TAG, "下行 TTS 组句完成: %u 样本(%.0fms), 提交播放",
+             (unsigned)frames, 1000.0 * (double)frames / (double)VS_SAMPLE_RATE);
+
+    esp_err_t r = voice_loop_play_pcm16(buf, frames);
+    if (r != ESP_OK) {
+        ESP_LOGW(TAG, "下行播放提交失败: %s (播放器忙或未初始化)", esp_err_to_name(r));
+        free(buf);
+        ai_send_error(AI_ERR_BUSY);
+        return;
+    }
+    portENTER_CRITICAL(&s_mux);
+    s_play_buf = buf;
+    s_speaking = true;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+static void ai_handle_vs(const uint8_t *d, size_t len)
+{
+    if (len < VS_HDR_SIZE) return;
+    if (d[0] != VS_MAGIC0 || d[1] != VS_MAGIC1) return;
+
+    uint32_t sid = ai_rd32(d + 2);
+    uint16_t seq = ai_rd16(d + 6);
+    uint8_t flags = d[8];
+    uint16_t plen = ai_rd16(d + 9);
+    uint16_t sr = ai_rd16(d + 11);
+    uint8_t ch = d[13];
+    uint8_t codec = d[14];
+
+    if (sr != VS_SAMPLE_RATE || ch != VS_CHANNELS || codec != VS_CODEC_PCM16 ||
+        plen != len - VS_HDR_SIZE || plen > VS_MAX_PAYLOAD || (plen & 1u)) {
+        ai_send_error(AI_ERR_BAD_FRAME);
+        ai_log_drop("VS 头非法");
+        return;
+    }
+
+    bool active;
+    portENTER_CRITICAL(&s_mux);
+    active = s_active;
+    portEXIT_CRITICAL(&s_mux);
+    if (!active) return;   /* 会话外: 静默丢弃(不回 ERROR) */
+    if (sid != s_sid) {
+        ai_log_drop("VS session_id 不匹配");
+        return;
+    }
+
+    if (flags & VS_FLAG_FIRST) {
+        s_vs_frames = 0;
+        s_vs_expect_seq = 0;
+        s_vs_assembling = true;
+    }
+    if (!s_vs_assembling) {
+        ai_log_drop("VS 非首帧且无组句上下文");
+        return;
+    }
+    if (seq != s_vs_expect_seq) {
+        ESP_LOGW(TAG, "VS seq 断裂: 期望 %u 收到 %u, 丢弃本句已收 %u 样本",
+                 (unsigned)s_vs_expect_seq, (unsigned)seq, (unsigned)s_vs_frames);
+        ai_send_error(AI_ERR_STREAM_LOSS);
+        ai_vs_release();
+        return;
+    }
+
+    size_t add = plen / 2;
+    if (!ai_vs_reserve(s_vs_frames + add)) {
+        ai_send_error(AI_ERR_STREAM_LOSS);
+        ai_vs_release();
+        return;
+    }
+    memcpy(s_vs_buf + s_vs_frames, d + VS_HDR_SIZE, plen);
+    s_vs_frames += add;
+    s_vs_expect_seq = (uint16_t)(seq + 1);
+
+    if (flags & VS_FLAG_LAST) {
+        ai_vs_finish_sentence();
+    }
+}
+
+/* ---------------- 0x0C03 控制包处理(worker) ---------------- */
+
+static void ai_handle_ctrl(const uint8_t *d, size_t len)
+{
+    if (len < AI_MSG_HDR_SIZE) return;
+    uint8_t type = d[0];
+    uint8_t plen = d[1];
+    if ((size_t)plen + AI_MSG_HDR_SIZE != len || plen > AI_PAYLOAD_MAX) return;
+    const uint8_t *p = d + AI_MSG_HDR_SIZE;
+
+    switch (type) {
+    case AI_CTRL_SESSION_ACK: {
+        if (plen < 6) return;
+        uint32_t sid = ai_rd32(p);
+        uint8_t ok = p[4], reason = p[5];
+        bool match;
+        portENTER_CRITICAL(&s_mux);
+        match = s_active && sid == s_sid;
+        if (match) s_acked = (ok == AI_ACK_OK);
+        portEXIT_CRITICAL(&s_mux);
+        if (!match) {
+            ai_log_drop("SESSION_ACK sid 不匹配");
+            break;
+        }
+        if (ok == AI_ACK_OK) ESP_LOGI(TAG, "收到 SESSION_ACK: 会话可用 sid=%lu", (unsigned long)sid);
+        else ESP_LOGW(TAG, "收到 SESSION_ACK: 被拒绝 reason=%u", reason);
+        break;
+    }
+    case AI_CTRL_STATE: {
+        if (plen < 8) return;
+        ESP_LOGI(TAG, "APP STATE turn=%u phase=%u code=%u",
+                 (unsigned)ai_rd16(p + 4), p[6], p[7]);
+        break;
+    }
+    case AI_CTRL_TTS_BEGIN: {
+        if (plen < 6) return;
+        uint32_t sid = ai_rd32(p);
+        uint16_t turn = ai_rd16(p + 4);
+        bool match;
+        portENTER_CRITICAL(&s_mux);
+        match = s_active && sid == s_sid;
+        if (match) {
+            s_turn = turn;
+            s_tts_done_sent = false;
+            s_tts_end_seen = false;
+        }
+        portEXIT_CRITICAL(&s_mux);
+        if (match) ESP_LOGI(TAG, "TTS_BEGIN turn=%u", (unsigned)turn);
+        break;
+    }
+    case AI_CTRL_TTS_END: {
+        if (plen < 7) return;
+        uint16_t turn = ai_rd16(p + 4);
+        uint8_t reason = p[6];
+        bool speaking, done;
+        portENTER_CRITICAL(&s_mux);
+        s_tts_end_seen = true;
+        speaking = s_speaking;
+        done = s_tts_done_sent;
+        portEXIT_CRITICAL(&s_mux);
+        ESP_LOGI(TAG, "TTS_END turn=%u reason=%u speaking=%d", (unsigned)turn, reason, (int)speaking);
+        if (!speaking && !done) {
+            /* 没有可播音频(空 TTS): 立即回 TTS_DONE(0), 避免 APP 空等 */
+            ai_on_play_end(0, 0, true);
+        }
+        break;
+    }
+    case AI_CTRL_INTERRUPT: {
+        if (plen < 7) return;
+        uint16_t turn = ai_rd16(p + 4);
+        uint8_t reason = p[6];
+        ESP_LOGI(TAG, "INTERRUPT turn=%u reason=%u -> 停止下行播放",
+                 (unsigned)turn, reason);
+        voice_loop_cancel();
+        break;
+    }
+    case AI_CTRL_SESSION_END: {
+        uint8_t reason = plen >= 5 ? p[4] : 0xFF;
+        ESP_LOGI(TAG, "APP 结束会话 reason=%u", reason);
+        portENTER_CRITICAL(&s_mux);
+        s_active = false;
+        s_acked = false;
+        s_speech_open = false;
+        s_speaking = false;
+        portEXIT_CRITICAL(&s_mux);
+        voice_loop_cancel();
+        s_vs_reset_req = true;
+        break;
+    }
+    case AI_CTRL_ERROR: {
+        if (plen < 5) return;
+        ESP_LOGW(TAG, "APP 报告 ERROR code=%u", p[4]);
+        break;
+    }
+    default:
+        ESP_LOGW(TAG, "未知 ai_ctrl type=0x%02X len=%u", type, plen);
+        break;
+    }
+}
+
+/* ---------------- worker / 入队接口 ---------------- */
+
+static void ai_worker_task(void *arg)
+{
+    (void)arg;
+    ai_ctrl_item_t c;
+    ai_vs_item_t v;
+
+    while (1) {
+        if (s_disconnect_req) {
+            s_disconnect_req = false;
+            ai_vs_release();
+        }
+        if (s_vs_reset_req) {
+            s_vs_reset_req = false;
+            ai_vs_release();
+        }
+
+        /* 先排空 VS, 再处理 ctrl: TTS_END/TTS_DONE 依赖此前收齐的音频帧顺序 */
+        while (xQueueReceive(s_vs_q, &v, 0) == pdTRUE) {
+            ai_handle_vs(v.data, v.len);
+        }
+        while (xQueueReceive(s_ctrl_q, &c, 0) == pdTRUE) {
+            ai_handle_ctrl(c.data, c.len);
+        }
+        xSemaphoreTake(s_wake, pdMS_TO_TICKS(50));
+    }
+}
+
+void ai_session_on_ctrl(const uint8_t *data, size_t len)
+{
+    if (!s_inited || data == NULL) return;
+    /* BTC_TASK: 只做长度信封校验 + 深拷贝入队 */
+    if (len < AI_MSG_HDR_SIZE || len > (size_t)(AI_MSG_HDR_SIZE + AI_PAYLOAD_MAX) ||
+        (size_t)data[1] + AI_MSG_HDR_SIZE != len) {
+        ai_log_drop("ai_ctrl 信封非法");
+        return;
+    }
+    ai_ctrl_item_t it;
+    it.len = (uint16_t)len;
+    memcpy(it.data, data, len);
+    if (xQueueSend(s_ctrl_q, &it, 0) != pdTRUE) {
+        ai_log_drop("ai_ctrl 队列满");
+        return;
+    }
+    xSemaphoreGive(s_wake);
+}
+
+void ai_session_on_rx_audio(const uint8_t *data, size_t len)
+{
+    if (!s_inited || data == NULL) return;
+    if (len < VS_HDR_SIZE || len > (size_t)(VS_HDR_SIZE + VS_MAX_PAYLOAD) ||
+        data[0] != VS_MAGIC0 || data[1] != VS_MAGIC1 ||
+        ai_rd16(data + 9) + VS_HDR_SIZE != len) {
+        ai_log_drop("VS 帧非法");
+        return;
+    }
+    ai_vs_item_t it;
+    it.len = (uint16_t)len;
+    memcpy(it.data, data, len);
+    if (xQueueSend(s_vs_q, &it, 0) != pdTRUE) {
+        ai_log_drop("VS 队列满");
+        return;
+    }
+    xSemaphoreGive(s_wake);
+}
+
+void ai_session_on_disconnect(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_active = false;
+    s_acked = false;
+    s_speech_open = false;
+    s_speaking = false;
+    portEXIT_CRITICAL(&s_mux);
+
+    /* 组句缓冲只能在 worker 释放, 这里只置标志(不阻塞 BTC_TASK) */
+    s_disconnect_req = true;
+    if (s_wake) xSemaphoreGive(s_wake);
+}
+
+esp_err_t ai_session_init(void)
+{
+    if (s_inited) return ESP_OK;
+
+    s_wake = xSemaphoreCreateBinary();
+
+    s_ctrl_q_store = heap_caps_malloc(AI_CTRL_Q_LEN * sizeof(ai_ctrl_item_t),
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_vs_q_store = heap_caps_malloc(AI_VS_Q_LEN * sizeof(ai_vs_item_t),
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_ctrl_q_store && s_vs_q_store) {
+        s_ctrl_q = xQueueCreateStatic(AI_CTRL_Q_LEN, sizeof(ai_ctrl_item_t),
+                                      s_ctrl_q_store, &s_ctrl_q_ctrl);
+        s_vs_q = xQueueCreateStatic(AI_VS_Q_LEN, sizeof(ai_vs_item_t),
+                                    s_vs_q_store, &s_vs_q_ctrl);
+    } else {
+        ESP_LOGW(TAG, "PSRAM 队列分配失败, 退回内部 RAM");
+        free(s_ctrl_q_store); free(s_vs_q_store);
+        s_ctrl_q_store = NULL; s_vs_q_store = NULL;
+        s_ctrl_q = xQueueCreate(AI_CTRL_Q_LEN, sizeof(ai_ctrl_item_t));
+        s_vs_q = xQueueCreate(AI_VS_Q_LEN, sizeof(ai_vs_item_t));
+    }
+    if (s_wake == NULL || s_ctrl_q == NULL || s_vs_q == NULL) {
+        ESP_LOGE(TAG, "队列/信号量创建失败");
+        return ESP_ERR_NO_MEM;
+    }
+
+    BaseType_t r = xTaskCreate(ai_worker_task, "ai_sess", 4096, NULL, 5, NULL);
+    if (r != pdPASS) {
+        ESP_LOGE(TAG, "ai_session worker 创建失败");
+        return ESP_FAIL;
+    }
+
+    ble_ai_set_ctrl_callback(ai_session_on_ctrl);
+    ble_set_disconnect_callback(ai_session_on_disconnect);
+    voice_loop_set_sentence_cb(ai_session_take_sentence);
+    voice_loop_set_play_end_cb(ai_on_play_end);
+
+    s_inited = true;
+    ESP_LOGI(TAG, "AI 会话就绪: 0x0C03/0x0C04 + VS 组句(PSRAM 队列 %uKB)",
+             (unsigned)((AI_CTRL_Q_LEN * sizeof(ai_ctrl_item_t) +
+                         AI_VS_Q_LEN * sizeof(ai_vs_item_t)) / 1024));
+    return ESP_OK;
+}

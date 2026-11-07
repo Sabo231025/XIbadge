@@ -12,6 +12,7 @@ idf_component_register(
             "./pages/pages_gallery.c"
             "./pages/pages_ui.c"
             "./ble/ble.c"
+            "./ble/ai_session.c"
             "./audio/audio.c"
             "./voice_capture/voice_capture.c"
             "./voice_capture/voice_loop.c"
