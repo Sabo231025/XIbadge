@@ -942,6 +942,8 @@ static uint8_t  s_voice_descr_step = 0;
 /* AI 控制包回调与断链回调(由 ai_session 注册; 只在 GATTS 回调内触发) */
 static void (*s_ai_ctrl_cb)(const uint8_t *data, size_t len) = NULL;
 static void (*s_ble_disconnect_cb)(void) = NULL;
+/* 0x0C04 CCC 重新订阅回调: 服务发现完成 + MTU 已协商 + 通知通道就绪, 用于重建 AI 会话 */
+static void (*s_ai_ready_cb)(void) = NULL;
 
 /* ---------------- 媒体控制服务 0x0D00 (App 触发 SD 卡视频播放/停止) ----------------
  * 写特征 0x0D01: [cmd 1B][name 22B]
@@ -3222,9 +3224,15 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 ESP_LOGI(CONN_TAG, "语音 TX CCC 写(启用/禁用通知): %d 字节", param->write.len);
             } else if (param->write.handle == voice_ai_state_ccc_handle) {
                 if (param->write.len >= 2) {
+                    bool was = s_ai_state_notify_enabled;
                     s_ai_state_notify_enabled = (param->write.value[0] & 0x01) != 0;
                     ESP_LOGI(CONN_TAG, "AI state notify %s",
                              s_ai_state_notify_enabled ? "已启用" : "已关闭");
+                    /* 0->1 才视为"新连接就绪": 重连后 APP 会重新订阅, 此刻服务发现/MTU 均已完成 */
+                    if (s_ai_state_notify_enabled && !was) {
+                        void (*rcb)(void) = s_ai_ready_cb;
+                        if (rcb) rcb();
+                    }
                 }
             } else if (param->write.handle == image_edit_ccc_handle) {
                 /* APP 订阅/取消图传结果通知 */
@@ -3791,6 +3799,11 @@ void ble_ai_set_ctrl_callback(void (*cb)(const uint8_t *data, size_t len))
 void ble_set_disconnect_callback(void (*cb)(void))
 {
     s_ble_disconnect_cb = cb;
+}
+
+void ble_set_ai_ready_callback(void (*cb)(void))
+{
+    s_ai_ready_cb = cb;
 }
 
 uint16_t ble_get_conn_mtu(void)

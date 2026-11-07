@@ -20,6 +20,8 @@
 
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -79,6 +81,23 @@ static bool              s_vs_assembling;
 static volatile bool     s_vs_reset_req;   /* 断链/会话结束: worker 释放组句缓冲 */
 static volatile bool     s_disconnect_req;
 static volatile uint32_t s_drop;
+
+/* ---- 断连重连后自动重建会话(仅 AI 页停留期间) ----
+ * 触发: ble 在 APP 重新订阅 0x0C04 CCC 时回调 ai_on_ble_ready(服务发现+MTU 已就绪)。
+ * 执行: worker 里带退避/上限地重发 SESSION_BEGIN; 不新增任务, 不占 BTC_TASK 栈。 */
+#define AI_REBEGIN_MAX_ATTEMPTS   3
+#define AI_REBEGIN_BACKOFF_MS     500
+#define AI_BEGIN_ACK_TIMEOUT_MS   1500
+
+static volatile bool     s_page_wanted;      /* AI 页希望保持会话(退页即 false) */
+static volatile bool     s_rebegin_req;      /* 有待处理的重建请求 */
+static volatile bool     s_rebegin_waiting;  /* 已发 BEGIN, 等 ACK */
+static volatile bool     s_rebegin_rejected; /* ACK 明确拒绝: 本次连接不再重试 */
+static volatile uint32_t s_rebegin_reason;
+static volatile uint8_t  s_last_mode;
+static volatile uint8_t  s_last_ver = 1;
+static int64_t           s_rebegin_try_us;   /* 下次允许重发时刻(worker 独占写) */
+static uint32_t          s_rebegin_attempts; /* 本次连接已重发次数(worker 独占写) */
 
 /* ---------------- 基础工具 ---------------- */
 
@@ -191,14 +210,14 @@ static uint16_t ai_begin_speech_turn(void)
 
 /* ---------------- 会话生命周期(UI 调用) ---------------- */
 
-esp_err_t ai_session_begin(uint32_t session_id, uint8_t mode, uint8_t ver)
+/* 用一个给定 sid 开启会话并发送 SESSION_BEGIN。
+ * 调用上下文: UI 线程(ai_session_begin) 或 ai_sess worker(重连重建), 都是任务上下文, 非 BTC。 */
+static esp_err_t ai_begin_with_sid(uint32_t session_id)
 {
-    if (!s_inited) return ESP_ERR_INVALID_STATE;
-
     portENTER_CRITICAL(&s_mux);
     s_sid = session_id;
-    s_mode = mode;
-    s_ver = ver;
+    s_mode = s_last_mode;
+    s_ver = s_last_ver;
     s_active = true;
     s_acked = false;
     s_speech_open = false;
@@ -209,13 +228,37 @@ esp_err_t ai_session_begin(uint32_t session_id, uint8_t mode, uint8_t ver)
     portEXIT_CRITICAL(&s_mux);
 
     s_vs_reset_req = true;      /* 清掉上一会话残留组句 */
-    xSemaphoreGive(s_wake);
+    if (s_wake) xSemaphoreGive(s_wake);
 
     uint8_t p[6];
     ai_wr32(p, session_id);
-    p[4] = mode;
-    p[5] = ver;
+    p[4] = s_last_mode;
+    p[5] = s_last_ver;
     esp_err_t r = ai_send_state(AI_STATE_SESSION_BEGIN, p, 6);
+    if (r != ESP_OK) {
+        /* 没发出去就不该认为会话已开启, 否则后续消息会被误发 */
+        portENTER_CRITICAL(&s_mux);
+        s_active = false;
+        s_acked = false;
+        portEXIT_CRITICAL(&s_mux);
+    }
+    return r;
+}
+
+esp_err_t ai_session_begin(uint32_t session_id, uint8_t mode, uint8_t ver)
+{
+    if (!s_inited) return ESP_ERR_INVALID_STATE;
+
+    s_last_mode = mode;
+    s_last_ver = ver;
+    s_page_wanted = true;
+    s_rebegin_req = false;
+    s_rebegin_waiting = false;
+    s_rebegin_rejected = false;
+    s_rebegin_attempts = 0;
+    s_rebegin_try_us = 0;
+
+    esp_err_t r = ai_begin_with_sid(session_id);
     ESP_LOGI(TAG, "SESSION_BEGIN sid=%lu mode=%u ver=%u -> %s",
              (unsigned long)session_id, mode, ver, esp_err_to_name(r));
     return r;
@@ -229,7 +272,12 @@ esp_err_t ai_session_end(uint8_t reason)
     active = s_active;
     sid = s_sid;
     portEXIT_CRITICAL(&s_mux);
-    if (!active) return ESP_OK;   /* 会话外不发 */
+    if (!active) {
+        s_page_wanted = false;      /* 即使会话没起来, 退页也要停止重建 */
+        s_rebegin_req = false;
+        s_rebegin_waiting = false;
+        return ESP_OK;              /* 会话外不发 */
+    }
 
     uint8_t p[5];
     ai_wr32(p, sid);
@@ -243,6 +291,10 @@ esp_err_t ai_session_end(uint8_t reason)
     s_speech_open = false;
     s_speaking = false;
     portEXIT_CRITICAL(&s_mux);
+
+    s_page_wanted = false;
+    s_rebegin_req = false;
+    s_rebegin_waiting = false;
 
     voice_loop_cancel();
     s_vs_reset_req = true;
@@ -259,6 +311,7 @@ esp_err_t ai_session_mode_changed(uint8_t mode)
     s_mode = mode;
     sid = s_sid;
     portEXIT_CRITICAL(&s_mux);
+    s_last_mode = mode;     /* 重连重建时沿用最新模式 */
     if (!active) return ESP_ERR_INVALID_STATE;
 
     uint8_t p[5];
@@ -621,8 +674,15 @@ static void ai_handle_ctrl(const uint8_t *d, size_t len)
             ai_log_drop("SESSION_ACK sid 不匹配");
             break;
         }
-        if (ok == AI_ACK_OK) ESP_LOGI(TAG, "收到 SESSION_ACK: 会话可用 sid=%lu", (unsigned long)sid);
-        else ESP_LOGW(TAG, "收到 SESSION_ACK: 被拒绝 reason=%u", reason);
+        s_rebegin_waiting = false;
+        if (ok == AI_ACK_OK) {
+            s_rebegin_attempts = 0;
+            ESP_LOGI(TAG, "收到 SESSION_ACK: 会话可用 sid=%lu (会话状态=已确认)", (unsigned long)sid);
+        } else {
+            s_rebegin_rejected = true;      /* 明确拒绝: 本次连接不再重建, 等重连/重新进页 */
+            s_rebegin_reason = reason;
+            ESP_LOGW(TAG, "收到 SESSION_ACK: 被拒绝 reason=%u (本次连接不再重建)", reason);
+        }
         break;
     }
     case AI_CTRL_STATE: {
@@ -682,6 +742,10 @@ static void ai_handle_ctrl(const uint8_t *d, size_t len)
         s_speech_open = false;
         s_speaking = false;
         portEXIT_CRITICAL(&s_mux);
+        /* APP 主动结束会话: 本次连接不再自动重建(重建只由重连事件触发) */
+        s_page_wanted = false;
+        s_rebegin_req = false;
+        s_rebegin_waiting = false;
         voice_loop_cancel();
         s_vs_reset_req = true;
         break;
@@ -695,6 +759,85 @@ static void ai_handle_ctrl(const uint8_t *d, size_t len)
         ESP_LOGW(TAG, "未知 ai_ctrl type=0x%02X len=%u", type, plen);
         break;
     }
+}
+
+/* ---------------- 重连重建会话 ---------------- */
+
+/* 断连重连后的重建请求: 由 ai_on_ble_ready 置位, worker 按退避/上限执行。
+ * 只在 AI 页停留期间生效; 已有可用会话时不重复发起。 */
+static void ai_rebegin_step(void)
+{
+    if (!s_rebegin_req) return;
+    if (!s_page_wanted) {
+        s_rebegin_req = false;
+        return;
+    }
+
+    bool active;
+    portENTER_CRITICAL(&s_mux);
+    active = s_active;
+    portEXIT_CRITICAL(&s_mux);
+    if (active) {
+        s_rebegin_req = false;      /* 已有会话(如 APP 重订阅 CCC 时会话尚在), 不重复发起 */
+        s_rebegin_waiting = false;
+        return;
+    }
+    if (s_rebegin_rejected) {
+        s_rebegin_req = false;
+        ESP_LOGW(TAG, "重建会话被 APP 拒绝(reason=%u), 本次连接不再重试",
+                 (unsigned)s_rebegin_reason);
+        return;
+    }
+    if (!ble_is_connected()) {
+        return;                     /* 还没连上: 保留请求, 50ms 后再看 */
+    }
+
+    int64_t now = esp_timer_get_time();
+    if (now < s_rebegin_try_us) return;   /* 退避中 */
+
+    if (s_rebegin_waiting) {
+        s_rebegin_waiting = false;
+        portENTER_CRITICAL(&s_mux);
+        s_active = false;           /* 未确认的会话作废, 重发新的 sid */
+        s_acked = false;
+        portEXIT_CRITICAL(&s_mux);
+        ESP_LOGW(TAG, "重建 SESSION_BEGIN 等待 ACK 超时(%dms), 准备重试", AI_BEGIN_ACK_TIMEOUT_MS);
+    }
+    if (s_rebegin_attempts >= AI_REBEGIN_MAX_ATTEMPTS) {
+        s_rebegin_req = false;
+        portENTER_CRITICAL(&s_mux);
+        if (!s_acked) s_active = false;
+        portEXIT_CRITICAL(&s_mux);
+        ESP_LOGW(TAG, "重建会话重试达上限(%u 次), 本次连接放弃; 下次重连再试",
+                 (unsigned)AI_REBEGIN_MAX_ATTEMPTS);
+        return;
+    }
+
+    s_rebegin_attempts++;
+    uint32_t sid = (uint32_t)esp_random();
+    esp_err_t r = ai_begin_with_sid(sid);
+    if (r == ESP_OK) {
+        s_rebegin_waiting = true;
+        s_rebegin_try_us = now + (int64_t)AI_BEGIN_ACK_TIMEOUT_MS * 1000;
+    } else {
+        s_rebegin_try_us = now + (int64_t)AI_REBEGIN_BACKOFF_MS * (int64_t)s_rebegin_attempts * 1000;
+    }
+    ESP_LOGI(TAG, "检测到重连 -> 重发 SESSION_BEGIN 第 %u/%u 次 sid=%lu -> %s (等待 ACK)",
+             (unsigned)s_rebegin_attempts, (unsigned)AI_REBEGIN_MAX_ATTEMPTS,
+             (unsigned long)sid, esp_err_to_name(r));
+}
+
+/* APP 重新订阅 0x0C04 CCC(BTC_TASK): 只置标志 + 唤醒 worker */
+static void ai_on_ble_ready(void)
+{
+    if (!s_inited || !s_page_wanted) return;
+    s_rebegin_waiting = false;
+    s_rebegin_rejected = false;
+    s_rebegin_attempts = 0;
+    s_rebegin_try_us = 0;
+    s_rebegin_req = true;
+    if (s_wake) xSemaphoreGive(s_wake);
+    ESP_LOGI(TAG, "检测到 0x0C04 CCC 就绪(重连), 请求重建会话");
 }
 
 /* ---------------- worker / 入队接口 ---------------- */
@@ -714,6 +857,8 @@ static void ai_worker_task(void *arg)
             s_vs_reset_req = false;
             ai_vs_release();
         }
+        /* 断连重连后自动重建会话(仅 AI 页停留期间, 带退避/上限) */
+        ai_rebegin_step();
 
         /* 先排空 VS, 再处理 ctrl: TTS_END/TTS_DONE 依赖此前收齐的音频帧顺序 */
         while (xQueueReceive(s_vs_q, &v, 0) == pdTRUE) {
@@ -773,9 +918,20 @@ void ai_session_on_disconnect(void)
     s_speaking = false;
     portEXIT_CRITICAL(&s_mux);
 
+    /* 本次连接的自动重建尝试作废; 是否重发由下一次 0x0C04 CCC 就绪事件重新发起 */
+    bool wanted = s_page_wanted;
+    s_rebegin_waiting = false;
+    s_rebegin_rejected = false;
+    s_rebegin_attempts = 0;
+    s_rebegin_try_us = 0;
+    s_rebegin_req = false;
+
     /* 组句缓冲只能在 worker 释放, 这里只置标志(不阻塞 BTC_TASK) */
     s_disconnect_req = true;
     if (s_wake) xSemaphoreGive(s_wake);
+    if (wanted) {
+        ESP_LOGW(TAG, "断连: 会话失效, 等 APP 重新订阅 0x0C04 后自动重建");
+    }
 }
 
 esp_err_t ai_session_init(void)
@@ -813,6 +969,8 @@ esp_err_t ai_session_init(void)
 
     ble_ai_set_ctrl_callback(ai_session_on_ctrl);
     ble_set_disconnect_callback(ai_session_on_disconnect);
+    /* 重连就绪(APP 重新订阅 0x0C04 CCC) -> 自动重建会话 */
+    ble_set_ai_ready_callback(ai_on_ble_ready);
     voice_loop_set_sentence_cb(ai_session_take_sentence);
     voice_loop_set_play_end_cb(ai_on_play_end);
 

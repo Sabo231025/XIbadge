@@ -50,6 +50,10 @@ void voice_set_rx_callback(void (*cb)(const uint8_t *data, size_t len));
 void ble_ai_set_ctrl_callback(void (*cb)(const uint8_t *data, size_t len));
 void ble_set_disconnect_callback(void (*cb)(void));
 
+/* APP 重新订阅 0x0C04 CCC 时回调(= 服务发现完成 + MTU 已协商 + 通知通道就绪)。
+ * 用于断连重连后自动重建 AI 会话。回调在 BTC_TASK 里执行, 只允许置标志 + 唤醒任务。 */
+void ble_set_ai_ready_callback(void (*cb)(void));
+
 /* 设备->APP 0x0C04 ai_state 通知(msg 为完整 [type][len][payload])。
  * 未连接/APP 未订阅 CCC 时返回 ESP_ERR_INVALID_STATE, 调用方按"会话外一律不发"处理。 */
 esp_err_t ble_ai_state_notify(const uint8_t *msg, size_t len);
