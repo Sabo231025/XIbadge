@@ -126,6 +126,9 @@ class AiSessionController(
         /** 打断/结束时丢弃已排队的下行音频 */
         fun flush()
         fun setSessionActive(active: Boolean)
+
+        /** 设备报 AI_ERR_BUSY: 下行退避 200~400ms 再续发, 帧留在队列不丢 */
+        fun notifyDownlinkBusy()
         val supportsAi: Boolean
         val mtu: Int
     }
@@ -263,8 +266,14 @@ class AiSessionController(
             BleProtocol.AiStateType.BARGE_IN -> onBargeIn()
             BleProtocol.AiStateType.ERROR -> {
                 val code = msg.payload.getOrNull(4)?.toInt()?.and(0xFF) ?: BleProtocol.AiErr.NONE
-                Log.w(TAG, "设备报错 code=$code")
-                failTurn(code)
+                if (code == BleProtocol.AiErr.BUSY) {
+                    /* 设备忙属于流控提示, 不是本轮失败: 让下行泵退避后继续, 不丢句 */
+                    Log.w(TAG, "设备忙(BUSY), 下行退避后续发")
+                    transport.notifyDownlinkBusy()
+                } else {
+                    Log.w(TAG, "设备报错 code=$code")
+                    failTurn(code)
+                }
             }
             BleProtocol.AiStateType.TTS_DONE -> {
                 // 设备播完本轮；APP 在 TTS_END 后已经回到 LISTEN，这里只记录

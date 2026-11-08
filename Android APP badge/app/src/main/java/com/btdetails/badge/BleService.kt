@@ -203,9 +203,14 @@ class BleService : Service() {
          * 触发 seq 断裂整句作废; 1.25× 仍会让待播队列以约 2.7 句/s 增长, 故压到
          * 略高于实时: 只留 2% 余量给链路抖动, 不再持续积压。 */
         private const val DL_RATE_BYTES_PER_SEC = 32_640
+        /** 起步加速段: 2.5×实时(80KB/s), 发满 64KB(约 2s 音频)后回落稳态 */
+        private const val DL_BOOST_BYTES_PER_SEC = 80_000
+        private const val DL_BOOST_BYTES = 64_000
         /** 每句起播预灌 200ms 音频(计入预算, 不额外抬高平均速率) */
         private const val DL_PREFILL_BYTES = 6_400
         private const val DL_PREFILL_MS = 200
+        /** 设备报 AI_ERR_BUSY 后的下行退避时长(帧留在队列, 不丢句) */
+        private const val DOWNLINK_BUSY_BACKOFF_MS = 300L
         /** P3.4: 图传整体超时下限/每 MB 附加时间(粗略, 防止 1MB 图也等 180s). 正常 1MB≈30s, ×3 作为兜底 */
         private const val IMG_XFER_BASE_MS = 30_000L
         private const val IMG_XFER_PER_MB_MS = 90_000L
@@ -516,6 +521,10 @@ class BleService : Service() {
                 sendAiPcm(sessionId, pcm, last)
             override fun flush() = flushAiTx()
             override fun setSessionActive(active: Boolean) = setAiSessionActive(active)
+            override fun notifyDownlinkBusy() {
+                val until = SystemClock.elapsedRealtime() + DOWNLINK_BUSY_BACKOFF_MS
+                if (until > downlinkBusyUntilMs) downlinkBusyUntilMs = until
+            }
             override val supportsAi: Boolean
                 get() = charAiCtrl != null && charAiState != null
             override val mtu: Int get() = negotiatedMtu
@@ -2643,7 +2652,8 @@ class BleService : Service() {
             TAG,
             "语音页 16k 下行完成: ${voiceSentBytes}B / $voiceSentFrames 帧, " +
                 "用时 ${elapsed}ms, 有效 ${bps}B/s (≈${"%.2f".format(ratio)}×实时), " +
-                "峰值100ms ${peakBps}B/s (≈${"%.2f".format(peakRatio)}×), " +
+                "峰值100ms ${peakBps}B/s (≈${"%.2f".format(peakRatio)}×, 加速段后), " +
+                "起步加速 ${DL_BOOST_BYTES / 1024}KB@2.5×, " +
                 "帧间隔 中位 ${voiceLimit.medianIntervalMs()}ms 最大 ${voiceLimit.maxIntervalMs}ms, " +
                 "单帧写均 ${avg}ms 峰值 ${voicePacer.maxCostMs}ms, " +
                 "201=${voicePacer.busy201} 143=${voicePacer.busy143} 回调超时=${voicePacer.ackTimeouts} " +
@@ -2857,19 +2867,24 @@ class BleService : Service() {
     private val voicePacer = WritePacer()
 
     /**
-     * 下行匀速切片器: 逐帧定时发送(每帧间隔 = 音频时长 / 目标倍率), 空闲时间
+     * 下行匀速切片器(两段式): 每帧间隔 = 该帧音频时长 / 当前目标倍率, 空闲时间
      * **不累积额度**, 因此不会出现"攒一波再整块冲出去"的瞬时突发。
-     * 开头 [prefillMs] 的预灌额度一次性可用(降低起播延迟), 峰值统计从预灌之后开始。
+     *
+     * 两段式: 开头以 [boostBytesPerSec](2.5×实时) 发满 [boostBytes](约 2s 音频),
+     * 尽快垫起设备播放缓冲; 之后回落到 [bytesPerSec](1.02×实时) 匀速。
+     * 开头 [prefillMs] 的预灌额度一次性可用; 峰值统计从加速段结束之后开始。
      */
     private class TxRateLimiter(
         private val bytesPerSec: Int,
+        private val boostBytesPerSec: Int,
+        private val boostBytes: Int,
         private val prefillMs: Int,
-        private val prefillBytes: Int
+        private val busyUntilMs: () -> Long
     ) {
         private var nextSendMs = 0.0
         private var lastMs = 0L
         private var sentBytes = 0L
-        private var prefillDone = false
+        private var steadyStarted = false
         private var winStartMs = 0L
         private var winBytes = 0L
         private var frames = 0
@@ -2885,7 +2900,7 @@ class BleService : Service() {
             nextSendMs = 0.0
             lastMs = 0L
             sentBytes = 0L
-            prefillDone = false
+            steadyStarted = false
             winStartMs = 0L
             winBytes = 0L
             frames = 0
@@ -2907,6 +2922,12 @@ class BleService : Service() {
         }
 
         suspend fun pace(bytes: Int) {
+            /* 设备报忙: 暂停下发 200~400ms, 帧留在队列里不丢 */
+            val busyUntil = busyUntilMs()
+            val t0 = SystemClock.elapsedRealtime()
+            if (busyUntil > 0 && t0 < busyUntil) {
+                delay(busyUntil - t0)
+            }
             val now = SystemClock.elapsedRealtime()
             if (nextSendMs == 0.0) {
                 /* 预灌计入预算: 虚拟时钟回拨 prefillMs, 开头这段额度可用, 之后按
@@ -2918,7 +2939,8 @@ class BleService : Service() {
             if (nextSendMs < now) nextSendMs = now.toDouble()
             val wait = nextSendMs - now
             if (wait > 0) delay(wait.toLong())
-            nextSendMs += bytes * 1000.0 / bytesPerSec
+            val rate = if (sentBytes < boostBytes) boostBytesPerSec else bytesPerSec
+            nextSendMs += bytes * 1000.0 / rate
 
             val t = SystemClock.elapsedRealtime()
             if (frames > 0) {
@@ -2930,9 +2952,9 @@ class BleService : Service() {
             frames++
             sentBytes += bytes
 
-            if (!prefillDone) {
-                if (sentBytes >= prefillBytes) {
-                    prefillDone = true
+            if (!steadyStarted) {
+                if (sentBytes >= boostBytes) {
+                    steadyStarted = true
                     winStartMs = t
                     winBytes = 0
                 }
@@ -2947,8 +2969,16 @@ class BleService : Service() {
         }
     }
 
-    private val aiLimit = TxRateLimiter(DL_RATE_BYTES_PER_SEC, DL_PREFILL_MS, DL_PREFILL_BYTES)
-    private val voiceLimit = TxRateLimiter(DL_RATE_BYTES_PER_SEC, DL_PREFILL_MS, DL_PREFILL_BYTES)
+    /** 设备报 AI_ERR_BUSY 后的免打扰截止时间(两个下行泵共享) */
+    @Volatile
+    private var downlinkBusyUntilMs = 0L
+
+    private val aiLimit = TxRateLimiter(
+        DL_RATE_BYTES_PER_SEC, DL_BOOST_BYTES_PER_SEC, DL_BOOST_BYTES, DL_PREFILL_MS
+    ) { downlinkBusyUntilMs }
+    private val voiceLimit = TxRateLimiter(
+        DL_RATE_BYTES_PER_SEC, DL_BOOST_BYTES_PER_SEC, DL_BOOST_BYTES, DL_PREFILL_MS
+    ) { downlinkBusyUntilMs }
     /** 行情统计: 每句从 TTS_BEGIN 起算, TTS_END 汇总(仅 aiTxPump 单协程读写) */
     private var aiUtterStartMs = 0L
     private var aiRateWindowMs = 0L
@@ -3039,7 +3069,8 @@ class BleService : Service() {
                                     TAG,
                                     "AI 语音下行完成: ${aiSentPcmBytes}B / $aiSentFrames 帧, " +
                                         "用时 ${elapsed}ms, 有效 ${bps}B/s (≈${"%.2f".format(ratio)}×实时), " +
-                                        "峰值100ms ${peakBps}B/s (≈${"%.2f".format(peakRatio)}×), " +
+                                        "峰值100ms ${peakBps}B/s (≈${"%.2f".format(peakRatio)}×, 加速段后), " +
+                                        "起步加速 ${DL_BOOST_BYTES / 1024}KB@2.5×, " +
                                         "帧间隔 中位 ${aiLimit.medianIntervalMs()}ms 最大 ${aiLimit.maxIntervalMs}ms, " +
                                         "单帧写均 ${avg}ms 峰值 ${aiPacer.maxCostMs}ms, " +
                                         "201=${aiPacer.busy201} 143=${aiPacer.busy143} 回调超时=${aiPacer.ackTimeouts} " +
