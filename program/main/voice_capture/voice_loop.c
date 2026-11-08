@@ -56,6 +56,7 @@ static const char *TAG = "VLOOP";
 
 static bool s_inited;
 static volatile int  s_phase = VL_PHASE_IDLE;
+static volatile bool s_local_play;     /* 本地回放独占环: 期间下行块一律丢弃 */
 static volatile bool s_start_req;      /* 请求开始一句 */
 static volatile bool s_stop_req;       /* 松手: 收句并回放 */
 static volatile bool s_cancel;         /* 丢弃/打断 */
@@ -584,8 +585,8 @@ static void vl_dl_producer_task(void *arg)
                 break;
             }
 
-            /* 采集期间到达的下行块(通常是打断后的残留): 丢弃, 不抢占录音 */
-            if (s_phase == VL_PHASE_REC) {
+            /* 采集/本地回放期间到达的下行块(通常是打断后的残留): 丢弃, 不抢用同一环 */
+            if (s_phase == VL_PHASE_REC || s_local_play) {
                 free((void *)req.pcm);
                 if (s_feed_done_cb) s_feed_done_cb(0, false);
                 continue;
@@ -935,6 +936,7 @@ static void vl_do_sentence(void)
     s_play_src = s_sent;
     s_play_src_n = s_sent_n;
     s_play_is_dl = false;
+    s_local_play = true;             /* 本地回放独占环, + 抢占录音 */
     s_phase = VL_PHASE_PLAY;
 
     bool produced = vl_produce_source(s_play_src, s_play_src_n);
@@ -949,6 +951,7 @@ static void vl_do_sentence(void)
     } else {
         xSemaphoreTake(s_play_done, pdMS_TO_TICKS(3000));
     }
+    s_local_play = false;
 }
 
 /* ---------------- 任务 ---------------- */
