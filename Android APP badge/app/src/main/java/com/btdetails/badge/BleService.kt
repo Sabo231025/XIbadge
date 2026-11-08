@@ -2640,8 +2640,9 @@ class BleService : Service() {
         }.getOrDefault(false)
         DiagLog.i(TAG, "语音页结束: 恢复连接优先级 BALANCED 结果=$ok")
         if (voiceSentFrames == 0) return
-        val elapsed = if (voiceUtterStartMs > 0L)
-            SystemClock.elapsedRealtime() - voiceUtterStartMs else 0L
+        /* 只算"首帧→末帧"的实际发送窗口: 句末还要等 2s 静默判定结束, 计入会把均值拉低 */
+        val elapsed = if (voiceUtterStartMs > 0L && voiceLimit.lastSendMs > 0L)
+            voiceLimit.lastSendMs - voiceUtterStartMs else 0L
         val avg = voicePacer.costMs / voiceSentFrames
         val bps = if (elapsed > 0L) voiceSentBytes * 1000L / elapsed else 0L
         val realtime = BleProtocol.VS_SAMPLE_RATE * 2
@@ -2896,6 +2897,10 @@ class BleService : Service() {
         var maxIntervalMs = 0
             private set
 
+        /** 最后一帧写出的时刻(用于算"实际发送窗口", 排除句末等待的静默) */
+        val lastSendMs: Long
+            get() = lastMs
+
         fun reset() {
             nextSendMs = 0.0
             lastMs = 0L
@@ -3057,8 +3062,9 @@ class BleService : Service() {
                                 resetAiTxStats()
                             }
                             BleProtocol.AiCtrlType.TTS_END -> {
-                                val elapsed = if (aiUtterStartMs > 0L)
-                                    SystemClock.elapsedRealtime() - aiUtterStartMs else 0L
+                                /* 同上: 只算首帧→末帧, 不含 TTS_END 之前的调度空档 */
+                                val elapsed = if (aiUtterStartMs > 0L && aiLimit.lastSendMs > 0L)
+                                    aiLimit.lastSendMs - aiUtterStartMs else 0L
                                 val avg = if (aiSentFrames > 0) aiPacer.costMs / aiSentFrames else 0L
                                 val bps = if (elapsed > 0L) aiSentPcmBytes * 1000L / elapsed else 0L
                                 val realtime = BleProtocol.VS_SAMPLE_RATE * 2
