@@ -506,7 +506,10 @@ class DashScopeCloudPipeline : CloudAiPipeline {
         val headers = mapOf("Authorization" to "Bearer $apiKey") // 全 String，无混类型风险
         val gracefulClose = AtomicBoolean(false)
         val taskId = "task_${System.currentTimeMillis()}"
-        val sampleRate = 24000
+        /* CosyVoice 直接按 16k 请求: App 侧不再做 24k→16k 线性插值(无抗混叠,
+         * 8~12kHz 会折回 4~8kHz 造成齿音粗糙)。若服务端不接受 16k, 返回的 chunk
+         * 会带它自己的真实 sr, 控制器仍按 PcmMonoResampler 兜底(不会出错/静音)。 */
+        val sampleRate = 16000
 
         /* 全部报文用 buildJsonObject 构造：mapOf 混入 Int/Double 会被推断成 Map<String, Any>，
          * kotlinx 无 Any 序列化器 → SerializationException（ASR 曾因此 100% 失败）。 */

@@ -124,6 +124,11 @@ class PcmStreamResampler(private val inRate: Int, private val outRate: Int = Ble
  * 线性插值，跨 chunk 保留插值状态。用于 AI 对话下行：
  * CosyVoice 24k 单声道 → 设备扬声器 16k 单声道（v1.6 新链路，省 5.5 倍带宽）。
  *
+ * 已知缺陷（未修）：线性插值**没有抗混叠低通**，24k→16k 会把 8~12kHz 折回
+ * 4~8kHz，齿音略粗糙。正常情况下 TTS 已直接按 16k 请求（`to16kMono` 走透传，
+ * 不会进入本类）；本类只作服务端忽略 sample_rate 时的兜底。若要彻底修掉，
+ * 应换成窗函数 FIR + 多相抽取，或改为区间平均抽取。
+ *
  * @param inRate 输入采样率（通常 24000）
  * @param outRate 输出采样率（固定 [BleProtocol.VS_SAMPLE_RATE] = 16000）
  */

@@ -2656,12 +2656,14 @@ class BleService : Service() {
                 "峰值100ms ${peakBps}B/s (≈${"%.2f".format(peakRatio)}×, 加速段后), " +
                 "起步加速 ${DL_BOOST_BYTES / 1024}KB@2.5×, " +
                 "帧间隔 中位 ${voiceLimit.medianIntervalMs()}ms 最大 ${voiceLimit.maxIntervalMs}ms, " +
+                "块间隔 中位 ${voiceBlockGaps.medianMs()}ms 最大 ${voiceBlockGaps.maxMs()}ms, " +
                 "单帧写均 ${avg}ms 峰值 ${voicePacer.maxCostMs}ms, " +
                 "201=${voicePacer.busy201} 143=${voicePacer.busy143} 回调超时=${voicePacer.ackTimeouts} " +
                 "(MTU=$negotiatedMtu, 单帧≤${aiPcmMaxPayload()}B)"
         )
         voiceSentBytes = 0; voiceSentFrames = 0
         voiceUtterStartMs = 0L; voiceRateWindowMs = 0L
+        voiceBlockGaps.reset()
         voiceRateFrames = 0; voiceRateBytes = 0
         voicePacer.reset()
         voiceLimit.reset()
@@ -2696,6 +2698,7 @@ class BleService : Service() {
         pcm: ByteArray
     ) {
         if (pcm.isEmpty()) return
+        voiceBlockGaps.note()
         val maxPcm = aiPcmMaxPayload()
         if (maxPcm < 2) {
             Log.w(TAG, "MTU 过小($negotiatedMtu), 16k 语音下行不可用")
@@ -2974,6 +2977,45 @@ class BleService : Service() {
         }
     }
 
+    /** 相邻合并块首帧的时间差统计: 回答"块是否成簇 + 长空档" */
+    private class BlockGapMeter {
+        private var lastMs = 0L
+        private var count = 0
+        private var maxGap = 0
+        private val hist = IntArray(1001)
+
+        fun reset() {
+            lastMs = 0L
+            count = 0
+            maxGap = 0
+            hist.fill(0)
+        }
+
+        fun note() {
+            val now = SystemClock.elapsedRealtime()
+            val prev = lastMs
+            if (prev != 0L) {
+                val gap = (now - prev).toInt().coerceAtLeast(0)
+                count++
+                if (gap > maxGap) maxGap = gap
+                hist[gap.coerceAtMost(hist.size - 1)]++
+            }
+            lastMs = now
+        }
+
+        fun medianMs(): Int {
+            if (count <= 0) return 0
+            var acc = 0
+            for (ms in hist.indices) {
+                acc += hist[ms]
+                if (acc * 2 >= count) return ms
+            }
+            return hist.size - 1
+        }
+
+        fun maxMs(): Int = maxGap
+    }
+
     /** 设备报 AI_ERR_BUSY 后的免打扰截止时间(两个下行泵共享) */
     @Volatile
     private var downlinkBusyUntilMs = 0L
@@ -2984,6 +3026,10 @@ class BleService : Service() {
     private val voiceLimit = TxRateLimiter(
         DL_RATE_BYTES_PER_SEC, DL_BOOST_BYTES_PER_SEC, DL_BOOST_BYTES, DL_PREFILL_MS
     ) { downlinkBusyUntilMs }
+
+    /** 块级到达节奏统计(每句/每轮重置) */
+    private val voiceBlockGaps = BlockGapMeter()
+    private val aiBlockGaps = BlockGapMeter()
     /** 行情统计: 每句从 TTS_BEGIN 起算, TTS_END 汇总(仅 aiTxPump 单协程读写) */
     private var aiUtterStartMs = 0L
     private var aiRateWindowMs = 0L
@@ -3078,6 +3124,7 @@ class BleService : Service() {
                                         "峰值100ms ${peakBps}B/s (≈${"%.2f".format(peakRatio)}×, 加速段后), " +
                                         "起步加速 ${DL_BOOST_BYTES / 1024}KB@2.5×, " +
                                         "帧间隔 中位 ${aiLimit.medianIntervalMs()}ms 最大 ${aiLimit.maxIntervalMs}ms, " +
+                                        "块间隔 中位 ${aiBlockGaps.medianMs()}ms 最大 ${aiBlockGaps.maxMs()}ms, " +
                                         "单帧写均 ${avg}ms 峰值 ${aiPacer.maxCostMs}ms, " +
                                         "201=${aiPacer.busy201} 143=${aiPacer.busy143} 回调超时=${aiPacer.ackTimeouts} " +
                                         "(MTU=$negotiatedMtu, 单帧≤${aiPcmMaxPayload()}B)"
@@ -3120,6 +3167,7 @@ class BleService : Service() {
         var data = acc.toByteArray()
         acc.reset()
         if (data.isEmpty()) return seqIn
+        aiBlockGaps.note()
         val maxPcm = aiPcmMaxPayload()
         if (maxPcm < 2) {
             Log.w(TAG, "MTU 过小(${negotiatedMtu})，AI 语音下行不可用")
@@ -3168,6 +3216,7 @@ class BleService : Service() {
     /** 每句开始: 清空统计与陈旧令牌, 首帧时刻用于计算有效带宽 */
     private fun resetAiTxStats() {
         aiUtterStartMs = 0L
+        aiBlockGaps.reset()
         aiRateWindowMs = 0L
         aiRateFrames = 0
         aiRateBytes = 0
