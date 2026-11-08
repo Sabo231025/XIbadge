@@ -73,9 +73,10 @@ static volatile bool     s_dl_end_sent;   /* 本轮已通知 voice_loop 收尾(�
  * voice_loop_play_* 返回 INVALID_STATE。以前直接 free + 报 BUSY → 听感丢句/空档。
  * 现在暂存到 pending, 由播放结束回调(voice_loop 播放任务)立即接续提交。
  * 写方: ai_sess worker; 读方: 播放结束回调; 统一用 s_mux 保护。 */
-/* 待播句缓冲深度: APP 以约 2~2.5 倍实时速度整段灌入 TTS, 每句约 166ms/5.3KB,
- * 播放按 1 倍实时, 因此必须能吸收至少 2 秒以上的积压(12 句)。取 16 句 ≈ 2.7s ≈ 85KB PSRAM。 */
-#define AI_PEND_MAX 16
+/* 待播句缓冲深度: APP 开头以 2.5× 实时预灌、之后回落 ~1.0×, 每句约 166ms/5.3KB,
+ * 播放按 1 倍实时。取 24 句 ≈ 4s ≈ 127KB PSRAM, 用于吸收云 TTS 合成停顿
+ * 与 App 预灌阶段的积压(待播满会回 AI_ERR_BUSY, 即设备侧背压信号)。 */
+#define AI_PEND_MAX 24
 typedef struct {
     int16_t *buf;
     size_t   frames;       /* mono: 16k 样本数; stereo: 44.1k 帧数 */
@@ -872,7 +873,7 @@ static void ai_vs_finish_sentence(void)
     esp_err_t r = ai_submit_block(buf, samples, play_frames, stereo, expect_ms);
     if (r == ESP_OK) {
         /* 非会话(APP 文本朗读)没有 TTS_END: 每句末标记本轮结束,
-         * 队列排空后播完本段并收尾, 避免尾部 <200ms 预灌一直等不到数据 */
+         * 队列排空后播完本段并收尾, 避免尾部不足 300ms 启动预灌而一直等不到数据 */
         bool active;
         portENTER_CRITICAL(&s_mux);
         active = s_active;
