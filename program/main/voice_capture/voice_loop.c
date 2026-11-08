@@ -144,6 +144,17 @@ static uint32_t s_dl_feed_ms_sum;      /* 单块灌入用时累计(不含背压)
 static uint32_t s_dl_feed_ms_max;
 static uint32_t s_dl_wait_ms_sum;      /* 单块等待环空间的背压累计 */
 static uint32_t s_dl_wait_ms_max;
+/* 取消丢弃计数(诊断): 断链/打断/按键取消把已提交块丢弃的累计数。
+ * 连续流重构曾出现"s_cancel 置位后没有任何复位点"→后续所有下行块被静默丢弃,
+ * 表现为完全无声; 验收时看这条日志即可确认是否复发。 */
+static uint32_t s_dl_cancel_drop;
+static void vl_dl_note_cancel_drop(void)
+{
+    s_dl_cancel_drop++;
+    if (s_dl_cancel_drop <= 2 || (s_dl_cancel_drop % 50) == 0) {
+        ESP_LOGW(TAG, "PLAY 下行取消丢弃: 累计 %u 块", (unsigned)s_dl_cancel_drop);
+    }
+}
 /* 回放诊断: 区分“环内欠载”与“播放任务被抢占/调度延迟” */
 static uint32_t s_play_min_cnt = 0xFFFFFFFFu;  /* 回放期间环内最低水位(帧), 0xFFFFFFFF=未采到 */
 static uint32_t s_play_stall;          /* 相邻块启动间隔超出预期 20ms 的次数(无欠载时) */
@@ -547,6 +558,7 @@ static void vl_dl_drop_queue(bool notify)
         xSemaphoreGive(s_dl_mux);
         if (!have) break;
         free((void *)req.pcm);
+        vl_dl_note_cancel_drop();
         if (notify && s_feed_done_cb) s_feed_done_cb(0, false);
     }
 }
@@ -568,11 +580,6 @@ static void vl_dl_producer_task(void *arg)
         if (xSemaphoreTake(s_dl_sem, portMAX_DELAY) != pdTRUE) continue;
 
         for (;;) {
-            if (s_cancel) {
-                vl_dl_stream_abort();
-                break;
-            }
-
             vl_dl_req_t req;
             bool have = false;
             bool end = false;
@@ -589,6 +596,12 @@ static void vl_dl_producer_task(void *arg)
             xSemaphoreGive(s_dl_mux);
 
             if (!have) {
+                /* 只有队列真的空了才收掉取消: 不能在取块前无条件 abort, 否则断链/打断
+                 * 留下的 s_cancel 会永久挡住后续新到的块(没有任何新块能触发复位) */
+                if (s_cancel) {
+                    vl_dl_stream_abort();
+                    break;
+                }
                 if (end) {
                     bool ok = true;
                     vl_produce_stream_flush(&ok);
@@ -609,7 +622,21 @@ static void vl_dl_producer_task(void *arg)
             }
 
             /* 新一轮(或上一轮已收尾): 启动连续流, 一轮只做一次 */
-            if (!s_dl_stream || s_phase != VL_PHASE_PLAY || s_ring_eof) {
+            bool new_round = (!s_dl_stream || s_phase != VL_PHASE_PLAY || s_ring_eof);
+            if (new_round && s_cancel) {
+                if (s_start_req || s_pending_start) {
+                    /* 按键打断仍是当前意图: 保留取消, 本块按残留丢弃 */
+                    free((void *)req.pcm);
+                    if (s_feed_done_cb) s_feed_done_cb(0, false);
+                    continue;
+                }
+                /* 只清"上一轮遗留的取消": 断链/APP 打断后新块到达即视为新一轮。
+                 * 旧版在取块前就 abort, 导致这里永远不可达 → 全程无声的回归。 */
+                s_cancel = false;
+                ESP_LOGW(TAG, "PLAY 下行新轮: 清除上一轮遗留取消 (累计取消丢弃=%u 块)",
+                         (unsigned)s_dl_cancel_drop);
+            }
+            if (new_round) {
                 /* 收尾请求可能早于首块灌入到达(离线朗读每句末即调用): 跨启动保留,
                  * 否则本块灌完后不会置 EOF, 尾部只能等 1.2s 静默兜底 */
                 bool pending_end = s_dl_end_req;
@@ -648,6 +675,7 @@ static void vl_dl_producer_task(void *arg)
                 out_frames = vl_produce_stream(req.pcm, req.frames, &ok, &feed_ms);
             }
             free((void *)req.pcm);
+            if (!ok && s_cancel) vl_dl_note_cancel_drop();   /* 灌入中被取消的块计入丢弃 */
             if (s_feed_done_cb) s_feed_done_cb(out_frames, ok);
             /* 失败只可能来自 s_cancel(环写入被取消), 由取消方负责复位, 这里不再置位:
              * 否则可能覆盖"按键打断后已重新开始采集"的 s_cancel=false */
