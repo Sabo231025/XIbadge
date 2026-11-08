@@ -103,8 +103,9 @@ static bool     s_play_is_dl;          /* 本次回放来自手机下行(TTS) */
 #define VL_DL_STEREO44 1
 
 /* 下行连续流: 一轮 TTS 的所有块追加进同一个环/同一条回放会话, 块边界不再是断点。
- * 预读上限 400ms: 既吸收 App 的突发(实测 1.7× 实时), 又不把端到端延迟拉满 1s。 */
-#define VL_DL_LOOKAHEAD_FRAMES  17640
+ * 预读上限 700ms: 环 1s 内留 300ms 写入余量, 让 App 开头 2.5× 预灌能真正沉淀成
+ * 深缓冲(稳态靠背压把供速拉回 ~1.0×), 吸收 TTS 合成停顿与空口抖动。 */
+#define VL_DL_LOOKAHEAD_FRAMES  30870
 #define VL_DL_Q_LEN             8
 
 /* 下行块请求队列: 零拷贝, 所有权在返回 ESP_OK 时转给本模块(灌入完成/丢弃后 free) */
