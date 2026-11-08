@@ -275,6 +275,9 @@ static void vl_player_finish(const char *reason, bool completed)
      * 正常下行按“轮”汇总一条(带块数与灌入用时)。 */
     bool abnormal = (s_play_underrun > 0) || (s_play_io_err != 0) || s_cancel ||
                     (s_play_starve_episodes > 0) || (s_play_stall > 0);
+    /* 背压(生产者等环空间)只在正常轮汇总里出现过; 异常轮也打出来,
+     * 否则"抖动轮"恰恰看不到供速证据。 */
+    uint32_t bp_avg = s_dl_feed_n ? s_dl_wait_ms_sum / s_dl_feed_n : 0;
     if (!was_dl || abnormal) {
         ESP_LOG_LEVEL(abnormal ? ESP_LOG_WARN : ESP_LOG_INFO, TAG,
                       "LOOP 回放结束(%s): 播 %u 帧(%.0fms) 欠载=%u 写失败=%d 打断=%d",
@@ -284,11 +287,12 @@ static void vl_player_finish(const char *reason, bool completed)
         if (s_play_min_cnt != 0xFFFFFFFFu) {
             uint32_t min_ms = (uint32_t)((uint64_t)s_play_min_cnt * 1000u / VL_STEREO_RATE);
             ESP_LOG_LEVEL(abnormal ? ESP_LOG_WARN : ESP_LOG_INFO, TAG,
-                          "LOOP 回放水位: 环内最低=%ums(%u帧) 补料等待=%u次/合计%ums/最长%ums 块间隔超时=%u次/最大%ums",
+                          "LOOP 回放水位: 环内最低=%ums(%u帧) 补料等待=%u次/合计%ums/最长%ums 块间隔超时=%u次/最大%ums 背压平均=%ums(最大%ums)",
                           (unsigned)min_ms, (unsigned)s_play_min_cnt,
                           (unsigned)s_play_starve_episodes, (unsigned)s_play_starve_total_ms,
                           (unsigned)s_play_starve_max_ms,
-                          (unsigned)s_play_stall, (unsigned)s_play_stall_max_ms);
+                          (unsigned)s_play_stall, (unsigned)s_play_stall_max_ms,
+                          (unsigned)bp_avg, (unsigned)s_dl_wait_ms_max);
         }
     } else {
         ESP_LOGI(TAG, "VLOOP 下行轮汇总: 块=%u 播放=%ums 灌入平均=%ums(最大%ums) 背压平均=%ums(最大%ums) 欠载=0 写失败=0",
