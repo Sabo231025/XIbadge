@@ -3,7 +3,7 @@
  *
  * 链路: KEY 按住 -> 44.1k/16bit 立体声分片采集(4800 帧 ≈108.8ms/片) -> 每片算 RMS
  *       -> 整数线性插值 16k 单声道按句累积 -> 松手 -> 16k mono 线性插值 44.1k 立体声
- *       -> 1s 环形缓冲(200ms 预灌) -> audio_play_pcm(44.1k 立体声) 本地回放。
+ *       -> 1s 环形缓冲(300ms 启动预灌/50ms 低水位迟滞) -> audio_play_pcm(44.1k 立体声) 本地回放。
  *
  * 设计要点:
  *  - 采集与回放各一个常驻任务, LVGL 线程只轮询 voice_loop_get_level() 驱动 VU/嘴型;
@@ -45,7 +45,10 @@ static const char *TAG = "VLOOP";
 #define VL_CAP_BYTES          (VL_CAP_FRAMES * 4)
 
 #define VL_RING_FRAMES        44100 /* 1s 44.1k 立体声 */
-#define VL_PREFILL_FRAMES     8820  /* 200ms 预灌, 吸收启动抖动 */
+/* 预灌门(迟滞): 一轮/一句开始时要攒到 300ms 才出声; 出声后低到 50ms 仍继续播,
+ * 只有真的抽干才停。避免旧版"每次掉到 200ms 下限就重新攒 200ms"把抖动放大成掉帧。 */
+#define VL_PREFILL_START_FRAMES   13230 /* 300ms, 仅启动/重开时使用 */
+#define VL_PREFILL_RESUME_FRAMES  2205  /* 50ms, 播放中的低水位门 */
 #define VL_PLAY_CHUNK_FRAMES  1024  /* 消费粒度 ≈23ms */
 #define VL_PROD_CHUNK_FRAMES  1024  /* 生产粒度 */
 
@@ -147,6 +150,8 @@ static uint32_t s_play_stall_max_ms;   /* 最大超时量(ms) */
 static int64_t  s_play_prev_us;        /* 上一块启动时刻 */
 static size_t   s_play_prev_n;         /* 上一块帧数 */
 static uint32_t s_play_urg_seen;       /* 上一块播放时的欠载计数快照 */
+/* 预灌门迟滞状态: false=本句/本轮尚未出声(需攒到 START 阈值); true=已出声(低到 RESUME 才停) */
+static bool     s_prefill_started;
 /* 补料等待(含 <300ms 的短抽干): 反映"环内真的空了", 与抢占分开计 */
 static uint32_t s_play_starve_episodes;
 static uint32_t s_play_starve_total_ms;
@@ -301,6 +306,7 @@ static void vl_player_finish(const char *reason, bool completed)
     s_play_prev_us = 0;
     s_play_prev_n = 0;
     s_play_urg_seen = 0;
+    s_prefill_started = false;
     s_play_starve_episodes = 0;
     s_play_starve_total_ms = 0;
     s_play_starve_max_ms = 0;
@@ -363,8 +369,11 @@ static void vl_player_task(void *arg)
 
         if (s_play_frames > 0 && !eof && cnt < s_play_min_cnt) s_play_min_cnt = cnt;
 
+        /* 预灌门(迟滞): 未出声前要攒到 START(300ms); 已出声后只要 ≥RESUME(50ms) 就继续播,
+         * 避免每次抖动都被重新攒 200ms 放大成掉帧。 */
+        size_t gate = s_prefill_started ? VL_PREFILL_RESUME_FRAMES : VL_PREFILL_START_FRAMES;
         /* 预灌不足且未灌完: 等生产端补料, 期间统计欠载 */
-        if (!eof && cnt < VL_PREFILL_FRAMES) {
+        if (!eof && cnt < gate) {
             int64_t now = esp_timer_get_time();
             if (wait_since == 0) {
                 wait_since = now;
@@ -394,6 +403,7 @@ static void vl_player_task(void *arg)
             continue;
         }
         idle_since = 0;
+        s_prefill_started = true;   /* 已跨过启动门, 之后按低水位门判断 */
         if (wait_since != 0) {
             /* 补料恢复: 记账本段真实等待时长(阈值以上已单列欠载, 这里只记剩余) */
             uint32_t ms = (uint32_t)((esp_timer_get_time() - wait_since) / 1000);
@@ -494,6 +504,7 @@ static void vl_dl_start_stream(uint8_t kind)
     s_play_prev_us = 0;
     s_play_prev_n = 0;
     s_play_urg_seen = 0;
+    s_prefill_started = false;
     s_play_stall = 0;
     s_play_stall_max_ms = 0;
     s_play_starve_episodes = 0;
