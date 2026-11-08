@@ -135,8 +135,10 @@ static uint32_t s_play_underrun;
 static int s_play_io_err;
 /* 下行灌入统计(按轮汇总; 异常仍逐条) */
 static uint32_t s_dl_feed_n;           /* 本轮灌入块数 */
-static uint32_t s_dl_feed_ms_sum;      /* 单块灌入用时累计 */
+static uint32_t s_dl_feed_ms_sum;      /* 单块灌入用时累计(不含背压) */
 static uint32_t s_dl_feed_ms_max;
+static uint32_t s_dl_wait_ms_sum;      /* 单块等待环空间的背压累计 */
+static uint32_t s_dl_wait_ms_max;
 /* 回放诊断: 区分“环内欠载”与“播放任务被抢占/调度延迟” */
 static uint32_t s_play_min_cnt = 0xFFFFFFFFu;  /* 回放期间环内最低水位(帧), 0xFFFFFFFF=未采到 */
 static uint32_t s_play_stall;          /* 相邻块启动间隔超出预期 20ms 的次数(无欠载时) */
@@ -184,6 +186,8 @@ static void vl_ring_reset(void)
     xSemaphoreGive(s_ring_mux);
 }
 
+static uint32_t s_ring_wait_ms;       /* 生产者等待环空间累计(背压, 属正常流控) */
+
 static bool vl_ring_wait_space(size_t n, size_t limit)
 {
     if (limit > s_ring_cap) limit = s_ring_cap;
@@ -200,6 +204,7 @@ static bool vl_ring_wait_space(size_t n, size_t limit)
                      (unsigned)cnt, (unsigned)s_ring_cap, waited_ms);
         }
         waited_ms += 10;
+        s_ring_wait_ms += 10;   /* 计入背压, 用于把"正常等待消费者"从灌入耗时里剔除 */
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
@@ -279,14 +284,18 @@ static void vl_player_finish(const char *reason, bool completed)
                           (unsigned)s_play_stall, (unsigned)s_play_stall_max_ms);
         }
     } else {
-        ESP_LOGI(TAG, "VLOOP 下行轮汇总: 块=%u 播放=%ums 灌入平均=%ums(最大%ums) 欠载=0 写失败=0",
+        ESP_LOGI(TAG, "VLOOP 下行轮汇总: 块=%u 播放=%ums 灌入平均=%ums(最大%ums) 背压平均=%ums(最大%ums) 欠载=0 写失败=0",
                  (unsigned)s_dl_feed_n, (unsigned)play_ms,
                  (unsigned)(s_dl_feed_n ? s_dl_feed_ms_sum / s_dl_feed_n : 0),
-                 (unsigned)s_dl_feed_ms_max);
+                 (unsigned)s_dl_feed_ms_max,
+                 (unsigned)(s_dl_feed_n ? s_dl_wait_ms_sum / s_dl_feed_n : 0),
+                 (unsigned)s_dl_wait_ms_max);
     }
     s_dl_feed_n = 0;
     s_dl_feed_ms_sum = 0;
     s_dl_feed_ms_max = 0;
+    s_dl_wait_ms_sum = 0;
+    s_dl_wait_ms_max = 0;
     s_play_min_cnt = 0xFFFFFFFFu;
     s_play_prev_us = 0;
     s_play_prev_n = 0;
@@ -769,6 +778,7 @@ static size_t vl_produce_stream(const int16_t *src, size_t n, bool *ok, uint32_t
 {
     size_t out_frames = 0;
     int64_t t0 = esp_timer_get_time();
+    uint32_t wait0 = s_ring_wait_ms;
     *ok = true;
     *feed_ms = 0;
     if (n == 0) return 0;
@@ -811,6 +821,11 @@ static size_t vl_produce_stream(const int16_t *src, size_t n, bool *ok, uint32_t
     }
 
     *feed_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+    /* 剔除等待环空间的背压时间: 背压=环已灌满, 属正常流控, 不算"灌入慢" */
+    uint32_t waited = s_ring_wait_ms - wait0;
+    s_dl_wait_ms_sum += waited;
+    if (waited > s_dl_wait_ms_max) s_dl_wait_ms_max = waited;
+    *feed_ms = (*feed_ms > waited) ? (*feed_ms - waited) : 0;
     s_dl_feed_n++;
     s_dl_feed_ms_sum += *feed_ms;
     if (*feed_ms > s_dl_feed_ms_max) s_dl_feed_ms_max = *feed_ms;
