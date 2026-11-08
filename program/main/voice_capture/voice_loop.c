@@ -117,8 +117,7 @@ typedef struct {
 static SemaphoreHandle_t s_dl_mux;
 static SemaphoreHandle_t s_dl_sem;
 static vl_dl_req_t s_dl_q[VL_DL_Q_LEN];
-static size_t   s_dl_q_head;
-static size_t   s_dl_q_tail;
+static size_t   s_dl_q_head;   /* 队头(最老一块): 入队下标 = (head+cnt)%LEN, 出队从 head 取并推进 */
 static size_t   s_dl_q_cnt;
 /* 连续流状态: 只在一轮 TTS 首块启动、整轮结束收尾 */
 static volatile bool s_dl_stream;
@@ -550,8 +549,8 @@ static void vl_dl_drop_queue(bool notify)
         bool have = false;
         xSemaphoreTake(s_dl_mux, portMAX_DELAY);
         if (s_dl_q_cnt > 0) {
-            req = s_dl_q[s_dl_q_tail];
-            s_dl_q_tail = (s_dl_q_tail + 1) % VL_DL_Q_LEN;
+            req = s_dl_q[s_dl_q_head];
+            s_dl_q_head = (s_dl_q_head + 1) % VL_DL_Q_LEN;
             s_dl_q_cnt--;
             have = true;
         }
@@ -585,8 +584,8 @@ static void vl_dl_producer_task(void *arg)
             bool end = false;
             xSemaphoreTake(s_dl_mux, portMAX_DELAY);
             if (s_dl_q_cnt > 0) {
-                req = s_dl_q[s_dl_q_tail];
-                s_dl_q_tail = (s_dl_q_tail + 1) % VL_DL_Q_LEN;
+                req = s_dl_q[s_dl_q_head];
+                s_dl_q_head = (s_dl_q_head + 1) % VL_DL_Q_LEN;
                 s_dl_q_cnt--;
                 have = true;
             } else if (s_dl_end_req && s_dl_stream && s_phase == VL_PHASE_PLAY) {
