@@ -14,6 +14,7 @@ idf_component_register(
             "./ble/ble.c"
             "./ble/ai_session.c"
             "./audio/audio.c"
+            "./audio/audio_diag.c"
             "./voice_capture/voice_capture.c"
             "./voice_capture/voice_loop.c"
             "./nfc/nfc.c"

@@ -30,6 +30,7 @@
 #include "custom.h"
 #include "time_sync.h"
 #include "audio.h"
+#include "audio_diag.h"
 #include "voice_capture.h"
 #include "nfc.h"
 #include "nfc_action.h"
@@ -389,4 +390,8 @@ void app_main(void)
             ESP_LOGW(MAIN_TAG, "栈水位监控启动失败: %s", esp_err_to_name(wm_ret));
         }
     }
+
+    /* 音频隔离实验(可一键关闭): 见 audio/audio_diag.h 的 AUDIO_DIAG_ENABLE。
+     * 宏为 0 时该函数为空, 产品行为完全不变。 */
+    audio_diag_start();
 }
