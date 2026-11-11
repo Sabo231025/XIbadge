@@ -98,6 +98,7 @@ class PcmStreamResampler(private val inRate: Int, private val outRate: Int = Ble
                 s1 = AudioUtils.le16(chunk, (idx + 1) * 2).toDouble()
             }
             val v = (s0 * (1.0 - frac) + s1 * frac).toInt().coerceIn(-32768, 32767)
+            if (w + 4 > out.size) break   // 硬边界: 容量异常时宁可推迟到下一块, 也不越界
             out[w] = v.toByte()
             out[w + 1] = (v shr 8).toByte()
             out[w + 2] = v.toByte()   // 单声道 → 立体声：L = R
@@ -111,9 +112,16 @@ class PcmStreamResampler(private val inRate: Int, private val outRate: Int = Ble
         return if (w == out.size) out else out.copyOf(w)
     }
 
-    /** 预估输出字节数上界（多退少补，避免逐次扩容） */
+    /**
+     * 预估输出字节数上界（多退少补，避免逐次扩容）。
+     *
+     * 必须按**最坏情况**估: 块尾 `pos` 会回退到 `g0-2` 附近, 因此实际输出点数比
+     * `(n-1)/step` 多出约 `2/step + 1` 个; 升采样(step<1)时缺口最大。
+     * 历史 bug: 旧公式只给 +2 个样本余量, 16k→44.1k 时块尾多写 2 个样本,
+     * 直接 ArrayIndexOutOfBoundsException(见 TTS 改 16k 后的崩溃)。
+     */
     private fun estimateOutBytes(n: Int): Int {
-        val samples = ((n - 1) / step + 2).toInt().coerceAtLeast(0)
+        val samples = ((n + 2) / step + 3).toInt().coerceAtLeast(1)
         return samples * 4
     }
 }
@@ -170,6 +178,7 @@ class PcmMonoResampler(
                 s1 = AudioUtils.le16(chunk, (idx + 1) * 2).toDouble()
             }
             val v = (s0 * (1.0 - frac) + s1 * frac).toInt().coerceIn(-32768, 32767)
+            if (w + 2 > out.size) break   // 硬边界: 容量异常时宁可推迟到下一块, 也不越界
             out[w] = v.toByte()
             out[w + 1] = (v shr 8).toByte()
             w += 2
@@ -181,8 +190,9 @@ class PcmMonoResampler(
         return if (w == out.size) out else out.copyOf(w)
     }
 
+    /** 同 PcmStreamResampler: 按最坏情况估, 升采样时块尾会多出 2/step+1 个输出点 */
     private fun estimateOutBytes(n: Int): Int {
-        val samples = ((n - 1) / step + 2).toInt().coerceAtLeast(0)
+        val samples = ((n + 2) / step + 3).toInt().coerceAtLeast(1)
         return samples * 2
     }
 }
@@ -242,6 +252,7 @@ class PcmStereoResampler(
             val l = l0 + (l1 - l0) * frac
             val r = r0 + (r1 - r0) * frac
             val v = ((l + r) / 2.0).toInt().coerceIn(-32768, 32767)
+            if (w + 2 > out.size) break   // 硬边界: 容量异常时宁可推迟到下一块, 也不越界
             out[w] = v.toByte()
             out[w + 1] = (v shr 8).toByte()
             w += 2
@@ -254,8 +265,9 @@ class PcmStereoResampler(
         return if (w == out.size) out else out.copyOf(w)
     }
 
+    /** 同 PcmStreamResampler: 按最坏情况估, 相同时基下 step 变化也不会越界 */
     private fun estimateOutBytes(n: Int): Int {
-        val samples = ((n - 1) / step + 2).toInt().coerceAtLeast(0)
+        val samples = ((n + 2) / step + 3).toInt().coerceAtLeast(1)
         return samples * 2
     }
 }
