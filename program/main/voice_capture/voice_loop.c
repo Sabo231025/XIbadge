@@ -44,7 +44,7 @@ static const char *TAG = "VLOOP";
 #define VL_CAP_FRAMES         4800  /* 108.8ms; 必须是 DMA 240 帧的整数倍 */
 #define VL_CAP_BYTES          (VL_CAP_FRAMES * 4)
 
-#define VL_RING_FRAMES        44100 /* 1s 44.1k 立体声 */
+#define VL_RING_FRAMES        88200 /* 2s 44.1k 立体声: APP 按句爆发式供数, 1s 环会周期性见底 */
 /* 预灌门(迟滞): 一轮/一句开始时要攒到 300ms 才出声; 出声后低到 50ms 仍继续播,
  * 只有真的抽干才停。避免旧版"每次掉到 200ms 下限就重新攒 200ms"把抖动放大成掉帧。 */
 #define VL_PREFILL_START_FRAMES   13230 /* 300ms, 仅启动/重开时使用 */
@@ -103,9 +103,9 @@ static bool     s_play_is_dl;          /* 本次回放来自手机下行(TTS) */
 #define VL_DL_STEREO44 1
 
 /* 下行连续流: 一轮 TTS 的所有块追加进同一个环/同一条回放会话, 块边界不再是断点。
- * 预读上限 700ms: 环 1s 内留 300ms 写入余量, 让 App 开头 2.5× 预灌能真正沉淀成
- * 深缓冲(稳态靠背压把供速拉回 ~1.0×), 吸收 TTS 合成停顿与空口抖动。 */
-#define VL_DL_LOOKAHEAD_FRAMES  30870
+ * 预读上限 1.4s(配合 2s 环): 实测 APP 供数有 0.5–0.77s 的空口空档, 1s 环 + 700ms 上限
+ * 时环内最低水位会掉到 226ms, 抬高上限让开头 2.5× 预灌沉淀成更深的缓冲。 */
+#define VL_DL_LOOKAHEAD_FRAMES  61740
 #define VL_DL_Q_LEN             16
 
 /* 下行块请求队列: 零拷贝, 所有权在返回 ESP_OK 时转给本模块(灌入完成/丢弃后 free) */
@@ -620,8 +620,11 @@ static void vl_dl_producer_task(void *arg)
                 continue;
             }
 
-            /* 新一轮(或上一轮已收尾): 启动连续流, 一轮只做一次 */
-            bool new_round = (!s_dl_stream || s_phase != VL_PHASE_PLAY || s_ring_eof);
+            /* 新一轮(或上一轮已收尾): 启动连续流, 一轮只做一次。
+             * 注意: 不能用 s_ring_eof 判定新轮 —— APP 文本朗读路径每句末都会请求收尾,
+             * EOF 置位时上一句尾部往往还在播, 此时新句到达若重置环, 会直接丢掉未播尾部
+             * (实测对账 -226ms/-593ms/-1727ms), 且每次都要等旧轮结束再重新预灌。 */
+            bool new_round = (!s_dl_stream || s_phase != VL_PHASE_PLAY);
             if (new_round && s_cancel) {
                 if (s_start_req || s_pending_start) {
                     /* 按键打断仍是当前意图: 保留取消, 本块按残留丢弃 */
@@ -662,6 +665,12 @@ static void vl_dl_producer_task(void *arg)
                 ESP_LOGW(TAG, "下行块格式变化(%u->%u), 重置整条流",
                          (unsigned)s_dl_stream_kind, (unsigned)req.kind);
                 vl_dl_start_stream(req.kind);
+            }
+
+            if (!new_round && s_ring_eof) {
+                /* 上一句已置 EOF 但尾部还没播完: 新块直接续在环尾, 必须清 EOF,
+                 * 否则消费者播到环空就收尾, 后面的数据留在环里没人播。 */
+                s_ring_eof = false;
             }
 
             size_t out_frames = 0;

@@ -2,7 +2,7 @@
 <resources>
     <!-- 品牌主色 (Material Blue 600) — 与 ui/theme/Color.kt LightColorScheme.primary 对齐 -->
     <color name="brand_primary">#FF2563EB</color>
-    <!-- SplashScreen 背景 (浅色) — 与 LightColorScheme.background (#F9FAFB) 对齐 -->
-    <color name="splash_bg">#FFF9FAFB</color>
+    <!-- SplashScreen 背景 (浅色) — 与 LightColorScheme.background (#F4F6FB) 对齐 -->
+    <color name="splash_bg">#FFF4F6FB</color>
     <color name="black">#FF000000</color>
 </resources>

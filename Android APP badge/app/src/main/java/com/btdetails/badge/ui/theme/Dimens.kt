@@ -38,17 +38,17 @@ object BadgeSpacing {
 
 object BadgeRadius {
     /** 大卡片 */
-    val card: Dp = 20.dp
+    val card: Dp = 24.dp
     /** 卡片内嵌块（状态块/输入容器） */
-    val inner: Dp = 12.dp
+    val inner: Dp = 16.dp
     /** 输入框 */
-    val input: Dp = 12.dp
+    val input: Dp = 16.dp
     /** 胶囊（chip / 圆点按钮） */
     val pill: Dp = 999.dp
     /** 底部弹层 */
-    val sheet: Dp = 28.dp
+    val sheet: Dp = 32.dp
     /** 图片预览 */
-    val image: Dp = 16.dp
+    val image: Dp = 20.dp
 
     val cardShape = RoundedCornerShape(card)
     val innerShape = RoundedCornerShape(inner)
@@ -65,13 +65,13 @@ object BadgeSizes {
     /** 独立图标 */
     val icon: Dp = 24.dp
     /** 页面垂直边距 */
-    val pagePadV: Dp = 16.dp
+    val pagePadV: Dp = 20.dp
     /** 卡片间距 */
     val cardGap: Dp = 16.dp
     /** 卡片内边距（大卡） */
-    val cardPad: Dp = 20.dp
+    val cardPad: Dp = 22.dp
     /** 卡片内边距（紧凑卡） */
-    val cardPadCompact: Dp = 16.dp
+    val cardPadCompact: Dp = 18.dp
     /** 主按钮高度 */
     val buttonHeight: Dp = 48.dp
 }

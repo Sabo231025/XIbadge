@@ -31,6 +31,9 @@ void backlight_apply_percent(uint8_t percent);
 /** @brief 读取当前激活亮度 (1..100) */
 uint8_t backlight_get_percent(void);
 
+/** @brief 背光是否处于熄灭态(自动熄屏或睡眠强制熄灭) */
+bool backlight_is_off(void);
+
 /**
  * @brief 标记一次用户活动（任务上下文中调用）
  *

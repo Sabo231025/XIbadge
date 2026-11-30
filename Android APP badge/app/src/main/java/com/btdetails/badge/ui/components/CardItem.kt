@@ -1,20 +1,24 @@
 package com.btdetails.badge.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -45,23 +49,37 @@ fun CardItem(
     Surface(
         modifier = modifier.fillMaxWidth().testTag("card_$title"),
         shape = BadgeRadius.cardShape,
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
         onClick = onClick ?: {},
         enabled = onClick != null,
     ) {
         Column(
             Modifier.fillMaxWidth().padding(BadgeSizes.cardPad),
-            verticalArrangement = Arrangement.spacedBy(BadgeSpacing.sm),
+            verticalArrangement = Arrangement.spacedBy(BadgeSpacing.md),
         ) {
-            Row(horizontalArrangement = Arrangement.Center) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(BadgeSizes.iconInline),
-                )
-                Spacer(Modifier.width(BadgeSpacing.xs))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Surface(
+                    modifier = Modifier.size(36.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(BadgeSizes.iconInline),
+                        )
+                    }
+                }
+                Spacer(Modifier.width(BadgeSpacing.md))
                 androidx.compose.material3.Text(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
@@ -90,21 +108,24 @@ fun SectionTitle(
     text: String,
     modifier: Modifier = Modifier,
 ) {
-    Column(
+    Row(
         modifier = modifier
             .fillMaxWidth()
             .semantics { heading() }
-            .padding(top = BadgeSpacing.xl, bottom = BadgeSpacing.xs),
+            .padding(top = BadgeSpacing.xl, bottom = BadgeSpacing.sm),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(BadgeSpacing.sm),
     ) {
+        Spacer(
+            Modifier
+                .width(3.dp)
+                .height(18.dp)
+                .background(MaterialTheme.colorScheme.primary, BadgeRadius.pillShape)
+        )
         androidx.compose.material3.Text(
             text = text,
             style = MaterialTheme.typography.titleLarge,
             color = MaterialTheme.colorScheme.onBackground,
-        )
-        Spacer(Modifier.height(BadgeSpacing.xs))
-        HorizontalDivider(
-            thickness = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
         )
     }
 }

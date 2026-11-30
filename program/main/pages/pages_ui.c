@@ -1,4 +1,4 @@
-/* Aux UI pages: toast / error box / status bar / BLE page / video page / about page / NFC pages / voice overlay / home quick btns / setup wizard
+/* Aux UI pages: toast / error box / status bar / BLE page / video page / about page / NFC pages / voice overlay / home quick btns
  * P5.3: split from pages.c (independent compilation unit).
  */
 #include "lvgl.h"
@@ -24,7 +24,6 @@
 #include "voice_capture.h"
 #include "video_player.h"
 #include "time.h"
-#include "time_sync.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_chip_info.h"
@@ -33,6 +32,7 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_app_desc.h"
+#include "esp_random.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -207,9 +207,13 @@ static void ui_status_bar_refresh(void)
     snprintf(buf, sizeof(buf), "%02d:%02d", tm_info.tm_hour, tm_info.tm_min);
     lv_label_set_text(s_st_time, buf);
 
-    bool w = wifi_is_connected();
+    /* 未启动/未连接=灰, 启动中=黄, 已拿到 IP=绿 */
+    wifi_state_t ws = wifi_get_state();
+    uint32_t wifi_color = (ws == WIFI_STATE_CONNECTED)  ? 0x40E040
+                        : (ws == WIFI_STATE_STARTING)   ? 0xF0C040
+                                                        : 0x888888;
     lv_label_set_text(s_st_wifi, LV_SYMBOL_WIFI);
-    lv_obj_set_style_text_color(s_st_wifi, w ? lv_color_hex(0x40E040) : lv_color_hex(0x888888), 0);
+    lv_obj_set_style_text_color(s_st_wifi, lv_color_hex(wifi_color), 0);
 
     bool b = ble_is_connected();
     lv_label_set_text(s_st_ble, "BT");
@@ -730,6 +734,51 @@ static lv_obj_t *s_about_overlay = NULL;
 static lv_obj_t *s_about_label = NULL;
 static lv_timer_t *s_about_timer = NULL;
 
+/* SD 容量查询: fatfs_get_space() 内部 f_getfree 要遍历 FAT(大卡几十~几百 ms)
+ * 且持全局 fatfs 锁, 放在 LVGL 定时器里会卡音频/触摸。改为 worker 异步查询,
+ * UI 每秒只读缓存; 进页面查一次, 之后每 30 秒刷新一次。 */
+typedef struct {
+    bool     done;    /* 是否至少完成过一次查询 */
+    bool     ok;      /* 查询成功且 total>0 */
+    uint64_t total;
+    uint64_t free_b;
+} about_sd_cache_t;
+
+static about_sd_cache_t s_about_sd_cache;
+static portMUX_TYPE     s_about_sd_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool    s_about_sd_fetching = false;
+static lv_timer_t      *s_about_sd_timer = NULL;
+
+static void about_sd_fetch_job(void *arg)
+{
+    LV_UNUSED(arg);
+    uint64_t total = 0, free_b = 0;
+    esp_err_t e = fatfs_get_space(&total, &free_b);
+    taskENTER_CRITICAL(&s_about_sd_mux);
+    s_about_sd_cache.done   = true;
+    s_about_sd_cache.ok     = (e == ESP_OK && total > 0);
+    s_about_sd_cache.total  = total;
+    s_about_sd_cache.free_b = free_b;
+    taskEXIT_CRITICAL(&s_about_sd_mux);
+    s_about_sd_fetching = false;
+}
+
+static void about_sd_request(void)
+{
+    if (s_about_sd_fetching) return;
+    s_about_sd_fetching = true;
+    if (!pages_worker_submit(about_sd_fetch_job, NULL)) {
+        /* worker 池忙: 不在 UI 线程同步做 I/O, 下个刷新周期再试 */
+        s_about_sd_fetching = false;
+    }
+}
+
+static void about_sd_timer_cb(lv_timer_t *t)
+{
+    LV_UNUSED(t);
+    about_sd_request();
+}
+
 static void about_format_mac(const uint8_t m[6], char *buf, size_t n)
 {
     snprintf(buf, n, "%02X:%02X:%02X:%02X:%02X:%02X",
@@ -785,12 +834,17 @@ static void ui_about_refresh(void)
         }
     }
 
-    /* SD 卡容量(通过 FatFS f_getfree, newlib 无 statvfs) */
-    uint64_t sd_total = 0, sd_free = 0;
-    if (fatfs_get_space(&sd_total, &sd_free) == ESP_OK && sd_total > 0) {
+    /* SD 卡容量: 只读 worker 查询好的缓存, 不在 UI 线程遍历 FAT */
+    about_sd_cache_t sd;
+    taskENTER_CRITICAL(&s_about_sd_mux);
+    sd = s_about_sd_cache;
+    taskEXIT_CRITICAL(&s_about_sd_mux);
+    if (!sd.done) {
+        p += snprintf(p, end - p, "SD 卡: 读取中...\n");
+    } else if (sd.ok) {
         p += snprintf(p, end - p, "SD 卡: %.1f GB / 剩余 %.1f GB\n",
-                      (double)sd_total / (1024 * 1024 * 1024),
-                      (double)sd_free / (1024 * 1024 * 1024));
+                      (double)sd.total / (1024 * 1024 * 1024),
+                      (double)sd.free_b / (1024 * 1024 * 1024));
     } else {
         p += snprintf(p, end - p, "SD 卡: 未挂载\n");
     }
@@ -884,6 +938,8 @@ void ui_about_page_open(void)
     fonts_apply_cn(s_about_label);
 
     ui_about_refresh();
+    about_sd_request();   /* 进页面取一次, 之后由 30s 定时器刷新 */
+    s_about_sd_timer = lv_timer_create(about_sd_timer_cb, 30000, NULL);
     page_enable_swipe_back(s_about_overlay, ui_about_page_close);
     s_about_timer = lv_timer_create(ui_about_timer_cb, 1000, NULL);
 }
@@ -891,6 +947,7 @@ void ui_about_page_open(void)
 void ui_about_page_close(void)
 {
     if (s_about_timer) { lv_timer_del(s_about_timer); s_about_timer = NULL; }
+    if (s_about_sd_timer) { lv_timer_del(s_about_sd_timer); s_about_sd_timer = NULL; }
     ui_overlay_close_async(&s_about_overlay);
     s_about_label = NULL;
     ui_status_bar_set_visible(true);
@@ -1809,88 +1866,127 @@ static void ui_home_mic_cb(lv_event_t *e)
 
 /* ---------- 首页手势: 上/下滑切换壁纸, 左滑进入功能列表 ---------- */
 #define HOME_WP_MAX 16
-static char s_home_wp_names[HOME_WP_MAX][FAT_IMG_NAME_LEN];
-static int  s_home_wp_count = 0;
 static char s_home_wp_current[FAT_IMG_NAME_LEN];  /* 本次会话最后设置的壁纸(连滑定位用) */
 
 /* 切壁纸的 SD 枚举/NVS 写放在 worker 线程执行, LVGL 线程只受理手势。原因:
  * 1. LVGL 任务栈 10KB, FATFS+SDSPI 调用链很深, 在里面枚举 SD 有栈溢出重启风险;
  * 2. 卡接触不良时一次读失败要等数百 ms 超时, 会把 LVGL 线程整段冻住 → 界面卡顿。
  * toast 经 ui_toast_async 转回 LVGL 线程(ui_toast 直接操作对象, 非线程安全)。 */
-typedef struct { int dir; } home_wp_job_t;
+typedef struct {
+    int dir;             /* 顺序模式: +1 下一张 / -1 上一张 */
+    bool random;         /* true = 随机挑一张(保证与当前不同) */
+    bool cancel_media;   /* 手动换壁纸=true(先取消 NFC 触发的媒体); 自动轮播=false */
+    /* 名单放任务内: worker 池有 2 个线程, 自动轮播与手动滑动可能同时跑,
+     * 用静态数组会互相覆盖。~770B 堆内存, 任务结束即释放。 */
+    char names[HOME_WP_MAX][FAT_IMG_NAME_LEN];
+} home_wp_job_t;
 
 static void home_wp_job_exec(void *arg)
 {
     home_wp_job_t *j = arg;
     int dir = j->dir;
-    free(j);
+    bool random = j->random;
+    bool cancel_media = j->cancel_media;
+    int count = 0;
 
     /* 手动滑动换壁纸 = 显式取消点: 停掉上一次刷卡动作的媒体(含音频/视频)。
-     * 在 worker 线程调用, 下面的 GIF 重试逻辑继续保证覆盖层确实被拆除。 */
-    nfc_action_cancel_current();
-
-    if (gif_wallpaper_is_active()) {
-        /* GIF 帧解码跑在 LVGL 线程里会长期持有 LVGL 锁, gif_wallpaper_stop
-         * 单次尝试(300ms 超时)经常拿不到锁而"放弃拆除" —— 此前不重试,
-         * GIF 覆盖层一直盖在新壁纸上面, 表现为"滑到 GIF 后上下切不动"。
-         * 帧与帧之间有空隙, 循环重试直到确认拆除; 仍失败则提示用户再滑一次。 */
-        int tries = 0;
-        while (gif_wallpaper_is_active() && tries < 10) {
-            gif_wallpaper_stop();
-            if (gif_wallpaper_is_active()) vTaskDelay(pdMS_TO_TICKS(80));
-            tries++;
-        }
-        if (gif_wallpaper_is_active()) {
-            ui_toast_async("GIF 壁纸停止中, 请再滑一次");
-            return;   /* 不在 GIF 底下切换, 避免切了也看不见 */
-        }
+     * 在 worker 线程调用, 下面的 GIF 重试逻辑继续保证覆盖层确实被拆除。
+     * 自动轮播不取消媒体(轮播回调已避开"正在播放"的时段)。 */
+    if (cancel_media) {
+        nfc_action_cancel_current();
     }
 
-    s_home_wp_count = 0;
     fatfs_lock();
     DIR *d = opendir(IMG_BASE_PATH);
     if (d != NULL) {
         struct dirent *ent;
-        while ((ent = readdir(d)) != NULL && s_home_wp_count < HOME_WP_MAX) {
+        while ((ent = readdir(d)) != NULL && count < HOME_WP_MAX) {
             const char *dot = strrchr(ent->d_name, '.');
             /* 壁纸走 JPEG 解码链路, 只收 .jpg/.jpeg(.png/.gif DecodeImg 解不了) */
             if (dot == NULL || (strcasecmp(dot, ".jpg") != 0 && strcasecmp(dot, ".jpeg") != 0)) {
                 continue;
             }
-            strlcpy(s_home_wp_names[s_home_wp_count], ent->d_name, FAT_IMG_NAME_LEN);
-            s_home_wp_count++;
+            strlcpy(j->names[count], ent->d_name, FAT_IMG_NAME_LEN);
+            count++;
         }
         closedir(d);
     }
     fatfs_unlock();
 
     const char *toast = NULL;
-    if (s_home_wp_count == 0) {
+    if (count == 0) {
         toast = "SD 卡上没有 JPG 壁纸";
+    } else if (count == 1) {
+        /* 只有一张: 无需切换(避免每轮都白写 NVS 并整屏重解一遍) */
     } else {
+        /* 确实要切图了, 先拆掉可能正在播放的 GIF 覆盖层, 否则新壁纸会被盖住。
+         * GIF 帧解码跑在 LVGL 线程里会长期持有 LVGL 锁, gif_wallpaper_stop
+         * 单次尝试(300ms 超时)经常拿不到锁而"放弃拆除", 帧与帧之间有空隙,
+         * 循环重试直到确认拆除。 */
+        if (gif_wallpaper_is_active()) {
+            int tries = 0;
+            while (gif_wallpaper_is_active() && tries < 10) {
+                gif_wallpaper_stop();
+                if (gif_wallpaper_is_active()) vTaskDelay(pdMS_TO_TICKS(80));
+                tries++;
+            }
+            if (gif_wallpaper_is_active()) {
+                ui_toast_async("GIF 壁纸停止中, 请再试一次");
+                return;
+            }
+        }
+
         /* 定位当前壁纸: 优先用本次会话最后设置的(连滑时 NVS 异步解码尚未刷新
          * img_filename), 否则用 NVS 记录的文件名; 都找不到就从第 0 张开始 */
         char nvs_cur[FAT_IMG_NAME_LEN];
         nvs_img_filename_copy(nvs_cur, sizeof(nvs_cur));
         const char *cur_name = (s_home_wp_current[0] != '\0') ? s_home_wp_current : nvs_cur;
         int cur = 0;
-        for (int i = 0; i < s_home_wp_count; i++) {
-            if (cur_name[0] != '\0' && strcasecmp(s_home_wp_names[i], cur_name) == 0) {
+        for (int i = 0; i < count; i++) {
+            if (cur_name[0] != '\0' && strcasecmp(j->names[i], cur_name) == 0) {
                 cur = i;
                 break;
             }
         }
-        int next = (cur + dir + s_home_wp_count) % s_home_wp_count;
-        char *name = s_home_wp_names[next];
+        int next;
+        if (random) {
+            do {
+                next = (int)(esp_random() % (uint32_t)count);
+            } while (next == cur);
+        } else {
+            next = (cur + dir + count) % count;
+        }
+        char *name = j->names[next];
 
-        nvs_change_img(name);
+        /* 手动切换: 立即落盘; 自动轮播: 只改 RAM, 由关闭轮播/熄屏/关机时统一落一次 */
+        if (cancel_media) {
+            nvs_change_img(name);
+        } else {
+            app_img_set_current_ram(name);
+        }
         strncpy(s_home_wp_current, name, sizeof(s_home_wp_current) - 1);
         s_home_wp_current[sizeof(s_home_wp_current) - 1] = '\0';
         app_img_change();
         toast = name;
     }
-    if (toast) {
+    /* 自动轮播不弹 toast: 否则每 N 秒在首页闪一次文件名 */
+    if (toast && cancel_media) {
         ui_toast_async(toast);
+    }
+    free(j);
+}
+
+/* 壁纸轮播用: 自动切到下一张(random=false)或随机一张(random=true)。
+ * 与手势切换共用同一套 worker 逻辑; 不取消正在播放的媒体。 */
+void ui_home_wallpaper_next(bool random)
+{
+    home_wp_job_t *j = malloc(sizeof(*j));
+    if (j == NULL) return;
+    j->dir = 1;
+    j->random = random;
+    j->cancel_media = false;
+    if (!pages_worker_submit(home_wp_job_exec, j)) {
+        free(j);
     }
 }
 
@@ -1899,6 +1995,8 @@ static void home_wallpaper_switch(int dir)
     home_wp_job_t *j = malloc(sizeof(*j));
     if (j == NULL) return;
     j->dir = dir;
+    j->random = false;
+    j->cancel_media = true;
     if (!pages_worker_submit(home_wp_job_exec, j)) {
         free(j);
     }
@@ -2011,7 +2109,6 @@ static void funclist_go_nfc(lv_event_t *e)      { LV_UNUSED(e); ui_nfc_page_open
 static void funclist_go_nfcbind(lv_event_t *e)  { LV_UNUSED(e); ui_nfc_page_open_bind(); }
 static void funclist_go_settings(lv_event_t *e) { LV_UNUSED(e); app_settings_page_open(); }
 static void funclist_go_about(lv_event_t *e)    { LV_UNUSED(e); ui_about_page_open(); }
-static void funclist_go_wizard(lv_event_t *e)   { LV_UNUSED(e); ui_setup_wizard_open(); }
 
 static void funclist_go_gifstop(lv_event_t *e)
 {
@@ -2144,341 +2241,7 @@ void ui_funclist_open(void)
     funclist_add_item(list, LV_SYMBOL_SETTINGS, "设置",             funclist_go_settings);
     funclist_add_item(list, LV_SYMBOL_STOP,     "停止动态壁纸",     funclist_go_gifstop);
     funclist_add_item(list, LV_SYMBOL_LIST,     "关于/诊断",        funclist_go_about);
-    funclist_add_item(list, LV_SYMBOL_OK,       "首次配置向导",     funclist_go_wizard);
 
     /* 退出只走显式关闭按钮: 滑动退出在圆屏上会与列表滚动/条目点击互相干扰
      * (滚动中删除对象还引发过 UAF 崩溃), 已按用户要求移除。 */
 }
-
-/* ---------- 首次配置向导(WiFi + 时间同步 + BLE 配对) ----------
- * 首次开机(NVS 无 setup_done 标志)时全屏引导用户完成基本配置。
- * 步骤: 0 欢迎 -> 1 WiFi -> 2 时间同步 -> 3 BLE配对(可选) -> 4 完成 */
-#define WIZARD_NVS_NS   "config"
-#define WIZARD_NVS_KEY  "setup_done"
-
-static lv_obj_t *s_wizard_overlay = NULL;
-static lv_obj_t *s_wizard_title   = NULL;
-static lv_obj_t *s_wizard_body    = NULL;
-static lv_obj_t *s_wizard_hint    = NULL;   /* 底部提示/状态 */
-static lv_obj_t *s_wizard_btn1    = NULL;   /* 主按钮 */
-static lv_obj_t *s_wizard_btn2    = NULL;   /* 次按钮(跳过/取消) */
-static lv_timer_t *s_wizard_timer = NULL;
-static int s_wizard_step = 0;
-
-bool ui_setup_wizard_is_done(void)
-{
-    nvs_handle_t h;
-    uint8_t v = 0;
-    if (nvs_open(WIZARD_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
-        if (nvs_get_u8(h, WIZARD_NVS_KEY, &v) == ESP_OK && v) {
-            nvs_close(h);
-            return true;
-        }
-        nvs_close(h);
-    }
-    return false;
-}
-
-static void ui_setup_wizard_mark_done(void)
-{
-    nvs_handle_t h;
-    if (nvs_open(WIZARD_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, WIZARD_NVS_KEY, 1);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-}
-
-/* 清除配置完成标志(设置页"恢复出厂"可调用, 下次开机重新进向导) */
-void ui_setup_wizard_reset(void)
-{
-    nvs_handle_t h;
-    if (nvs_open(WIZARD_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_key(h, WIZARD_NVS_KEY);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-}
-
-static void wizard_set_step(int step);
-
-static void wizard_close(void)
-{
-    if (s_wizard_timer) { lv_timer_del(s_wizard_timer); s_wizard_timer = NULL; }
-    /* P1-07 补充: 唯一调用点是"完成"按钮的 CLICKED 回调(wizard_btn1_cb case 4),
-     * 原来在这里同步 lv_obj_del(s_wizard_overlay) 删除按钮自身的祖先容器。
-     * 改为摘 NULL + 异步删除; s_wizard_overlay 是静态可摘句柄, 摘后
-     * ui_setup_wizard_is_open() 立即返回 false, 重复关闭直接返回 false。 */
-    ui_overlay_close_async(&s_wizard_overlay);
-    s_wizard_title = s_wizard_body = s_wizard_hint = NULL;
-    s_wizard_btn1 = s_wizard_btn2 = NULL;
-    s_wizard_step = 0;
-    ui_status_bar_set_visible(true);
-}
-
-/* 步骤2/3: 跳过(时间同步/BLE配对均可跳过) */
-static void wizard_skip_btn_cb(lv_event_t *e)
-{
-    LV_UNUSED(e);
-    wizard_set_step(s_wizard_step + 1);
-}
-
-static void wizard_btn_label(lv_obj_t *btn, const char *txt)
-{
-    if (btn == NULL) return;
-    lv_obj_t *l = lv_obj_get_child(btn, 0);
-    if (l) lv_label_set_text(l, txt);
-}
-
-static void wizard_show_btn2(bool show)
-{
-    if (s_wizard_btn2) {
-        if (show) lv_obj_remove_flag(s_wizard_btn2, LV_OBJ_FLAG_HIDDEN);
-        else      lv_obj_add_flag(s_wizard_btn2, LV_OBJ_FLAG_HIDDEN);
-    }
-    if (s_wizard_btn1) {
-        /* 只有一个按钮时必须居中; 两个按钮并存时主按钮左移给"跳过"让位 */
-        lv_obj_align(s_wizard_btn1, LV_ALIGN_BOTTOM_MID, show ? -34 : 0, -40);
-    }
-}
-
-static void wizard_timer_cb(lv_timer_t *t)
-{
-    LV_UNUSED(t);
-    switch (s_wizard_step) {
-    case 1: /* WiFi: 等待连接成功后自动进入时间同步 */
-        if (wifi_is_connected()) {
-            wizard_set_step(2);
-        } else {
-            char buf[80];
-            snprintf(buf, sizeof(buf), "WiFi: %s",
-                     wifi_is_connected() ? wifi_get_connected_ssid() : "未连接");
-            lv_label_set_text(s_wizard_hint, buf);
-        }
-        break;
-    case 2: /* 时间同步: 等待 SNTP 完成后自动进入 BLE 配对 */
-        if (time_sync_is_valid()) {
-            wizard_set_step(3);
-        } else if (wifi_is_connected()) {
-            lv_label_set_text(s_wizard_hint, "正在同步时间...");
-        } else {
-            lv_label_set_text(s_wizard_hint, "WiFi 未连接, 跳过时间同步");
-        }
-        break;
-    case 3: /* BLE 配对: 检测到连接则提示可完成 */
-        if (ble_is_connected()) {
-            lv_label_set_text(s_wizard_hint, "蓝牙已配对连接");
-            wizard_btn_label(s_wizard_btn1, "完成");
-            wizard_show_btn2(false);
-        } else {
-            lv_label_set_text(s_wizard_hint, "等待手机配对...");
-        }
-        break;
-    default:
-        break;
-    }
-}
-
-static void wizard_set_step(int step)
-{
-    s_wizard_step = step;
-    if (s_wizard_title == NULL) return;
-
-    switch (step) {
-    case 0: /* 欢迎 */
-        lv_label_set_text(s_wizard_title, "欢迎使用");
-        lv_label_set_text(s_wizard_body,
-            "电子吧唧首次使用需完成简单配置:\n"
-            "1. 连接 WiFi\n"
-            "2. 同步时间\n"
-            "3. 配对蓝牙(可选)");
-        lv_label_set_text(s_wizard_hint, "");
-        wizard_btn_label(s_wizard_btn1, "开始配置");
-        wizard_show_btn2(false);
-        break;
-    case 1: /* WiFi */
-        lv_label_set_text(s_wizard_title, "步骤 1/3  WiFi");
-        lv_label_set_text(s_wizard_body,
-            "请连接 WiFi 以同步时间和使用在线功能。\n"
-            "点击下方按钮选择网络。");
-        if (wifi_is_connected()) {
-            char buf[80];
-            snprintf(buf, sizeof(buf), "已连接: %s", wifi_get_connected_ssid());
-            lv_label_set_text(s_wizard_hint, buf);
-            wizard_btn_label(s_wizard_btn1, "下一步");
-            wizard_show_btn2(false);
-            s_wizard_step = 2;  /* 已连接直接进入时间同步 */
-            wizard_set_step(2);
-            return;
-        } else {
-            lv_label_set_text(s_wizard_hint, "WiFi: 未连接");
-            wizard_btn_label(s_wizard_btn1, "选择WiFi");
-            wizard_show_btn2(false);
-        }
-        break;
-    case 2: /* 时间同步 */
-        lv_label_set_text(s_wizard_title, "步骤 2/3  时间同步");
-        lv_label_set_text(s_wizard_body,
-            "连接 WiFi 后将自动通过 NTP 同步时间。\n"
-            "同步完成后自动进入下一步。");
-        if (time_sync_is_valid()) {
-            lv_label_set_text(s_wizard_hint, "时间已同步");
-            wizard_btn_label(s_wizard_btn1, "下一步");
-            wizard_show_btn2(false);
-            s_wizard_step = 3;
-            wizard_set_step(3);
-            return;
-        } else if (!wifi_is_connected()) {
-            lv_label_set_text(s_wizard_hint, "WiFi 未连接, 可跳过");
-            wizard_btn_label(s_wizard_btn1, "跳过");
-            wizard_show_btn2(false);
-        } else {
-            lv_label_set_text(s_wizard_hint, "正在同步时间...");
-            wizard_btn_label(s_wizard_btn1, "跳过");
-            wizard_show_btn2(false);
-        }
-        break;
-    case 3: /* BLE 配对(可选) */
-        lv_label_set_text(s_wizard_title, "步骤 3/3  蓝牙配对");
-        lv_label_set_text(s_wizard_body,
-            "通过手机 APP 搜索并配对本设备蓝牙,\n"
-            "配对后可使用语音对话和图片推送。\n"
-            "此步骤可选, 可随时跳过。");
-        if (ble_is_connected()) {
-            lv_label_set_text(s_wizard_hint, "蓝牙已配对连接");
-            wizard_btn_label(s_wizard_btn1, "完成");
-            wizard_show_btn2(false);
-        } else {
-            lv_label_set_text(s_wizard_hint, "等待手机配对...");
-            wizard_btn_label(s_wizard_btn1, "完成");
-            wizard_show_btn2(true);
-        }
-        break;
-    case 4: /* 完成 */
-        lv_label_set_text(s_wizard_title, "配置完成");
-        lv_label_set_text(s_wizard_body,
-            "配置已完成!\n"
-            "现在可以开始使用电子吧唧了。\n"
-            "后续可在设置中修改各项配置。");
-        lv_label_set_text(s_wizard_hint, "");
-        wizard_btn_label(s_wizard_btn1, "开始使用");
-        wizard_show_btn2(false);
-        break;
-    default:
-        break;
-    }
-}
-
-/* btn1 的点击根据当前步骤分发 */
-static void wizard_btn1_cb(lv_event_t *e)
-{
-    LV_UNUSED(e);
-    switch (s_wizard_step) {
-    case 0:
-        wizard_set_step(1);
-        break;
-    case 1:
-        /* 已连接时 btn1="下一步", 否则="选择WiFi" */
-        if (wifi_is_connected()) wizard_set_step(2);
-        else app_wifi_page_open();
-        break;
-    case 2:
-        /* btn1="跳过" 或 "下一步"(已同步) */
-        wizard_set_step(3);
-        break;
-    case 3:
-        /* btn1="完成" */
-        wizard_set_step(4);
-        break;
-    case 4:
-        ui_setup_wizard_mark_done();
-        wizard_close();
-        break;
-    default:
-        break;
-    }
-}
-
-bool ui_setup_wizard_is_open(void)
-{
-    return s_wizard_overlay != NULL;
-}
-
-void ui_setup_wizard_open(void)
-{
-    if (s_wizard_overlay) return;
-    ui_status_bar_set_visible(false);
-
-    s_wizard_overlay = lv_obj_create(guider_ui.image);
-    lv_obj_set_size(s_wizard_overlay, LCD_WID, LCD_HIGH);
-    lv_obj_align(s_wizard_overlay, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_set_style_bg_color(s_wizard_overlay, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(s_wizard_overlay, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(s_wizard_overlay, LCD_WID / 2, 0);
-    lv_obj_set_style_clip_corner(s_wizard_overlay, true, 0);
-    lv_obj_set_style_border_width(s_wizard_overlay, 0, 0);
-    lv_obj_set_style_pad_all(s_wizard_overlay, 0, 0);
-    lv_obj_remove_flag(s_wizard_overlay, LV_OBJ_FLAG_SCROLLABLE);
-
-    /* 标题 */
-    s_wizard_title = lv_label_create(s_wizard_overlay);
-    lv_obj_set_width(s_wizard_title, 260);
-    lv_label_set_long_mode(s_wizard_title, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_color(s_wizard_title, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_align(s_wizard_title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(s_wizard_title, LV_ALIGN_TOP_MID, 0, 60);
-    fonts_apply_cn(s_wizard_title);
-
-    /* 正文 */
-    s_wizard_body = lv_label_create(s_wizard_overlay);
-    lv_obj_set_width(s_wizard_body, 280);
-    lv_label_set_long_mode(s_wizard_body, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_color(s_wizard_body, lv_color_hex(0xD0D0D0), 0);
-    lv_obj_set_style_text_align(s_wizard_body, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(s_wizard_body, LV_ALIGN_CENTER, 0, -20);
-    fonts_apply_cn(s_wizard_body);
-
-    /* 状态提示 */
-    s_wizard_hint = lv_label_create(s_wizard_overlay);
-    lv_obj_set_width(s_wizard_hint, 260);
-    lv_label_set_long_mode(s_wizard_hint, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_color(s_wizard_hint, lv_color_hex(0x88CC88), 0);
-    lv_obj_set_style_text_align(s_wizard_hint, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(s_wizard_hint, LV_ALIGN_BOTTOM_MID, 0, -96);
-    fonts_apply_cn(s_wizard_hint);
-
-    /* 主按钮 */
-    s_wizard_btn1 = lv_btn_create(s_wizard_overlay);
-    lv_obj_set_size(s_wizard_btn1, 120, 38);
-    lv_obj_align(s_wizard_btn1, LV_ALIGN_BOTTOM_MID, -34, -40);
-    lv_obj_set_style_radius(s_wizard_btn1, 19, 0);
-    lv_obj_add_event_cb(s_wizard_btn1, wizard_btn1_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *l1 = lv_label_create(s_wizard_btn1);
-    lv_label_set_text(l1, "开始配置");
-    lv_obj_center(l1);
-    fonts_apply_cn(l1);
-
-    /* 次按钮(跳过) */
-    s_wizard_btn2 = lv_btn_create(s_wizard_overlay);
-    lv_obj_set_size(s_wizard_btn2, 90, 38);
-    lv_obj_align(s_wizard_btn2, LV_ALIGN_BOTTOM_MID, 80, -40);
-    lv_obj_set_style_radius(s_wizard_btn2, 19, 0);
-    lv_obj_set_style_bg_color(s_wizard_btn2, lv_color_hex(0x333333), 0);
-    lv_obj_add_event_cb(s_wizard_btn2, wizard_skip_btn_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *l2 = lv_label_create(s_wizard_btn2);
-    lv_label_set_text(l2, "跳过");
-    lv_obj_center(l2);
-    fonts_apply_cn(l2);
-    lv_obj_add_flag(s_wizard_btn2, LV_OBJ_FLAG_HIDDEN);
-
-    wizard_set_step(0);
-    s_wizard_timer = lv_timer_create(wizard_timer_cb, 1000, NULL);
-}
-
-/* 首次开机时调用: 若未配置过则弹出向导 */
-void ui_setup_wizard_maybe_show(void)
-{
-    if (ui_setup_wizard_is_done()) return;
-    ui_setup_wizard_open();
-}
-

@@ -137,7 +137,9 @@ class AiSessionController(
         val enabled: Boolean,
         val apiKey: String,
         val systemPrompt: String,
-        val ttsVoice: String
+        val ttsVoice: String,
+        /** 复刻音色失效回退默认音色时回调（用于清除持久化选择 + 提示用户） */
+        val onVoiceFallback: ((invalidVoice: String) -> Unit)? = null,
     )
 
     /** 对外 UI 状态（APP AI 页/语音页可观察；设备页由 STATE 消息驱动） */
@@ -550,6 +552,12 @@ class AiSessionController(
                 if (pcm16k.isNotEmpty()) transport.sendPcm(sessionId, pcm16k, last = false)
             }
             CloudAiEvent.TtsFinished -> finishTts()
+            is CloudAiEvent.TtsVoiceFallback -> {
+                Log.w(TAG, "复刻音色 ${ev.invalidVoice} 失效, 已回退 ${ev.fallbackVoice}: ${ev.reason}")
+                // 本会话后续轮次直接使用默认音色；持久化由上层回调清除
+                cfg = cfg?.copy(ttsVoice = ev.fallbackVoice)
+                cfg?.onVoiceFallback?.invoke(ev.invalidVoice)
+            }
             is CloudAiEvent.TtsFailed -> {
                 transport.flush()
                 transport.sendCtrl(

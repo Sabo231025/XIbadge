@@ -25,9 +25,12 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelUuid
 import android.os.SystemClock
 import android.os.IBinder
+import android.widget.Toast
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -91,6 +94,30 @@ sealed class TransferState {
 }
 
 // OTA 固件升级已于 2026-11-04 整体下线（仅保留 USB 烧录），升级状态机已删除。
+
+/** v1.7 设备端 SD 文件条目（列表回执解析结果） */
+data class DeviceFile(val name: String, val size: Long)
+
+/** v1.7 读文件会话状态（读回内容保存到应用私有目录，可分享） */
+sealed class FileReadState {
+    data object Idle : FileReadState()
+    data class Running(
+        val filename: String,
+        val bytes: Long,
+        val total: Long?,
+        val bps: Int
+    ) : FileReadState()
+    data class Done(
+        val filename: String,
+        val file: java.io.File,
+        val bytes: Long,
+        val elapsedMs: Long
+    ) : FileReadState()
+    data class Failed(val filename: String, val reason: String) : FileReadState()
+}
+
+/** v1.7 删除回执：[0xF1][status][name]，status 见 BleProtocol.IMG_DEL_* */
+data class DeleteResult(val filename: String, val status: Int)
 
 data class RssiLevel(val level: Int, val label: String) {
     companion object {
@@ -203,9 +230,14 @@ class BleService : Service() {
          * 触发 seq 断裂整句作废; 1.25× 仍会让待播队列以约 2.7 句/s 增长, 故压到
          * 略高于实时: 只留 2% 余量给链路抖动, 不再持续积压。 */
         private const val DL_RATE_BYTES_PER_SEC = 32_640
-        /** 起步加速段: 2.5×实时(80KB/s), 发满 64KB(约 2s 音频)后回落稳态 */
+        /** 起步加速段: 2.5×实时(80KB/s), 发满 39KB(约 1.2s 音频)后回落稳态。
+         * 1.2s 音频在 2.45× 下约 0.49s 发完, 可在设备侧垫出约 700ms 余量,
+         * 正好等于固件环的 lookahead 上限; 峰值积压约 23KB, 低于设备 65KB 收包队列,
+         * 不会触发 seq 断裂整句作废(历史 64KB 突发曾打满队列)。 */
         private const val DL_BOOST_BYTES_PER_SEC = 80_000
-        private const val DL_BOOST_BYTES = 64_000
+        private const val DL_BOOST_BYTES = 68_000
+        /** 轮间静默超过该时长, 下一轮 TTS 重新进入起步加速(否则一次连接里只加速一次) */
+        private const val DL_BOOST_REARM_IDLE_MS = 700L
         /** 每句起播预灌 200ms 音频(计入预算, 不额外抬高平均速率) */
         private const val DL_PREFILL_BYTES = 6_400
         private const val DL_PREFILL_MS = 200
@@ -392,6 +424,30 @@ class BleService : Service() {
     private val _transferState = MutableStateFlow<TransferState>(TransferState.Idle)
     val transferState: StateFlow<TransferState> = _transferState.asStateFlow()
 
+    /* ---------------- v1.7 设备文件: 列表 / 读取 / 删除 ---------------- */
+    /** null = 尚未请求过列表 */
+    private val _deviceFiles = MutableStateFlow<List<DeviceFile>?>(null)
+    val deviceFiles: StateFlow<List<DeviceFile>?> = _deviceFiles.asStateFlow()
+    private val _fileRead = MutableStateFlow<FileReadState>(FileReadState.Idle)
+    val fileRead: StateFlow<FileReadState> = _fileRead.asStateFlow()
+    private val _deleteEvents = MutableSharedFlow<DeleteResult>(extraBufferCapacity = 16)
+    val deleteEvents: SharedFlow<DeleteResult> = _deleteEvents.asSharedFlow()
+
+    private val deviceFileList = mutableListOf<DeviceFile>()
+    @Volatile private var readSession: ReadSession? = null
+
+    /** 一次读会话: 逐帧校验 + 顺序写盘 */
+    private class ReadSession(
+        val name: String,
+        val file: java.io.File,
+        val out: java.io.BufferedOutputStream
+    ) {
+        var expectedSeq = 0
+        var bytes = 0L
+        val startMs = System.currentTimeMillis()
+        var lastEmitMs = 0L
+    }
+
     private val _devInfoResult = MutableStateFlow<String?>(null)
     val devInfoResult: StateFlow<String?> = _devInfoResult.asStateFlow()
 
@@ -447,6 +503,7 @@ class BleService : Service() {
         BleProtocolGen.NFCEDIT_ERR_TOO_BIG -> "SIZE_LIMIT(文件过大, >64KB)"
         BleProtocolGen.NFCEDIT_ERR_SD -> "SD_ERROR(SD卡打开/写入失败)"
         BleProtocolGen.NFCEDIT_ERR_RELOAD -> "RELOAD_FAIL(规则热重载失败)"
+        BleProtocolGen.NFCEDIT_ERR_TAG -> "TAG_WRITE(写卡内唯一 ID 失败: 卡不在场或不可写)"
         BleProtocolGen.NFCEDIT_ERR_FRAME -> "FORMAT_ERR(帧格式错误)"
         BleProtocolGen.NFCEDIT_ERR_BUSY -> "BUSY(上一次文件操作未完成)"
         BleProtocolGen.NFCEDIT_ERR_TIMEOUT -> "TIMEOUT(分片会话超时)"
@@ -547,7 +604,22 @@ class BleService : Service() {
             enabled = p[KEY_AI_ENABLE] == "1",
             apiKey = apiKey,
             systemPrompt = p[KEY_AI_SYSTEM_PROMPT].orEmpty().ifBlank { CloudDefaults.SYSTEM_PROMPT },
-            ttsVoice = p[KEY_AI_TTS_VOICE].orEmpty().ifBlank { CloudDefaults.TTS_VOICE }
+            ttsVoice = p[KEY_AI_TTS_VOICE].orEmpty().ifBlank { CloudDefaults.TTS_VOICE },
+            onVoiceFallback = { invalidVoice ->
+                Log.w(TAG, "复刻音色 $invalidVoice 已失效, 持久化回退默认音色")
+                scope.launch {
+                    runCatching {
+                        settingsDataStore.edit { it[KEY_AI_TTS_VOICE] = CloudDefaults.TTS_VOICE }
+                    }
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(
+                            this@BleService,
+                            "复刻音色已失效，已自动切回默认音色",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
         )
     }
 
@@ -1352,8 +1424,23 @@ class BleService : Service() {
          *   6B 帧 [0xFC][status 1B][offset 4B LE]            -- v1.3: RESUME/SEQ_ERROR 附带偏移
          */
         private fun parseImageResult(data: ByteArray) {
+            if (data.isEmpty()) return
+            val marker = data[0].toInt() and 0xFF
+            /* v1.7: 0x0B02 notify 通道复用于三种新回执, 旧 APP 因只认 0xFC 不受影响 */
+            if (marker == BleProtocol.IMG_TYPE_LIST) {
+                handleFileListFrame(data)
+                return
+            }
+            if (marker == BleProtocol.IMG_TYPE_READ) {
+                handleReadFrame(data)
+                return
+            }
+            if (marker == BleProtocol.IMG_TYPE_DELETE) {
+                handleDeleteAck(data)
+                return
+            }
             if (data.size < 2) return
-            if ((data[0].toInt() and 0xFF) != BleProtocol.ImageResult.MARKER) return
+            if (marker != BleProtocol.ImageResult.MARKER) return
             val status = data[1].toInt() and 0xFF
             val offset = if (data.size >= 6) {
                 (data[2].toInt() and 0xFF) or
@@ -1823,11 +1910,194 @@ class BleService : Service() {
     fun switchImage(filename: String) = sendEditPacket(filename, BleProtocol.TYPE_EDIT_SWITCH)
     fun deleteImage(filename: String) = sendEditPacket(filename, BleProtocol.TYPE_EDIT_DELETE)
 
+    // -------------------- v1.7 设备文件: 列表 / 读取 / 删除 --------------------
+
+    /** 请求 /sdcard 根目录列表(不按扩展名过滤); 结果经 deviceFiles 回传, null 表示请求中/未加载 */
+    fun requestFileList(): Boolean {
+        if (readSession != null) {
+            Log.w(TAG, "读文件进行中, 暂不请求列表")
+            return false
+        }
+        deviceFileList.clear()
+        _deviceFiles.value = null
+        return sendEditPacket("", BleProtocol.IMG_TYPE_LIST)
+    }
+
+    /** 读取设备文件到应用私有目录 files/device_files; 进度见 fileRead, 完成后可分享 */
+    fun readDeviceFile(name: String): Boolean {
+        if (!BleProtocol.isFilenameSafe(name)) return false
+        if (readSession != null) {
+            Log.w(TAG, "已有读会话进行中, 忽略 $name")
+            return false
+        }
+        val dir = java.io.File(filesDir, "device_files").apply { mkdirs() }
+        val f = java.io.File(dir, name)
+        val out = try {
+            java.io.BufferedOutputStream(java.io.FileOutputStream(f), 16 * 1024)
+        } catch (e: Exception) {
+            _fileRead.value = FileReadState.Failed(name, "无法创建本地文件：${e.message}")
+            return false
+        }
+        readSession = ReadSession(name, f, out)
+        _fileRead.value = FileReadState.Running(name, 0, null, 0)
+        val ok = sendEditPacket(name, BleProtocol.IMG_TYPE_READ)
+        if (!ok) {
+            abortRead("发送读请求失败")
+        }
+        return ok
+    }
+
+    /** 中止当前读会话(固件收到 ABORT 后停止发送) */
+    fun cancelRead() {
+        val s = readSession ?: return
+        sendReadAck(s.expectedSeq, BleProtocol.IMG_READ_ACK_ABORT)
+        abortRead("已取消")
+    }
+
+    /** 删除设备文件; 结果经 deleteEvents 回传 */
+    fun deleteDeviceFile(name: String) = sendEditPacket(name, BleProtocol.IMG_TYPE_DELETE)
+
+    private fun handleDeleteAck(data: ByteArray) {
+        if (data.size < 2) return
+        val st = data[1].toInt() and 0xFF
+        val nm = String(data, 2, min(BleProtocol.IMG_EDIT_NAME_MAX, data.size - 2), Charsets.UTF_8)
+            .trimEnd('\u0000')
+        _deleteEvents.tryEmit(DeleteResult(nm, st))
+        Log.i(TAG, "删除回执: $nm status=$st")
+    }
+
+    /** [0xF2][seq][isLast][count][entry...], entry = [name 23B][size u32 LE] */
+    private fun handleFileListFrame(data: ByteArray) {
+        if (data.size < 4) return
+        val last = (data[2].toInt() and 0xFF) != 0
+        val count = data[3].toInt() and 0xFF
+        val entry = BleProtocol.IMG_EDIT_NAME_MAX + 4
+        var p = 4
+        for (i in 0 until count) {
+            if (p + entry > data.size) break
+            val nm = String(data, p, BleProtocol.IMG_EDIT_NAME_MAX, Charsets.UTF_8)
+                .trimEnd('\u0000')
+            val q = p + BleProtocol.IMG_EDIT_NAME_MAX
+            val sz = (data[q].toLong() and 0xFF) or
+                     ((data[q + 1].toLong() and 0xFF) shl 8) or
+                     ((data[q + 2].toLong() and 0xFF) shl 16) or
+                     ((data[q + 3].toLong() and 0xFF) shl 24)
+            if (nm.isNotEmpty()) deviceFileList.add(DeviceFile(nm, sz))
+            p += entry
+        }
+        if (last) {
+            _deviceFiles.value = deviceFileList.toList()
+            Log.i(TAG, "设备文件列表: ${deviceFileList.size} 项")
+        }
+    }
+
+    /** 读数据帧: [0xF3][seq][flags][offset u32][len u16][payload][crc32 u32] */
+    private fun handleReadFrame(data: ByteArray) {
+        val s = readSession ?: return
+        if (data.size < BleProtocol.IMG_READ_OVERHEAD) return
+        val seq = data[1].toInt() and 0xFF
+        val flags = data[2].toInt() and 0xFF
+        if (flags and BleProtocol.IMG_READ_ERR_FLAG != 0) {
+            abortRead(readErrText(flags and 0x7F))
+            return
+        }
+        val off = le32(data, 3)
+        val len = (data[7].toInt() and 0xFF) or ((data[8].toInt() and 0xFF) shl 8)
+        if (data.size != BleProtocol.IMG_READ_OVERHEAD + len) {
+            sendReadAck(seq, BleProtocol.IMG_READ_ACK_CRC)
+            return
+        }
+        // CRC32 覆盖 type..payload(crc 字段之前的全部字节)
+        val crcPos = 9 + len
+        val crcWant = le32(data, crcPos)
+        val crcGot = java.util.zip.CRC32().apply { update(data, 0, crcPos) }.value.toInt()
+        if (crcGot != crcWant) {
+            Log.w(TAG, "读帧 CRC 不符 seq=$seq")
+            sendReadAck(seq, BleProtocol.IMG_READ_ACK_CRC)
+            return
+        }
+        if (seq != s.expectedSeq) {
+            // 固件重发的上一帧: 数据已落盘, 直接回 OK; 其它乱序情况要求重发
+            val dup = ((seq + 1) and 0xFF) == s.expectedSeq
+            sendReadAck(seq, if (dup) BleProtocol.IMG_READ_ACK_OK else BleProtocol.IMG_READ_ACK_CRC)
+            return
+        }
+        if (off.toLong() != s.bytes) {
+            Log.w(TAG, "读帧偏移不连续: off=$off expect=${s.bytes}")
+            sendReadAck(seq, BleProtocol.IMG_READ_ACK_CRC)
+            return
+        }
+        try {
+            s.out.write(data, 9, len)
+        } catch (e: Exception) {
+            sendReadAck(seq, BleProtocol.IMG_READ_ACK_ABORT)
+            abortRead("写入本地文件失败：${e.message}")
+            return
+        }
+        s.bytes += len
+        s.expectedSeq = (s.expectedSeq + 1) and 0xFF
+        sendReadAck(seq, BleProtocol.IMG_READ_ACK_OK)
+
+        val now = System.currentTimeMillis()
+        if (flags and BleProtocol.IMG_READ_FLAG_LAST != 0) {
+            finishRead()
+        } else if (now - s.lastEmitMs >= 200) {
+            s.lastEmitMs = now
+            val elapsed = (now - s.startMs).coerceAtLeast(1)
+            _fileRead.value = FileReadState.Running(
+                s.name, s.bytes, null, (s.bytes * 1000 / elapsed).toInt())
+        }
+    }
+
+    private fun sendReadAck(seq: Int, status: Int) {
+        val g = gatt ?: return
+        val ch = charEdit ?: return
+        val p = byteArrayOf(
+            BleProtocol.IMG_TYPE_READ_ACK.toByte(), seq.toByte(), status.toByte(), 0)
+        scope.launch(gattDispatcher) {
+            g.safeWrite(ch, p, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+        }
+    }
+
+    private fun finishRead() {
+        val s = readSession ?: return
+        readSession = null
+        runCatching { s.out.flush() }
+        runCatching { s.out.close() }
+        val ms = System.currentTimeMillis() - s.startMs
+        _fileRead.value = FileReadState.Done(s.name, s.file, s.bytes, ms)
+        Log.i(TAG, "读文件完成: ${s.name} ${s.bytes}B / ${ms}ms -> ${s.file.absolutePath}")
+    }
+
+    private fun abortRead(reason: String) {
+        val s = readSession ?: return
+        readSession = null
+        runCatching { s.out.close() }
+        runCatching { s.file.delete() }
+        _fileRead.value = FileReadState.Failed(s.name, reason)
+        Log.w(TAG, "读文件失败: ${s.name} -> $reason")
+    }
+
+    private fun readErrText(err: Int) = when (err) {
+        BleProtocol.IMG_READ_ERR_NOT_FOUND -> "设备上不存在该文件"
+        BleProtocol.IMG_READ_ERR_OPEN -> "打开失败（可能是目录或设备忙）"
+        BleProtocol.IMG_READ_ERR_TOO_BIG -> "文件超过 32MB，暂不支持读回"
+        BleProtocol.IMG_READ_ERR_SD -> "SD 卡不可用或读取失败"
+        else -> "读取出错（err=$err）"
+    }
+
+    private fun le32(a: ByteArray, p: Int): Int =
+        (a[p].toInt() and 0xFF) or
+        ((a[p + 1].toInt() and 0xFF) shl 8) or
+        ((a[p + 2].toInt() and 0xFF) shl 16) or
+        ((a[p + 3].toInt() and 0xFF) shl 24)
+
     /** @return 是否已成功入队(连接可用且文件名合法); 实际写结果由固件回执/日志体现 */
     private fun sendEditPacket(filename: String, type: Int): Boolean {
         val g = gatt; val ch = charEdit
         if (g == null || ch == null) return false
-        if (!BleProtocol.isFilenameSafe(filename)) {
+        /* v1.7: 列表请求(0xF2)不需要文件名, 允许空串 */
+        if (filename.isNotEmpty() && !BleProtocol.isFilenameSafe(filename)) {
             Log.w(TAG, "拒绝发送编辑包：文件名非法 \"$filename\"")
             return false
         }
@@ -1847,6 +2117,7 @@ class BleService : Service() {
 
     // -------------------- 媒体控制 --------------------
     fun playVideo(videoName: String) = sendMediaCtrl(BleProtocol.MEDIA_CMD_PLAY, videoName)
+    fun playAudio(audioName: String) = sendMediaCtrl(BleProtocol.MEDIA_CMD_PLAY_AUDIO, audioName)
     fun stopVideo() = sendMediaCtrl(BleProtocol.MEDIA_CMD_STOP)
 
     private fun sendMediaCtrl(cmd: Int, name: String = "") {
@@ -1855,14 +2126,18 @@ class BleService : Service() {
             Log.w(TAG, "媒体控制服务不可用（固件版本过低？）")
             return
         }
-        if (cmd == BleProtocol.MEDIA_CMD_PLAY && !BleProtocol.isFilenameSafe(name)) {
+        if ((cmd == BleProtocol.MEDIA_CMD_PLAY || cmd == BleProtocol.MEDIA_CMD_PLAY_AUDIO) &&
+            !BleProtocol.isFilenameSafe(name)) {
             Log.w(TAG, "拒绝发送媒体控制：文件名非法 \"$name\"")
             return
         }
         scope.launch(gattDispatcher) {
             val data = BleProtocol.buildMediaCtrlPacket(cmd, name)
+            /* 媒体控制是"单向命令": 固件不回应答, 0xF2/0xF3 也没有回执通道。
+             * 用 NO_RESPONSE 省掉一次写响应(约 1 个连接间隔 15–30ms), 直接体现在
+             * "点播放到设备出声"的启动延迟里; 入队失败仍由 safeWrite 的状态码反映。 */
             val st = g.safeWrite(ch, data,
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
             Log.i(TAG, "媒体控制 cmd=0x${cmd.toString(16)} name=$name st=$st")
         }
     }
@@ -2056,7 +2331,7 @@ class BleService : Service() {
     /**
      * 按 UID 执行规则（0x1204 exec_uid，协议 v1.5）。
      *
-     * 写入值：单卡 `UID`（8/14/20 位 HEX），COMBO `UID1+UID2`，纯 ASCII、无帧头。
+     * 写入值：单卡 `UID`（4~20 位 HEX，含物理 UID 8/14/20 与卡内 `ID=` 伪 UID），COMBO `UID1+UID2`，纯 ASCII、无帧头。
      * 固件查找优先级与真实刷卡一致（COMBO→COUNT→CAROUSEL→RANDOM→WHEN→CHAIN→NORMAL），
      * 且会先取消当前动作（最新动作接管，会打断正在播放的音频/视频）。
      * 结果通过 [nfcExecResult] 异步回传；0 仅表示"已触发"。
@@ -2070,7 +2345,7 @@ class BleService : Service() {
         val payload = BleProtocol.buildExecUidPayloadFromRule(uidField)
         if (payload == null) {
             _nfcExecResult.value = Result.failure(
-                IllegalArgumentException("UID 格式非法（应为 8/14/20 位 HEX，COMBO 用 + 连接）")
+                IllegalArgumentException("UID 格式非法（应为 4~20 位 HEX，COMBO 用 + 连接）")
             )
             return false
         }
@@ -2121,7 +2396,7 @@ class BleService : Service() {
     private fun nfcExecStatusText(code: Int): String = when (code) {
         BleProtocolGen.NFCEDIT_ERR_NO_RULE -> "未命中规则，请先刷新规则列表"
         BleProtocolGen.NFCEDIT_ERR_BAD_UID ->
-            "UID 格式非法（应为 8/14/20 位 HEX，COMBO 用 + 连接）"
+            "UID 格式非法（应为 4~20 位 HEX，COMBO 用 + 连接）"
         else -> "执行失败（错误码 $code）"
     }
 
@@ -2937,6 +3212,16 @@ class BleService : Service() {
                 delay(busyUntil - t0)
             }
             val now = SystemClock.elapsedRealtime()
+            /* 轮间静默后重新垫余量: 之前 sentBytes 只增不减, "起步加速"在一次连接里
+             * 只会发生一次, 后续每轮回复都以 ~1.0× 供数, 设备环攒不出余量, 空口一旦
+             * 出现 0.5s 级空档就会欠载。这里仅在"真的静默过"时才重置, 轮内不受影响。 */
+            if (lastMs != 0L && now - lastMs > DL_BOOST_REARM_IDLE_MS) {
+                nextSendMs = 0.0
+                sentBytes = 0L
+                steadyStarted = false
+                winStartMs = 0L
+                winBytes = 0L
+            }
             if (nextSendMs == 0.0) {
                 /* 预灌计入预算: 虚拟时钟回拨 prefillMs, 开头这段额度可用, 之后按
                  * 每帧音频时长匀速推进, 平均速率不被预灌抬高。 */

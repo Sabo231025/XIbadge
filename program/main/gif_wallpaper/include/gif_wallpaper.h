@@ -18,14 +18,13 @@ void gif_wallpaper_init(void);
  * @brief 把 SD 卡上的 GIF 作为独立全屏动态展示层显示在主屏
  *
  * 实现要点:
- *   - 整个 GIF 文件一次读入 PSRAM, 构造 lv_image_dsc_t 交给 LVGL 的 lv_gif
- *     (内部走 AnimatedGIF 解码器), 之后解码与刷新完全由 LVGL 定时器驱动,
- *     不占用额外任务, 也不需要与视频播放那样的裸 LCD blit。
+ *   - 整个 GIF 文件一次读入 PSRAM, 由独立任务(核1、低优先级)用 AnimatedGIF
+ *     解码出 RGB565 整帧, 再通过 lcd_blit_rgb565() 直接刷到面板; 解码/刷屏
+ *     不经过 LVGL 刷新流程, 音频任务始终可抢占。
  *   - 显示期间创建黑底全屏 layer, 隐藏 JPEG 壁纸/时间/日期/顶部状态栏; 长按可切换 UI 显示/隐藏。
  *   - 固件不做实时缩放, GIF 素材应预处理为 360x360; 停止时自动恢复普通 UI。
  *   - 同一时刻只允许一个动态壁纸; 再次调用会先停旧的再加载新的。
- *   - 播放期间持有 power 忙碌锁, 防止动画中途被闲置自动深睡打断。
- *     (忙碌锁自带 10 分钟僵死保护, 循环 GIF 也不会让设备永不休眠。)
+ *   - 播放期间不持有 power 忙碌锁(卡死保护交给闲置睡眠流程), 避免设备无法休眠。
  *
  * @param path GIF 文件完整路径, 如 "/sdcard/cat.gif"
  * @return ESP_OK 已开始显示; ESP_ERR_NOT_FOUND 文件不存在;

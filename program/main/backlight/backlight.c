@@ -182,6 +182,12 @@ uint8_t backlight_get_percent(void)
     return s_active_pct;
 }
 
+/* 供壁纸轮播等后台功能判断"现在屏幕是不是黑的": 熄屏/强制熄灯时不必再切壁纸 */
+bool backlight_is_off(void)
+{
+    return s_forced_off || (s_cur_state == 0);
+}
+
 /* P1-12: 关机/深睡前强制熄灭, 并锁存为不可再点亮。
  * 只改运行态, 不写 NVS —— 下次开机恢复用户原亮度。 */
 void backlight_off_for_sleep(void)

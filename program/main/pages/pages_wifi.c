@@ -369,7 +369,11 @@ static void wifi_back_btn_cb(lv_event_t *e)
 
 static void wifi_page_start_scan(void)
 {
-    wifi_page_set_status("正在扫描...");
+    /* 无凭据开机时 WiFi 协议栈尚未启动, 这里会先惰性拉起再扫描;
+     * 启动期间给用户明确提示, 避免只看到"扫描中"却不知在等协议栈初始化. */
+    wifi_page_set_status(wifi_get_state() == WIFI_STATE_NOT_STARTED
+                         ? "正在启动 WiFi..."
+                         : "正在扫描...");
     lv_obj_clean(wifi_list);
     lv_obj_t *scanning = lv_list_add_text(wifi_list, "扫描中，请稍候...");
     fonts_apply_cn(scanning);
@@ -641,6 +645,8 @@ static void app_wifi_page_open_impl(void)
         char status[64];
         snprintf(status, sizeof(status), "已连接: %s", wifi_get_connected_ssid());
         wifi_page_set_status(status);
+    } else if (wifi_get_state() == WIFI_STATE_STARTING) {
+        wifi_page_set_status("正在连接...");
     } else {
         wifi_page_set_status("正在扫描...");
     }

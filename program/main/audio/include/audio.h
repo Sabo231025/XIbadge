@@ -129,6 +129,21 @@ esp_err_t audio_play_mp3(const char *path);
 void audio_stop(void);
 
 /**
+ * @brief 查询文件音频是否正在播放
+ *
+ * audio_play_file() 是"入队即返回", 因此调用方不能以它的返回值判断播放是否结束。
+ * 该函数返回 audio_playback_task 当前是否仍在播放某个文件。
+ */
+bool audio_is_playing(void);
+
+/**
+ * @brief 音频输出是否忙(文件播放 / TTS PCM / 对讲 / 功放仍在开)
+ *
+ * 供"不要在播报中做重操作"的场景使用(如壁纸轮播避让)。
+ */
+bool audio_is_busy(void);
+
+/**
  * @brief 音频硬件自检: 播一声 1kHz 短鸣并把关键状态打到日志
  *
  * 排查"刷卡无声"的分水岭:
@@ -136,6 +151,23 @@ void audio_stop(void);
  *   - 听不到 -> 问题在功放使能脚 / I2S 时钟 / codec 输出通路 / 喇叭本身
  */
 void audio_selftest(void);
+
+/**
+ * @brief 调试/实验入口(可回退): 切换 TTS 路径的 ES8311 DAC 配置频率
+ *
+ * 产品默认(false): audio_play_pcm 每片(≤1024 帧, 约 23ms)都执行一次
+ * es8311_dac_power_on()(4 次 I2C 写, 约 43 次/秒)。
+ * 传入 true 则同一 PA 播放会话内只配置一次(PA 关断后自动复位), 仅用于
+ * 隔离实验的 A/B 听感对比, 不改变任何音频数据/格式。默认 false,
+ * 不影响产品行为。
+ */
+void audio_debug_set_dac_cfg_once(bool on);
+
+/**
+ * @brief 调试/实验入口: 自启动以来 es8311_dac_power_on() 实际执行次数
+ *        (用于量化"每片都配"到底配了多少次)
+ */
+uint32_t audio_debug_dac_cfg_count(void);
 
 /**
  * @brief 读取系统音量（提示音/语音播报共用，取值 0~100，默认 50）
@@ -150,6 +182,16 @@ uint8_t audio_get_beep_volume(void);
  *        写入配套; 本函数只改内存缓存, 不写 NVS。
  */
 void audio_set_beep_volume(uint8_t vol);
+
+/**
+ * @brief 深睡前把 ES8311 置入 power-down
+ *
+ * 关机路径原本只停播放/关功放, ES8311 仍保持 CSM_ON、DAC/HP/模拟时钟供电,
+ * 深睡时可持续消耗数 mA。本函数在 audio_stop() 之后写寄存器:
+ * 关 DAC/HP/模拟/PGA/时钟, 最后 CSM_OFF。唤醒后系统重启, audio_init()
+ * 会重新初始化, 不影响功能。
+ */
+void audio_power_down_for_sleep(void);
 
 #ifdef __cplusplus
 }

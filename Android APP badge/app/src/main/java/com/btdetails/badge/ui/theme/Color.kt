@@ -8,40 +8,40 @@ import androidx.compose.ui.graphics.Color
 
 /* ===================== Brand Palette (Material Blue #2563EB) ===================== */
 
-internal val Blue10 = Color(0xFF001B3D)
-internal val Blue20 = Color(0xFF002D72)
-internal val Blue30 = Color(0xFF0F4FCC)
+internal val Blue10 = Color(0xFF0A2A6B)
+internal val Blue20 = Color(0xFF0A2A70)
+internal val Blue30 = Color(0xFF1F49B8)
 internal val Blue40 = Color(0xFF2563EB)   // Primary (Light)
-internal val Blue80 = Color(0xFFA8C5FF)
-internal val Blue90 = Color(0xFFD6E2FF)
+internal val Blue80 = Color(0xFFA9C5FF)
+internal val Blue90 = Color(0xFFDCE8FF)
 
 internal val Cyan30 = Color(0xFF003947)
-internal val Cyan40 = Color(0xFF006978)   // 老版次要色基线
-internal val Cyan80 = Color(0xFF5AD4F0)
-internal val Cyan90 = Color(0xFFB6F0FF)
+internal val Cyan40 = Color(0xFF0E7490)   // 老版次要色基线
+internal val Cyan80 = Color(0xFF6FD3E8)
+internal val Cyan90 = Color(0xFFC7EDF7)
 
 internal val Orange30 = Color(0xFF4D2800)
-internal val Orange40 = Color(0xFF8A4F00)
-internal val Orange80 = Color(0xFFFFB777)
-internal val Orange90 = Color(0xFFFFDCC1)
+internal val Orange40 = Color(0xFFA35A0A)
+internal val Orange80 = Color(0xFFFFB77C)
+internal val Orange90 = Color(0xFFFFE2C6)
 
 internal val Red30 = Color(0xFF7E0000)
 internal val Red40 = Color(0xFFB3261E)
 internal val Red80 = Color(0xFFFFB4AB)
 internal val Red90 = Color(0xFFFFDAD6)
 
-internal val Green30 = Color(0xFF0E3D2E)
-internal val Green40 = Color(0xFF256648)
+internal val Green30 = Color(0xFF0A3D2C)
+internal val Green40 = Color(0xFF0F7A5A)
 internal val Green80 = Color(0xFF7DD6A9)
-internal val Green90 = Color(0xFFB8F0CB)
+internal val Green90 = Color(0xFFBCEFD6)
 
-internal val Neutral10 = Color(0xFF0B1220)   // Dark background
-internal val Neutral20 = Color(0xFF111827)   // Dark surface
-internal val Neutral30 = Color(0xFF1F2937)   // Dark surfaceVariant
-internal val Neutral80 = Color(0xFFC9D2DD)   // Light outline icon
-internal val Neutral90 = Color(0xFFE5E9EE)   // Light surfaceVariant
-internal val Neutral95 = Color(0xFFF3F4F6)
-internal val Neutral99 = Color(0xFFF9FAFB)   // Light background
+internal val Neutral10 = Color(0xFF0A0F1A)   // Dark background
+internal val Neutral20 = Color(0xFF121826)   // Dark surface
+internal val Neutral30 = Color(0xFF1B2332)   // Dark surfaceVariant
+internal val Neutral80 = Color(0xFFB7C2D2)   // Light outline icon
+internal val Neutral90 = Color(0xFFE8EDF7)   // Light surfaceVariant
+internal val Neutral95 = Color(0xFFE9EDF6)
+internal val Neutral99 = Color(0xFFF4F6FB)   // Light background
 internal val Neutral100 = Color(0xFFFFFFFF)  // Light surface
 
 /* ===================== Light / Dark ColorScheme ===================== */
@@ -64,16 +64,23 @@ internal val LightColorScheme = lightColorScheme(
     errorContainer = Red90,
     onErrorContainer = Red30,
     background = Neutral99,
-    onBackground = Neutral10,
+    onBackground = Color(0xFF131A28),
     surface = Neutral100,
-    onSurface = Neutral20,
+    onSurface = Color(0xFF1A2231),
     surfaceVariant = Neutral95,
-    onSurfaceVariant = Color(0xFF4B5563),
-    outline = Color(0xFFD1D5DB),
-    outlineVariant = Color(0xFFE5E7EB),
+    onSurfaceVariant = Color(0xFF48546A),
+    outline = Color(0xFFC9D1DF),
+    outlineVariant = Color(0xFFE4E9F2),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF8FAFE),
+    surfaceContainer = Color(0xFFF1F4FA),
+    surfaceContainerHigh = Color(0xFFEBEFF7),
+    surfaceContainerHighest = Color(0xFFE4E9F2),
+    surfaceDim = Color(0xFFDCE2ED),
+    surfaceBright = Color(0xFFFFFFFF),
     scrim = Color(0xFF000000),
-    inverseSurface = Neutral30,
-    inverseOnSurface = Neutral95,
+    inverseSurface = Color(0xFF131A28),
+    inverseOnSurface = Neutral99,
     inversePrimary = Blue80,
 )
 
@@ -95,16 +102,23 @@ internal val DarkColorScheme = darkColorScheme(
     errorContainer = Red30,
     onErrorContainer = Red90,
     background = Neutral10,
-    onBackground = Color(0xFFE5E9EE),
+    onBackground = Neutral90,
     surface = Neutral20,
-    onSurface = Color(0xFFE5E9EE),
+    onSurface = Neutral90,
     surfaceVariant = Neutral30,
-    onSurfaceVariant = Color(0xFFB4BCC6),
-    outline = Color(0xFF4B5563),
-    outlineVariant = Color(0xFF1F2937),
+    onSurfaceVariant = Neutral80,
+    outline = Color(0xFF46505F),
+    outlineVariant = Color(0xFF252E3D),
+    surfaceContainerLowest = Color(0xFF0C111B),
+    surfaceContainerLow = Neutral20,
+    surfaceContainer = Color(0xFF161E2C),
+    surfaceContainerHigh = Color(0xFF1D2635),
+    surfaceContainerHighest = Color(0xFF242E3E),
+    surfaceDim = Neutral10,
+    surfaceBright = Color(0xFF2A3444),
     scrim = Color(0xFF000000),
-    inverseSurface = Neutral95,
-    inverseOnSurface = Neutral30,
+    inverseSurface = Neutral90,
+    inverseOnSurface = Neutral10,
     inversePrimary = Blue40,
 )
 
@@ -127,14 +141,14 @@ data class ExtendedColors(
 )
 
 internal val LightExtendedColors = ExtendedColors(
-    success = Color(0xFF047857),
+    success = Green40,
     onSuccess = Color.White,
     successContainer = Green90,
     onSuccessContainer = Green30,
-    warning = Color(0xFFB45309),
+    warning = Color(0xFFA9600C),
     onWarning = Color.White,
     warningContainer = Orange90,
-    onWarningContainer = Orange30,
+    onWarningContainer = Color(0xFF4A2600),
     info = Blue40,
     onInfo = Color.White,
     infoContainer = Blue90,
@@ -144,11 +158,11 @@ internal val LightExtendedColors = ExtendedColors(
 internal val DarkExtendedColors = ExtendedColors(
     success = Green80,
     onSuccess = Green30,
-    successContainer = Green30,
+    successContainer = Color(0xFF0E5B43),
     onSuccessContainer = Green90,
     warning = Orange80,
-    onWarning = Orange30,
-    warningContainer = Orange30,
+    onWarning = Color(0xFF4A2600),
+    warningContainer = Color(0xFF6B3600),
     onWarningContainer = Orange90,
     info = Blue80,
     onInfo = Blue20,

@@ -10,26 +10,16 @@ extern "C" {
 #endif
 
 /**
- * @brief 初始化电源管理: 长按 KEY 睡眠 + 闲置自动深度睡眠。
+ * @brief 初始化电源管理: 长按 KEY 睡眠。
  *
  * 本板无 PMIC 硬断电(TP4056+SGM6036 始终供电), "省电"指 ESP32 深度睡眠
- * (RTC 域保留, 电流降至数十 µA)。唤醒源: KEY(GPIO0) 与 触摸(GPIO4) 低电平(ext1)。
- * 长按 KEY 3s 进入深度睡眠; 无用户活动达阈值(默认 5min)自动进入深度睡眠。
+ * (RTC 域保留, 电流降至数十 µA)。唤醒源: KEY(GPIO0) 低电平(ext1)。
+ * 长按 KEY 3s 进入深度睡眠。
  */
 void power_init(void);
 
-/** @brief 立即进入深度睡眠(由长按/闲置逻辑调用; 不会返回) */
+/** @brief 立即进入深度睡眠(由长按逻辑调用; 不会返回) */
 void power_enter_deep_sleep(void);
-
-/** @brief 配置闲置多少分钟后自动深度睡眠(默认 5, 最少 1) */
-void power_set_idle_sleep(uint32_t minutes);
-
-/**
- * @brief 只更新运行态闲置睡眠时长, 不写 NVS (P2-30: 滑块拖动过程用)
- *
- * 松手后由调用方调 power_set_idle_sleep() 持久化一次。
- */
-void power_apply_idle_sleep(uint32_t minutes);
 
 /** @brief 开关"长按 KEY 睡眠"功能 */
 void power_set_long_press_enabled(bool en);

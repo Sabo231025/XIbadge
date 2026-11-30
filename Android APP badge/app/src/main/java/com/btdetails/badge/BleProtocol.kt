@@ -29,7 +29,7 @@ object BleProtocol {
      * 真源是 `BleProtocolGen` 头注释与固件 `program/main/ble/include/ble_protocol.h`
      * 的同步关系；升级协议时两处一并更新。
      */
-    const val VERSION: String = "1.6"
+    const val VERSION: String = "1.7"
 
     // ================== 服务/特征 UUID (真源: BleProtocolGen) ==================
     /** 图片传输服务 UUID (16-bit 0x0B00) */
@@ -91,6 +91,29 @@ object BleProtocol {
     val TYPE_IMAGE_HEADER: Int = BleProtocolGen.IMG_TYPE_HEADER
     val TYPE_EDIT_SWITCH:   Int = BleProtocolGen.IMG_TYPE_SWITCH
     val TYPE_EDIT_DELETE:   Int = BleProtocolGen.IMG_TYPE_DELETE
+
+    // ================== v1.7 设备文件: 列表 / 读取 / 删除 ==================
+    const val IMG_TYPE_LIST: Int = BleProtocolGen.IMG_TYPE_LIST
+    const val IMG_TYPE_READ: Int = BleProtocolGen.IMG_TYPE_READ
+    const val IMG_TYPE_READ_ACK: Int = BleProtocolGen.IMG_TYPE_READ_ACK
+    const val IMG_TYPE_DELETE: Int = BleProtocolGen.IMG_TYPE_DELETE
+    const val IMG_EDIT_NAME_MAX: Int = BleProtocolGen.IMG_EDIT_NAME_MAX
+    const val IMG_READ_OVERHEAD: Int = BleProtocolGen.IMG_READ_OVERHEAD
+    const val IMG_READ_CHUNK_MAX: Int = BleProtocolGen.IMG_READ_CHUNK_MAX
+    const val IMG_READ_FLAG_LAST: Int = BleProtocolGen.IMG_READ_FLAG_LAST
+    const val IMG_READ_ERR_FLAG: Int = BleProtocolGen.IMG_READ_ERR_FLAG
+    const val IMG_READ_ERR_NOT_FOUND: Int = BleProtocolGen.IMG_READ_ERR_NOT_FOUND
+    const val IMG_READ_ERR_OPEN: Int = BleProtocolGen.IMG_READ_ERR_OPEN
+    const val IMG_READ_ERR_TOO_BIG: Int = BleProtocolGen.IMG_READ_ERR_TOO_BIG
+    const val IMG_READ_ERR_SD: Int = BleProtocolGen.IMG_READ_ERR_SD
+    const val IMG_READ_ACK_OK: Int = BleProtocolGen.IMG_READ_ACK_OK
+    const val IMG_READ_ACK_CRC: Int = BleProtocolGen.IMG_READ_ACK_CRC
+    const val IMG_READ_ACK_ABORT: Int = BleProtocolGen.IMG_READ_ACK_ABORT
+    const val IMG_DEL_OK: Int = BleProtocolGen.IMG_DEL_OK
+    const val IMG_DEL_NOT_FOUND: Int = BleProtocolGen.IMG_DEL_NOT_FOUND
+    const val IMG_DEL_BUSY: Int = BleProtocolGen.IMG_DEL_BUSY
+    const val IMG_DEL_FAILED: Int = BleProtocolGen.IMG_DEL_FAILED
+    const val IMG_DEL_IS_DIR: Int = BleProtocolGen.IMG_DEL_IS_DIR
     /** CRC 校验尾包首字节魔数（固件按 [0xFC][0xFC][crc32 4B LE] 识别，避免与 seq=0xFC 的数据包混淆） */
     val TYPE_IMAGE_CRC: Int = BleProtocolGen.IMG_TYPE_CRC
 
@@ -206,6 +229,7 @@ object BleProtocol {
 
     // ================== 媒体控制 ==================
     val MEDIA_CMD_PLAY: Int = BleProtocolGen.MEDIA_CMD_PLAY
+    val MEDIA_CMD_PLAY_AUDIO: Int = BleProtocolGen.MEDIA_CMD_PLAY_AUDIO
     val MEDIA_CMD_STOP: Int = BleProtocolGen.MEDIA_CMD_STOP
 
     // ================== 设备配置协议 (v1.2 新增) ==================
@@ -595,14 +619,16 @@ object BleProtocol {
     // ==================== NFC 0x1204 exec_uid（协议 v1.5） ====================
 
     /**
-     * exec_uid 允许的单段 UID 十六进制长度：4/7/10 字节 UID → 8/14/20 位。
-     * 上界与 [BleProtocolGen.NFC_EXEC_UID_MAX] 对齐；8/14 为 ISO14443 常见 4/7 字节 UID。
+     * exec_uid 允许的单段 UID 十六进制长度：4~20 位。
+     * 既覆盖 4/7/10 字节物理 UID(8/14/20 位)，也覆盖卡内 NDEF `ID=` 生成的伪 UID(4~20 位)；
+     * 上界与 [BleProtocolGen.NFC_EXEC_UID_MAX] 对齐。
      */
-    private val EXEC_UID_HEX_LENGTHS = intArrayOf(8, 14, 20)
+    private const val EXEC_UID_MIN_HEX = 4
+    private const val EXEC_UID_MAX_HEX = 20
 
-    /** 单段 UID 是否为合法的 8/14/20 位十六进制（大小写均可） */
+    /** 单段 UID 是否为合法的 4~20 位十六进制（大小写均可） */
     fun isExecUid(hex: String): Boolean =
-        hex.length in EXEC_UID_HEX_LENGTHS &&
+        hex.length in EXEC_UID_MIN_HEX..EXEC_UID_MAX_HEX &&
             hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
 
     /**
@@ -610,7 +636,7 @@ object BleProtocol {
      *
      * @param uid1 单卡 UID，或 COMBO 的第一段
      * @param uid2 COMBO 第二段；null 表示单卡
-     * @return 合法时返回 ASCII 字节；非十六进制、长度不在 8/14/20、总长超
+     * @return 合法时返回 ASCII 字节；非十六进制、长度不在 4~20、总长超
      *         [BleProtocolGen.NFC_EXEC_PAYLOAD_MAX] 或空串时返回 null（固件回 13 BAD_UID 的本地前置拦截）
      */
     fun buildExecUidPayload(uid1: String, uid2: String? = null): ByteArray? {

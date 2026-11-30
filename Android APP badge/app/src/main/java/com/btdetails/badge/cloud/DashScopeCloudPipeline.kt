@@ -273,12 +273,46 @@ class DashScopeCloudPipeline : CloudAiPipeline {
                                 val ev = CloudAiEvent.TtsFinished
                                 sendEvent(ev); emit(ev)
                             }
-                            is TtsOut.Failed -> {
-                                ttsFailed = tok.reason
-                                val ev = CloudAiEvent.TtsFailed(tok.reason)
-                                sendEvent(ev); emit(ev)
+                            // 失败先缓存: 复刻音色失效时不把 TtsFailed 发出去,
+                            // 否则上层会立即 failTurn/关流, 回退后的音频就播不出来了
+                            is TtsOut.Failed -> ttsFailed = tok.reason
+                        }
+                    }
+                    /* 复刻音色被删除/失效：自动退回默认音色重试一次，并让上层清除
+                     * 持久化的失效 voice_id，避免之后每一轮都先失败一次。 */
+                    val invalidReason = ttsFailed
+                    if (!firstChunkArrived && ttsVoice != CloudDefaults.TTS_VOICE &&
+                        invalidReason != null && VoiceCloneApi.isVoiceInvalidError(invalidReason)
+                    ) {
+                        DiagLog.w(TAG, "复刻音色失效, 回退默认音色: ${redactForLog(invalidReason)}")
+                        val fb = CloudAiEvent.TtsVoiceFallback(
+                            invalidVoice = ttsVoice,
+                            fallbackVoice = CloudDefaults.TTS_VOICE,
+                            reason = invalidReason,
+                        )
+                        sendEvent(fb); emit(fb)
+                        ttsFailed = null
+                        runTtsFlow(apiKey, ttsModel, CloudDefaults.TTS_VOICE, finalText).collect { tok ->
+                            when (tok) {
+                                is TtsOut.Pcm -> {
+                                    firstChunkArrived = true
+                                    val ev = CloudAiEvent.TtsPcmChunk(tok.pcm, tok.sr, tok.ch)
+                                    sendEvent(ev); emit(ev)
+                                }
+                                TtsOut.Finished -> {
+                                    val ev = CloudAiEvent.TtsFinished
+                                    sendEvent(ev); emit(ev)
+                                }
+                                is TtsOut.Failed -> {
+                                    ttsFailed = tok.reason
+                                    val ev = CloudAiEvent.TtsFailed(tok.reason)
+                                    sendEvent(ev); emit(ev)
+                                }
                             }
                         }
+                    } else if (ttsFailed != null) {
+                        val ev = CloudAiEvent.TtsFailed(ttsFailed!!)
+                        sendEvent(ev); emit(ev)
                     }
                     if (!firstChunkArrived) {
                         val ev = CloudAiEvent.AllFailed("TTS", ttsFailed ?: "未收到TTS音频")
@@ -662,6 +696,33 @@ class DashScopeCloudPipeline : CloudAiPipeline {
             synchronized(this@DashScopeCloudPipeline) { activeWs = null }
         }
     }.flowOn(Dispatchers.IO)
+
+    /**
+     * 一次性合成（复刻试听用）：整段文本 → 16k 单声道 16-bit PCM。
+     * 复用正式对话的 [runTtsFlow]，保证试听听到的就是实际下发链路的声音。
+     */
+    suspend fun synthesizePreview(
+        apiKey: String,
+        voice: String,
+        text: String,
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        val out = java.io.ByteArrayOutputStream()
+        var failure: String? = null
+        runCatching {
+            runTtsFlow(apiKey, CloudDefaults.TTS_MODEL, voice, text).collect { tok ->
+                when (tok) {
+                    is TtsOut.Pcm -> out.write(tok.pcm)
+                    TtsOut.Finished -> Unit
+                    is TtsOut.Failed -> failure = tok.reason
+                }
+            }
+        }.onFailure {
+            failure = it.message ?: it::class.simpleName
+        }
+        val bytes = out.toByteArray()
+        if (bytes.isNotEmpty()) Result.success(bytes)
+        else Result.failure(IOException(failure ?: "试听合成没有返回音频"))
+    }
 
     // ===================== OkHttp 阻塞调用适配 =====================
 

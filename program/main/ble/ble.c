@@ -77,6 +77,11 @@ static esp_attr_control_t control_image_edit_ccc = { .auto_rsp = ESP_GATT_AUTO_R
 
 /* P1-16: 0xF2 文件列表请求入口(实现在文件后部, 需要 s_voice_gatts_if 等全局) */
 static void img_list_request(void);
+/* P1-17 (v1.7): 0xF3 读文件 / 0xF4 ACK / 0xF1 删除回执, 实现见文件后部 */
+static void img_read_request(const char *name);
+static void img_read_on_ack(const uint8_t *v, size_t len);
+static void img_read_cancel(void);
+static void img_delete_request(const char *name);
 
 static void esp_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param);
 static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param);
@@ -958,6 +963,8 @@ static uint16_t media_ctrl_handle = 0;
 static esp_gatt_if_t s_media_gatts_if = 0;
 static bool     s_media_svc_ready = false;
 static bool     s_media_playing   = false;  /* 是否处于"APP 触发的视频播放"中(持有忙碌锁) */
+/* v1.7: 当前 APP 触发的媒体播放路径, 供删除前"占用"判断使用(空串=无) */
+static char     s_media_cur_path[96] = {0};
 static void ble_video_end_cb(void);
 static bool media_release_busy(void);   /* 定义见 s_ble_job_mux 之后的媒体服务段 */
 static uint8_t  media_ctrl_buf[23] = {0};
@@ -1342,9 +1349,16 @@ static void nfc_edit_do_file_write(const uint8_t *data, size_t len)
         nfc_edit_notify_write_result(NFCEDIT_ERR_PATH);
         return;
     }
-    /* 安全: 只允许 APP 写 nfc_map.txt (打日志是 append-only, 不允许整覆改写) */
+    /* 安全: 文件写只允许 nfc_map.txt (打日志是 append-only, 不允许整覆改写) */
     if (strcmp(filename, "nfc_map.txt") != 0) {
         nfc_edit_notify_write_result(NFCEDIT_ERR_PATH);
+        return;
+    }
+    /* 空内容不是合法规则文件: APP 在"从未读取成功"时编辑框为空, 一次误点
+     * "写回固件"就会把已有规则覆盖成 0 字节(现场已出现)。直接拒绝, 文件不动。 */
+    if (clen == 0) {
+        ESP_LOGW(CONN_TAG, "NFC editor: %s 内容为 0 字节, 拒绝覆盖(保留原文件)", filename);
+        nfc_edit_notify_write_result(NFCEDIT_ERR_FRAME);
         return;
     }
     const uint8_t *content = data + head;
@@ -1354,28 +1368,86 @@ static void nfc_edit_do_file_write(const uint8_t *data, size_t len)
     snprintf(tmppath, sizeof(tmppath), IMG_BASE_PATH "/.nfc_%s.tmp", filename);
     snprintf(realpath, sizeof(realpath), IMG_BASE_PATH "/%s", filename);
     fatfs_lock();
+    errno = 0;
     FILE *f = fopen(tmppath, "wb");
-    if (f == NULL) { fatfs_unlock(); nfc_edit_notify_write_result(NFCEDIT_ERR_SD); return; }
+    if (f == NULL) {
+        int e = errno;
+        fatfs_unlock();
+        ESP_LOGE(CONN_TAG, "NFC editor: fopen(%s) 失败 errno=%d", tmppath, e);
+        nfc_edit_notify_write_result(NFCEDIT_ERR_SD);
+        return;
+    }
     size_t written = fwrite(content, 1, clen, f);
-    fclose(f);
-    if (written != clen) {
+    int ferr = ferror(f);
+    int ce = fclose(f);
+    if (written != clen || ferr != 0 || ce != 0) {
+        ESP_LOGE(CONN_TAG, "NFC editor: 写临时文件失败 fwrite=%u/%u ferror=%d fclose=%d",
+                 (unsigned)written, (unsigned)clen, ferr, ce);
         remove(tmppath);
         fatfs_unlock();
         nfc_edit_notify_write_result(NFCEDIT_ERR_SD);
         return;
     }
-    if (rename(tmppath, realpath) != 0) {
+    /* FatFs 的 f_rename 不复刻 POSIX 的"覆盖"语义: 目标已存在时直接返回
+     * FR_EXIST(VFS 转成 errno=EEXIST), 不删旧文件。nfc_map.txt 必然已存在,
+     * 所以裸 rename 会让每一次"写回固件"都报 SD 错。
+     * 处理: 旧文件先挪到 .bak(同目录、同一 FAT 卷, f_rename 允许), 新文件就位后
+     * 再删备份; 若新文件就位失败, 把 .bak 改回去, 避免新内容没写成、旧规则也没了。 */
+    char bakpath[128];
+    snprintf(bakpath, sizeof(bakpath), IMG_BASE_PATH "/.nfc_%s.bak", filename);
+    remove(bakpath);   /* 清掉上次异常残留的备份 */
+    errno = 0;
+    bool had_old = (rename(realpath, bakpath) == 0);
+    if (!had_old && errno != ENOENT) {
+        int e = errno;
         remove(tmppath);
         fatfs_unlock();
+        ESP_LOGE(CONN_TAG, "NFC editor: 备份旧 %s 失败 errno=%d", realpath, e);
+        nfc_edit_notify_write_result(NFCEDIT_ERR_SD);
+        return;
+    }
+    errno = 0;
+    if (rename(tmppath, realpath) != 0) {
+        int e = errno;
+        if (had_old) rename(bakpath, realpath);   /* 回滚: 恢复旧规则 */
+        remove(tmppath);
+        fatfs_unlock();
+        ESP_LOGE(CONN_TAG, "NFC editor: 换名到 %s 失败 errno=%d%s",
+                 realpath, e, had_old ? "(旧文件已回滚)" : "");
         nfc_edit_notify_write_result(NFCEDIT_ERR_SD);
         return;
     }
     fatfs_unlock();
-    /* nfc_action_reload 会做 realloc, 持有 s_action_mutex 保护并发, 可直接调 */
+    /* 旧文件先留在 .bak, 直到 reload 证明新内容里确实有可解析的规则。
+     * 空内容/全非法内容在 reload 时会返回 -1; 此时把 .bak 换回来, 避免
+     * "一次误写把用户规则永久清空"(现场 nfc_map.txt 变成 0 字节即此路径)。 */
     int loaded = nfc_action_reload();
     if (loaded < 0) {
+        bool restored = false;
+        int e = 0;
+        fatfs_lock();
+        remove(realpath);
+        if (had_old) {
+            errno = 0;
+            restored = (rename(bakpath, realpath) == 0);
+            e = errno;
+        }
+        fatfs_unlock();
+        if (restored) {
+            ESP_LOGE(CONN_TAG, "NFC editor: %s reload 失败, 已回滚旧文件", filename);
+        } else if (had_old) {
+            ESP_LOGE(CONN_TAG, "NFC editor: %s reload 失败且回滚失败 errno=%d", filename, e);
+        } else {
+            ESP_LOGE(CONN_TAG, "NFC editor: %s reload 失败(无旧文件可回滚), 已删除非法文件", filename);
+        }
+        (void)nfc_action_reload();   /* 让内存规则与恢复后的文件内容一致 */
         nfc_edit_notify_write_result(NFCEDIT_ERR_RELOAD);
         return;
+    }
+    if (had_old) {
+        fatfs_lock();
+        remove(bakpath);
+        fatfs_unlock();
     }
     ESP_LOGI(CONN_TAG, "NFC editor: %s 写入成功, reload %d rules", filename, loaded);
     nfc_edit_notify_write_result(NFCEDIT_ERR_OK);
@@ -1411,6 +1483,7 @@ static bool media_release_busy(void)
     if (held) {
         power_busy_unlock();
     }
+    s_media_cur_path[0] = '\0';   /* v1.7: 释放后不再标记占用 */
     return held;
 }
 static bool s_nfc_file_job_active = false;
@@ -1711,53 +1784,11 @@ done:
     }
 }
 
-/* 音频播放作业 (0xF3): audio_play_file 含整文件读 SD + 秒级播放, 独立任务执行 */
-typedef struct { char path[96]; } media_audio_job_t;
+/* 音频播放 (0xF3): 直投音频任务, 不再每次 xTaskCreate, 也不经后台 worker。
+ * audio_play_file() 只做入队(真正的读卡/解码在常驻音频任务里), 且在队列长度为 1
+ * 时用覆盖写, 因此"播放中再点另一条"天然表现为打断切换。播放期间的电源忙碌锁
+ * 由音频任务自己在 audio_play_internal() 里持有, 覆盖"预读 + 播放"完整区间。 */
 
-static void media_audio_task(void *arg)
-{
-    media_audio_job_t *job = arg;
-    power_busy_lock();   /* 播放期间禁止自动深度睡眠 */
-    esp_err_t r = audio_play_file(job->path);
-    power_busy_unlock();
-    if (r != ESP_OK) {
-        ESP_LOGW(CONN_TAG, "音频播放失败(%s): %s", job->path, esp_err_to_name(r));
-    }
-    portENTER_CRITICAL(&s_ble_job_mux);
-    s_media_audio_active = false;
-    portEXIT_CRITICAL(&s_ble_job_mux);
-    free(job);
-    vTaskDelete(NULL);
-}
-
-static bool media_audio_job_submit(const char *path)
-{
-    bool busy;
-    portENTER_CRITICAL(&s_ble_job_mux);
-    busy = s_media_audio_active;
-    if (!busy) s_media_audio_active = true;
-    portEXIT_CRITICAL(&s_ble_job_mux);
-    if (busy) {
-        ESP_LOGW(CONN_TAG, "音频播放作业进行中, 忽略新请求: %s", path);
-        return false;
-    }
-    media_audio_job_t *job = malloc(sizeof(media_audio_job_t));
-    if (job == NULL) {
-        portENTER_CRITICAL(&s_ble_job_mux);
-        s_media_audio_active = false;
-        portEXIT_CRITICAL(&s_ble_job_mux);
-        return false;
-    }
-    snprintf(job->path, sizeof(job->path), "%s", path);
-    if (xTaskCreate(media_audio_task, "media_audio", 6144, job, 5, NULL) != pdPASS) {
-        free(job);
-        portENTER_CRITICAL(&s_ble_job_mux);
-        s_media_audio_active = false;
-        portEXIT_CRITICAL(&s_ble_job_mux);
-        return false;
-    }
-    return true;
-}
 
 /* ---------------- P2-26: BLE 后台动作队列 ----------------
  * GATTS 写回调运行在 BTC 协议栈任务上, 在回调里直接做阻塞动作会卡住 BT 栈
@@ -1771,6 +1802,7 @@ typedef enum {
     BLE_BG_BEEP = 0,
     BLE_BG_VIDEO_STOP,
     BLE_BG_WIFI_CONNECT,
+    BLE_BG_GIF_SHOW,     /* 动态壁纸(GIF)上屏: 读整文件+等 LVGL 锁, 不能占用 BT 回调 */
 } ble_bg_kind_t;
 
 typedef struct {
@@ -1778,6 +1810,7 @@ typedef struct {
     uint32_t      beep_ms;
     char          ssid[33];
     char          password[65];
+    char          path[96];   /* BLE_BG_GIF_SHOW 用: 完整 SD 路径 */
 } ble_bg_job_t;
 
 #define BLE_BG_QUEUE_DEPTH 6
@@ -1803,11 +1836,24 @@ static void ble_bg_worker(void *arg)
         case BLE_BG_WIFI_CONNECT: {
             extern esp_err_t wifi_connect_ap(const char *ssid, const char *password);
             extern esp_err_t wifi_store_credentials(const char *ssid, const char *password);
-            wifi_store_credentials(job.ssid, job.password);
-            wifi_connect_ap(job.ssid, job.password);
+            esp_err_t serr = wifi_store_credentials(job.ssid, job.password);
+            if (serr != ESP_OK) {
+                ESP_LOGE(CONN_TAG, "WiFi 凭据保存失败: %s", esp_err_to_name(serr));
+            }
+            esp_err_t cerr = wifi_connect_ap(job.ssid, job.password);
+            if (cerr != ESP_OK) {
+                /* 凭据已保存但协议栈/连接没起来: 必须留痕, 避免"配好网但不通"静默发生 */
+                ESP_LOGE(CONN_TAG, "WiFi 连接启动失败(凭据已保存, 下次开机重试): %s",
+                         esp_err_to_name(cerr));
+            }
             memset(&job, 0, sizeof(job));   /* 明文只在本任务栈上短暂存在 */
             break;
         }
+        case BLE_BG_GIF_SHOW:
+            if (gif_wallpaper_show(job.path) != ESP_OK) {
+                ESP_LOGW(CONN_TAG, "GIF 动态壁纸显示失败: %s", job.path);
+            }
+            break;
         default:
             break;
         }
@@ -1842,6 +1888,44 @@ static bool ble_bg_start(void)
         ESP_LOGE(CONN_TAG, "后台动作任务创建失败");
         vQueueDelete(s_bg_queue);
         s_bg_queue = NULL;
+        return false;
+    }
+    return true;
+}
+
+/* 上一次音频请求的提交时刻: 用于"播放已结束"的惰性判定 */
+static int64_t s_media_audio_t0_us;
+
+/* 提交一次音频播放 (0xF3)。直投音频任务, 不经 ble_bg worker:
+ * audio_play_file() 只做一次队列覆盖(长度 1) + 置中断标志, 无 IO、无阻塞,
+ * 不会卡住 BTC 回调; 也不会被 worker 上的 GIF 上屏/上传收尾排到后面。
+ * 打断语义: 播放中收到新请求一律接受 —— 音频任务在当前块内看到中断标志后
+ * 退出旧文件(关 PA/关文件/释放解码上下文), 再领取这条新请求接管。
+ * 去重: 只拦"已提交、还没开始播、且不足 1s"的重复包(同一次点击的重发)。 */
+static bool media_audio_job_submit(const char *path)
+{
+    bool dup = false;
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_ble_job_mux);
+    if (s_media_audio_active && !audio_is_playing() &&
+        (now - s_media_audio_t0_us) <= 1000000) {
+        dup = true;   /* 在途未开播: 视为重复提交 */
+    }
+    if (!dup) {
+        s_media_audio_active = true;
+        s_media_audio_t0_us = now;
+    }
+    portEXIT_CRITICAL(&s_ble_job_mux);
+    if (dup) {
+        ESP_LOGW(CONN_TAG, "音频请求重复(1s 内未开播), 忽略: %s", path);
+        return false;
+    }
+
+    if (audio_play_file(path) != ESP_OK) {
+        portENTER_CRITICAL(&s_ble_job_mux);
+        s_media_audio_active = false;
+        portEXIT_CRITICAL(&s_ble_job_mux);
+        ESP_LOGW(CONN_TAG, "音频播放失败(%s)", path);
         return false;
     }
     return true;
@@ -2034,17 +2118,10 @@ static void config_handle_write(const uint8_t *data, size_t len)
             }
             ESP_LOGI(CONN_TAG, "config: 时间制式 → %s", pl[0] ? "24h" : "12h");
             break;
-        case CFG_CMD_SLEEP_TIMEOUT: {
-            /* 闲置自动深睡超时(分钟, 1..720), power 内部限幅并持久化 */
-            if (plen != 2) {
-                ESP_LOGW(CONN_TAG, "config: 深睡超时 payload 非法(plen=%u)", plen);
-                return;
-            }
-            uint32_t minutes = (uint32_t)pl[0] | ((uint32_t)pl[1] << 8);
-            power_set_idle_sleep(minutes);
-            ESP_LOGI(CONN_TAG, "config: 闲置自动深睡 → %lu 分钟", (unsigned long)minutes);
+        case CFG_CMD_SLEEP_TIMEOUT:
+            /* 本设备没有"闲置自动深睡"功能(旧设置已废弃), 仅保留协议枚举兼容 APP */
+            ESP_LOGW(CONN_TAG, "config: cmd=%u(深睡超时) 帧校验通过, 该设备不支持此设置", cmd);
             break;
-        }
         case CFG_CMD_THEME:
             /* 主题强调色 [R G B]: 持久化并实时应用到状态栏底色 */
             if (plen != 3) {
@@ -3124,24 +3201,11 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                         break;
                     }
                     if (SendStatus.resumable) {
-                        /* 续传握手竞态封堵: APP 800ms 未收到 RESUME 会回退 offset=0 从头重发
-                         * (seq=0 恰好通过序号校验)。若已有续传进度则截断临时文件从头收,
-                         * 避免新旧数据错位追加导致整传作废 */
-                        if (seq == 0 && SendStatus.port > 0) {
-                            ESP_LOGW(CONN_TAG, "APP 从头重传: 截断临时文件 %lu -> 0",
-                                     (unsigned long)SendStatus.port);
-                            /* P1-05: 统一走幂等关闭(先摘 NULL 再 fclose); 后续若重开失败,
-                             * abort 路径也不会二次关闭已失效句柄 */
-                            img_tmp_close();
-                            SendStatus.tmpFile = img_fopen_retry(ble_img_tmp_path, "wb");
-                            if (SendStatus.tmpFile == NULL) {
-                                ESP_LOGE(CONN_TAG, "临时文件截断重开失败: %s", ble_img_tmp_path);
-                                img_notify_result(IMG_RES_WRITE_FAILED);
-                                img_tx_abort();
-                                break;
-                            }
-                            SendStatus.port = 0;
-                        }
+                        /* v1.7 修复: APP 每次会话的 seq 都从 0 开始(与是否续传无关),
+                         * 因此"seq==0 且 port>0"是**正常续传**的首包, 不能当成从头重传去截断
+                         * 临时文件 —— 旧逻辑会清空已收进度(port=0), 后续 isEnd 时必然
+                         * 报 INCOMPLETE, 导致任何中断过的传输永远无法续传成功。
+                         * 真正的"从头重传"若发生, 长度会超过声明值并由下方溢出校验中止。 */
                         if (!img_tmp_append(data, incoming)) {
                             img_notify_result(IMG_RES_WRITE_FAILED);
                             img_tx_abort();
@@ -3176,6 +3240,12 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 }
             }else if(param->write.handle == image_edit_handle){
                 uint8_t *value = param->write.value;
+                /* v1.7: 4B 读帧 ACK [0xF4][seq][status][0] 共用本特征,
+                 * 必须在下面 24B 编辑包长度检查之前分流, 否则会被当成过短包丢弃 */
+                if (param->write.len == 4 && value[0] == IMG_TYPE_READ_ACK) {
+                    img_read_on_ack(value, param->write.len);
+                    break;
+                }
                 /* 编辑包: [filename 23B][type 1B] = 24 字节 */
                 if (param->write.len < 24) {
                     ESP_LOGE(CONN_TAG, "图传编辑包过短 %u", (unsigned)param->write.len);
@@ -3193,25 +3263,32 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     ESP_LOGE(CONN_TAG, "编辑包文件名非法: %s", imgName);
                     break;
                 } else if(type == IMG_TYPE_SWITCH){
-                    /* APP 手动切换壁纸 = 显式取消点 */
-                    nfc_action_cancel_current();
-                    nvs_change_img(imgName);
-                    app_img_change();
-                }else if(type == IMG_TYPE_DELETE){
-                    /* 删除编辑包指定的目标文件; 旧实现误删 ble_img_path(上次图传路径),
-                     * 导致删除指定图片不生效或删错文件 */
-                    char dpath[96];
-                    snprintf(dpath, sizeof(dpath), IMG_BASE_PATH "/%s", imgName);
-                    if (remove(dpath) == 0) {
-                        ESP_LOGI(CONN_TAG, "图片已删除: %s", dpath);
+                    if (gif_wallpaper_is_gif_name(imgName)) {
+                        /* v1.7 修复: .gif 必须走动态壁纸层。旧实现无条件进 JPEG 壁纸链路,
+                         * nvs_change_img() 会以"拒绝非 JPEG 壁纸名"直接丢掉, 表现为点了没反应。
+                         * gif_wallpaper_show() 要整文件读入 PSRAM 并等 LVGL 锁, 不能跑在 BTC 回调,
+                         * 统一投递给后台 worker。
+                         * 切到另一张 GIF 时不拆展示层(show 会复用): 拆层会触发 LVGL 整屏重绘,
+                         * 期间后台 worker 的 show 拿不到锁 -> 黑屏。 */
+                        nfc_action_cancel_for_next_rule();
+                        ble_bg_job_t gif_job = { .kind = BLE_BG_GIF_SHOW };
+                        snprintf(gif_job.path, sizeof(gif_job.path), IMG_BASE_PATH "/%s", imgName);
+                        if (!ble_bg_submit(&gif_job)) {
+                            ESP_LOGW(CONN_TAG, "GIF 显示请求投递失败: %s", imgName);
+                        }
                     } else {
-                        ESP_LOGE(CONN_TAG, "图片删除失败: %s", dpath);
+                        /* APP 手动切回 JPEG 壁纸 = 显式取消点(必须拆掉 GIF 层) */
+                        nfc_action_cancel_current();
+                        nvs_change_img(imgName);
+                        app_img_change();
                     }
-                    /* P3-39: 只有删除目标正是当前图传文件时才中止。
-                     * 旧实现无条件 img_tx_abort(), 会误杀另一文件的续传并删掉其临时文件。 */
-                    if (SendStatus.isSend && strcmp(ble_img_path, dpath) == 0) {
-                        img_tx_abort();
-                    }
+                } else if(type == IMG_TYPE_READ) {
+                    /* v1.7: 打开读会话, 分片发送与逐帧停等在独立任务里执行 */
+                    img_read_request(imgName);
+                }else if(type == IMG_TYPE_DELETE){
+                    /* v1.7: 删除统一走 img_delete_request, 回 [0xF1][status][name],
+                     * 并区分不存在/目录/占用(正在播放或正在读) */
+                    img_delete_request(imgName);
                 }
 
             } else if (param->write.handle == voice_rx_handle) {
@@ -3249,12 +3326,14 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     char mpath[96];
                     snprintf(mpath, sizeof(mpath), IMG_BASE_PATH "/%s", mname);
                     ESP_LOGI(CONN_TAG, "媒体控制: 播放视频 %s", mpath);
+                    strlcpy(s_media_cur_path, mpath, sizeof(s_media_cur_path));  /* v1.7 占用标记 */
                     if (!s_media_playing) {
                         power_busy_lock();   /* 播放期间禁止自动深度睡眠 */
                         s_media_playing = true;
                     }
                     if (video_play_file(mpath) != ESP_OK) {
                         ESP_LOGW(CONN_TAG, "视频启动失败(上一段可能未及时退出): %s", mpath);
+                        s_media_cur_path[0] = '\0';
                         if (s_media_playing) {
                             /* 启动失败不会有播放结束回调, 自己释放忙碌锁 */
                             power_busy_unlock();
@@ -3269,7 +3348,9 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                     char mpath[96];
                     snprintf(mpath, sizeof(mpath), IMG_BASE_PATH "/%s", mname);
                     ESP_LOGI(CONN_TAG, "媒体控制: 播放音频 %s", mpath);
-                    media_audio_job_submit(mpath);
+                    if (media_audio_job_submit(mpath)) {
+                        strlcpy(s_media_cur_path, mpath, sizeof(s_media_cur_path));  /* v1.7 占用标记 */
+                    }
                 } else if (cmd == MEDIA_CMD_STOP) { /* 停止播放 */
                     ESP_LOGI(CONN_TAG, "媒体控制: 停止播放");
                     /* 释放动作与结束回调共用 media_release_busy(), 保证只减一次 */
@@ -3550,6 +3631,7 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
                 esp_timer_stop(s_enc_timer);   /* 断连后不再对旧地址发起加密 */
             }
             s_img_notify_enabled = false;   /* 重连后需 APP 重新订阅 */
+            img_read_cancel();              /* v1.7: 唤醒阻塞在等 ACK 的读会话任务 */
             s_nfc_read_notify_enabled = false;
             s_nfc_capture_notify_enabled = false;
             s_nfc_write_pending = false;
@@ -3714,8 +3796,11 @@ static void img_list_task(void *arg)
         memset(&entries[count], 0, sizeof(entries[count]));
         strncpy(entries[count].name, n, IMG_EDIT_NAME_MAX);
         entries[count].name[IMG_EDIT_NAME_MAX] = '\0';
+        /* off_t 在 ESP-IDF 下是 32 位有符号, 不能把它和 (off_t)UINT32_MAX 比较
+         * (转换后是 -1, 任何正常文件都会命中 "超限" 而被写成 0xFFFFFFFF)。
+         * 用无符号 64 位宽度比较, 兼容将来 off_t 变 64 位的情况。 */
         entries[count].size = (st.st_size < 0) ? 0u
-                            : (st.st_size > (off_t)UINT32_MAX) ? UINT32_MAX
+                            : ((uint64_t)st.st_size > (uint64_t)UINT32_MAX) ? UINT32_MAX
                             : (uint32_t)st.st_size;
         count++;
     }
@@ -3820,6 +3905,380 @@ static void img_list_request(void)
         ESP_LOGE(CONN_TAG, "0xF2 文件列表任务创建失败");
         img_list_send_empty("task create failed");
     }
+}
+
+/* ---------------- v1.7: 0xF3 读文件 / 0xF4 ACK / 0xF1 删除回执 ----------------
+ * 读会话设计要点:
+ *  · 逐帧停等: 固件每发一帧等 APP 回 4B ACK, 100ms 未到重发, 最多 3 次;
+ *  · 帧格式 13B 固定开销: [0xF3][seq][flags][offset u32 LE][len u16 LE][payload][crc32 u32 LE],
+ *    crc32 覆盖 type+seq+flags+offset+len+payload(即 crc 之前全部字节);
+ *  · flags bit0=LAST, bit7=ERR(低 7 位为错误码); 空文件发一帧 len=0 且 LAST;
+ *  · 不整包载入内存: fopen + fseek(offset) + 480B 小块 fread, 每块单独取 fatfs 锁;
+ *  · 会话期间拒绝列表请求; 删除/上传命中同一文件按"忙"处理. */
+#define IMG_READ_HDR_BEFORE_PAYLOAD 9
+#define IMG_READ_TASK_STACK         6144
+#define IMG_READ_ACK_TIMEOUT_MS     100
+#define IMG_READ_MAX_RETRY          3
+#define IMG_READ_FAT_LOCK_MS        3000
+#define IMG_READ_MAX_BYTES          (32u * 1024u * 1024u)   /* 超过 32MB 拒绝, 避免长时间占用链路 */
+
+typedef struct {
+    SemaphoreHandle_t sem;        /* 创建后常驻, 不在任务里删除, 避免与 GATTS 回调竞态 */
+    volatile bool     active;
+    volatile uint8_t  expect_seq;
+    volatile uint8_t  ack_status;
+    volatile bool     ack_ok;
+} img_read_ctx_t;
+
+static img_read_ctx_t s_img_read;
+static portMUX_TYPE s_img_read_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool s_img_read_running = false;
+static char s_img_read_path[96];
+
+/* 发错误帧: [0xF3][0][0x80|err][offset=0][len=0][crc32] 共 13B */
+static void img_read_send_err(uint8_t err)
+{
+    if (!s_voice_connected || image_edit_handle == 0 || !s_img_notify_enabled) {
+        ESP_LOGW(CONN_TAG, "0xF3 错误帧无法回传(err=%u): 未连接/未订阅", err);
+        return;
+    }
+    uint8_t pkt[IMG_READ_OVERHEAD];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = IMG_TYPE_READ;
+    pkt[2] = (uint8_t)(IMG_READ_ERR_FLAG | (err & 0x7F));
+    uint32_t crc = img_crc32(pkt, IMG_READ_HDR_BEFORE_PAYLOAD);
+    pkt[IMG_READ_HDR_BEFORE_PAYLOAD + 0] = (uint8_t)(crc);
+    pkt[IMG_READ_HDR_BEFORE_PAYLOAD + 1] = (uint8_t)(crc >> 8);
+    pkt[IMG_READ_HDR_BEFORE_PAYLOAD + 2] = (uint8_t)(crc >> 16);
+    pkt[IMG_READ_HDR_BEFORE_PAYLOAD + 3] = (uint8_t)(crc >> 24);
+    esp_err_t r = esp_ble_gatts_send_indicate(s_voice_gatts_if, conn_id,
+                                              image_edit_handle, sizeof(pkt), pkt, false);
+    if (r != ESP_OK) {
+        ESP_LOGW(CONN_TAG, "0xF3 错误帧发送失败: %s", esp_err_to_name(r));
+    }
+}
+
+/* APP 4B ACK: [0xF4][seq][status][0] */
+static void img_read_on_ack(const uint8_t *v, size_t len)
+{
+    if (v == NULL || len < 4) {
+        return;
+    }
+    uint8_t seq = v[1];
+    uint8_t st  = v[2];
+    bool match;
+    portENTER_CRITICAL(&s_img_read_mux);
+    match = s_img_read.active && (seq == s_img_read.expect_seq);
+    if (match) {
+        s_img_read.ack_status = st;
+        s_img_read.ack_ok = true;
+    }
+    portEXIT_CRITICAL(&s_img_read_mux);
+    if (match && s_img_read.sem != NULL) {
+        xSemaphoreGive(s_img_read.sem);
+    }
+}
+
+/* 断连/订阅失效时取消读会话: 置 active=false 并唤醒等待 ACK 的任务 */
+static void img_read_cancel(void)
+{
+    portENTER_CRITICAL(&s_img_read_mux);
+    s_img_read.active = false;
+    portEXIT_CRITICAL(&s_img_read_mux);
+    if (s_img_read.sem != NULL) {
+        xSemaphoreGive(s_img_read.sem);
+    }
+}
+
+/* 删除前"占用"判断: 正在被读 / 正在上传 / 正在播放 */
+static bool img_target_in_use(const char *path)
+{
+    if (s_img_read_running && strcmp(s_img_read_path, path) == 0) {
+        return true;
+    }
+    if (SendStatus.isSend && strcmp(ble_img_path, path) == 0) {
+        return true;
+    }
+    if (s_media_cur_path[0] != '\0' &&
+        (s_media_playing || s_media_audio_active || audio_is_playing()) &&
+        strcmp(s_media_cur_path, path) == 0) {
+        return true;
+    }
+    /* 播放已结束: 清掉过期标记, 避免同路径后续被永远判为占用 */
+    if (s_media_cur_path[0] != '\0' && !s_media_playing &&
+        !s_media_audio_active && !audio_is_playing()) {
+        s_media_cur_path[0] = '\0';
+    }
+    return false;
+}
+
+static void img_read_task(void *arg)
+{
+    (void)arg;
+    char path[96];
+    strlcpy(path, s_img_read_path, sizeof(path));
+
+    FILE    *f = NULL;
+    uint32_t size = 0;
+    uint8_t  err = 0;
+    uint8_t *buf = NULL;
+    size_t   chunk = 0;
+
+    if (!fatfs_lock_timeout(IMG_READ_FAT_LOCK_MS)) {
+        err = IMG_READ_ERR_SD;
+    } else {
+        struct stat st;
+        if (stat(path, &st) != 0) {
+            err = IMG_READ_ERR_NOT_FOUND;
+        } else if (!S_ISREG(st.st_mode)) {
+            err = IMG_READ_ERR_OPEN;      /* 目录/特殊文件不允许读 */
+        } else if (st.st_size < 0 || (uint64_t)st.st_size > IMG_READ_MAX_BYTES) {
+            err = IMG_READ_ERR_TOO_BIG;
+        } else {
+            size = (uint32_t)st.st_size;
+            f = fopen(path, "rb");
+            if (f == NULL) {
+                err = IMG_READ_ERR_OPEN;
+            }
+        }
+        fatfs_unlock();
+    }
+
+    /* 帧 payload = min(480, MTU-3-13); MTU 过小时无法承载 */
+    if (err == 0) {
+        chunk = IMG_READ_CHUNK_MAX;
+        if (s_img_list_mtu > 23) {
+            size_t m = (size_t)s_img_list_mtu - 3 - IMG_READ_OVERHEAD;
+            if (m < chunk) {
+                chunk = m;
+            }
+        } else {
+            chunk = 0;
+        }
+        if (chunk == 0) {
+            err = IMG_READ_ERR_OPEN;
+        } else {
+            buf = malloc(chunk + IMG_READ_OVERHEAD);
+            if (buf == NULL) {
+                err = IMG_READ_ERR_SD;
+            }
+        }
+    }
+
+    uint32_t off = 0;
+    uint8_t  seq = 0;
+    while (err == 0) {
+        if (!s_voice_connected || !s_img_notify_enabled || image_edit_handle == 0) {
+            ESP_LOGW(CONN_TAG, "0xF3 读会话中断: 连接/订阅已失效");
+            break;
+        }
+        size_t want = size - off;
+        if (want > chunk) {
+            want = chunk;
+        }
+        size_t got = 0;
+        if (!fatfs_lock_timeout(IMG_READ_FAT_LOCK_MS)) {
+            err = IMG_READ_ERR_SD;
+            break;
+        }
+        if (fseek(f, (long)off, SEEK_SET) == 0) {
+            got = fread(buf + IMG_READ_HDR_BEFORE_PAYLOAD, 1, want, f);
+        }
+        fatfs_unlock();
+        if (got != want) {
+            ESP_LOGE(CONN_TAG, "0xF3 读取失败 off=%u want=%u got=%u",
+                     (unsigned)off, (unsigned)want, (unsigned)got);
+            err = IMG_READ_ERR_SD;
+            break;
+        }
+
+        buf[0] = IMG_TYPE_READ;
+        buf[1] = seq;
+        buf[2] = (off + got >= size) ? IMG_READ_FLAG_LAST : 0;
+        buf[3] = (uint8_t)(off);
+        buf[4] = (uint8_t)(off >> 8);
+        buf[5] = (uint8_t)(off >> 16);
+        buf[6] = (uint8_t)(off >> 24);
+        buf[7] = (uint8_t)(got);
+        buf[8] = (uint8_t)(got >> 8);
+        uint32_t crc = img_crc32(buf, IMG_READ_HDR_BEFORE_PAYLOAD + got);
+        uint8_t *pc = buf + IMG_READ_HDR_BEFORE_PAYLOAD + got;
+        pc[0] = (uint8_t)(crc);
+        pc[1] = (uint8_t)(crc >> 8);
+        pc[2] = (uint8_t)(crc >> 16);
+        pc[3] = (uint8_t)(crc >> 24);
+
+        bool acked = false;
+        bool aborted = false;
+        for (int attempt = 0; attempt < IMG_READ_MAX_RETRY; attempt++) {
+            portENTER_CRITICAL(&s_img_read_mux);
+            s_img_read.expect_seq = seq;
+            s_img_read.ack_ok = false;
+            s_img_read.ack_status = 0xFF;
+            portEXIT_CRITICAL(&s_img_read_mux);
+            xSemaphoreTake(s_img_read.sem, 0);   /* 清掉上一帧可能残留的信号 */
+            esp_err_t r = esp_ble_gatts_send_indicate(s_voice_gatts_if, conn_id,
+                                                      image_edit_handle,
+                                                      IMG_READ_HDR_BEFORE_PAYLOAD + got + 4,
+                                                      buf, false);
+            if (r != ESP_OK) {
+                ESP_LOGW(CONN_TAG, "0xF3 帧发送失败(seq=%u): %s", seq, esp_err_to_name(r));
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            if (xSemaphoreTake(s_img_read.sem, pdMS_TO_TICKS(IMG_READ_ACK_TIMEOUT_MS)) == pdTRUE) {
+                uint8_t st;
+                bool ok;
+                portENTER_CRITICAL(&s_img_read_mux);
+                st = s_img_read.ack_status;
+                ok = s_img_read.ack_ok;
+                portEXIT_CRITICAL(&s_img_read_mux);
+                if (ok && st == IMG_READ_ACK_OK) {
+                    acked = true;
+                    break;
+                }
+                if (ok && st == IMG_READ_ACK_ABORT) {
+                    aborted = true;
+                    break;
+                }
+                ESP_LOGW(CONN_TAG, "0xF3 seq=%u ACK 异常 status=%u, 重发(%d/%d)",
+                         seq, st, attempt + 1, IMG_READ_MAX_RETRY);
+            }
+        }
+        if (aborted) {
+            ESP_LOGI(CONN_TAG, "0xF3 读会话被 APP 中止(seq=%u)", seq);
+            break;
+        }
+        if (!acked) {
+            ESP_LOGW(CONN_TAG, "0xF3 读会话超时(seq=%u, 重试 %d 次), 放弃",
+                     seq, IMG_READ_MAX_RETRY);
+            break;
+        }
+        off += (uint32_t)got;
+        seq++;
+        if (off >= size) {
+            break;
+        }
+    }
+
+    if (f != NULL) {
+        if (fatfs_lock_timeout(IMG_READ_FAT_LOCK_MS)) {
+            fclose(f);
+            fatfs_unlock();
+        }
+    }
+    free(buf);
+    if (err != 0) {
+        img_read_send_err(err);
+    }
+    ESP_LOGI(CONN_TAG, "0xF3 读会话结束: %s, %u/%u 字节, err=%u",
+             path, (unsigned)off, (unsigned)size, err);
+
+    portENTER_CRITICAL(&s_img_read_mux);
+    s_img_read.active = false;
+    portEXIT_CRITICAL(&s_img_read_mux);
+    s_img_read_path[0] = '\0';
+    s_img_read_running = false;
+    vTaskDelete(NULL);
+}
+
+static void img_read_request(const char *name)
+{
+    if (!s_voice_connected || image_edit_handle == 0 || !s_img_notify_enabled) {
+        ESP_LOGW(CONN_TAG, "0xF3 读请求: 未连接/未订阅 notify, 拒绝");
+        return;
+    }
+    if (SendStatus.isSend || SendStatus.waitCrc || s_img_list_running) {
+        ESP_LOGW(CONN_TAG, "0xF3 读请求: 图传/列表进行中, 返回忙");
+        img_read_send_err(IMG_READ_ERR_OPEN);
+        return;
+    }
+    bool claimed = false;
+    portENTER_CRITICAL(&s_img_read_mux);
+    if (!s_img_read_running) {
+        s_img_read_running = true;
+        claimed = true;
+    }
+    portEXIT_CRITICAL(&s_img_read_mux);
+    if (!claimed) {
+        ESP_LOGW(CONN_TAG, "0xF3 读请求: 上一次会话未结束, 返回忙");
+        img_read_send_err(IMG_READ_ERR_OPEN);
+        return;
+    }
+    snprintf(s_img_read_path, sizeof(s_img_read_path), IMG_BASE_PATH "/%s", name);
+    if (s_img_read.sem == NULL) {
+        s_img_read.sem = xSemaphoreCreateBinary();
+    }
+    portENTER_CRITICAL(&s_img_read_mux);
+    s_img_read.active = true;
+    s_img_read.ack_ok = false;
+    portEXIT_CRITICAL(&s_img_read_mux);
+    if (s_img_read.sem == NULL ||
+        xTaskCreate(img_read_task, "img_read", IMG_READ_TASK_STACK, NULL, 4, NULL) != pdPASS) {
+        portENTER_CRITICAL(&s_img_read_mux);
+        s_img_read.active = false;
+        portEXIT_CRITICAL(&s_img_read_mux);
+        s_img_read_running = false;
+        ESP_LOGE(CONN_TAG, "0xF3 读任务创建失败");
+        img_read_send_err(IMG_READ_ERR_SD);
+    }
+}
+
+/* 删除回执: [0xF1][status][filename 23B] = 25B */
+static void img_delete_notify(uint8_t status, const char *name)
+{
+    if (!s_voice_connected || image_edit_handle == 0 || !s_img_notify_enabled) {
+        ESP_LOGW(CONN_TAG, "0xF1 删除回执无法回传: 未连接/未订阅");
+        return;
+    }
+    uint8_t pkt[2 + IMG_EDIT_NAME_MAX];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = IMG_TYPE_DELETE;
+    pkt[1] = status;
+    size_t nl = strlen(name);
+    if (nl > IMG_EDIT_NAME_MAX) {
+        nl = IMG_EDIT_NAME_MAX;
+    }
+    memcpy(pkt + 2, name, nl);
+    esp_err_t r = esp_ble_gatts_send_indicate(s_voice_gatts_if, conn_id,
+                                              image_edit_handle, sizeof(pkt), pkt, false);
+    if (r != ESP_OK) {
+        ESP_LOGW(CONN_TAG, "0xF1 删除回执发送失败: %s", esp_err_to_name(r));
+    }
+}
+
+static void img_delete_request(const char *name)
+{
+    char dpath[96];
+    snprintf(dpath, sizeof(dpath), IMG_BASE_PATH "/%s", name);
+    uint8_t status;
+
+    if (img_target_in_use(dpath)) {
+        status = IMG_DEL_BUSY;
+        ESP_LOGW(CONN_TAG, "0xF1 删除被拒绝(正在使用): %s", dpath);
+    } else if (!fatfs_lock_timeout(IMG_READ_FAT_LOCK_MS)) {
+        status = IMG_DEL_FAILED;
+        ESP_LOGE(CONN_TAG, "0xF1 删除取 fatfs 锁超时: %s", dpath);
+    } else {
+        struct stat st;
+        if (stat(dpath, &st) != 0) {
+            status = (errno == ENOENT) ? IMG_DEL_NOT_FOUND : IMG_DEL_FAILED;
+        } else if (S_ISDIR(st.st_mode)) {
+            status = IMG_DEL_IS_DIR;      /* 目录一律拒绝, 不做递归删除 */
+        } else if (remove(dpath) != 0) {
+            status = IMG_DEL_FAILED;
+        } else {
+            status = IMG_DEL_OK;
+        }
+        fatfs_unlock();
+    }
+
+    ESP_LOGI(CONN_TAG, "0xF1 删除 %s -> status=%u", dpath, status);
+    /* 只有删除目标正是当前图传文件时才中止, 避免误杀另一文件的续传 */
+    if (status == IMG_DEL_OK && SendStatus.isSend && strcmp(ble_img_path, dpath) == 0) {
+        img_tx_abort();
+    }
+    img_delete_notify(status, name);
 }
 
 /* ---------------- 语音服务对外 API ---------------- */

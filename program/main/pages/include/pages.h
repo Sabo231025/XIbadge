@@ -16,12 +16,22 @@ bool app_gallery_is_open(void);
 bool app_gallery_handle_gesture(lv_dir_t dir);
 void app_settings_page_open(void);
 void app_settings_page_close(void);
-void ui_maybe_show_first_hint(void);
 void ui_home_ui_set_visible(bool visible);
 bool ui_home_ui_is_visible(void);
 void ui_home_ui_toggle_visible(void);
 esp_err_t nvs_change_img(char *imgname);
 void app_img_change();
+
+/* ---- 轮播"仅 RAM"切图 + 关键时刻落盘 ----
+ * 自动轮播期间只更新内存中的当前壁纸名(不写 NVS); 关闭轮播/熄屏/关机/手动
+ * 切换时调用 flush 把最后一张写回 NVS。 */
+esp_err_t app_img_set_current_ram(const char *name);
+esp_err_t app_img_flush_pending(void);        /* 同步: 关机等必须完成的场景 */
+void app_img_flush_pending_async(void);       /* 异步: UI 回调里用, 不阻塞 LVGL */
+
+/* ---- 壁纸轮播(设置页可开关/设间隔/顺序或随机) ---- */
+void app_slideshow_init(void);              /* 开机初始化(读取 NVS 并启动定时器, 须在 LVGL 线程) */
+void ui_home_wallpaper_next(bool random);   /* 切到下一张/随机一张壁纸(内部走 worker, 不阻塞 LVGL) */
 void pwm_init();
 void ui_apply_round_clip(void);
 
@@ -82,10 +92,3 @@ void ui_nfc_page_open_bind(void);
 void ui_nfc_page_close_bind(void);
 void ui_nfc_page_open_bind_result(void);
 bool ui_nfc_page_is_open_bind(void);
-
-/* ---- 首次配置向导(WiFi+时间+配对) ---- */
-void ui_setup_wizard_maybe_show(void);   /* 首次开机调用: 未配置则弹向导 */
-void ui_setup_wizard_open(void);         /* 手动打开向导 */
-bool ui_setup_wizard_is_open(void);
-bool ui_setup_wizard_is_done(void);      /* 是否已完成首次配置 */
-void ui_setup_wizard_reset(void);        /* 清除完成标志(恢复出厂用) */

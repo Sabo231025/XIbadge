@@ -53,11 +53,15 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.btdetails.badge.cloud.CloudAiEvent
 import com.btdetails.badge.cloud.CloudDefaults
+import com.btdetails.badge.cloud.ClonedVoice
 import com.btdetails.badge.cloud.DashScopeCloudPipeline
 import com.btdetails.badge.notify.KEY_NOTIFY_SYNC_LEVEL
 import com.btdetails.badge.notify.NotifySyncLevel
 import com.btdetails.badge.permissions.PermissionManager
+import com.btdetails.badge.settings.PhoneNfcExecEffect
+import com.btdetails.badge.settings.PhoneNfcExecState
 import com.btdetails.badge.settings.SettingsPageScreen
+import com.btdetails.badge.settings.rememberPhoneNfcState
 import com.btdetails.badge.ui.components.BleStatusBar
 import com.btdetails.badge.ui.components.BottomNav
 import com.btdetails.badge.ui.components.SideNav
@@ -77,14 +81,20 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 // ====================== Shared ViewModel ======================
 
 private val KEY_API_KEY = stringPreferencesKey("dashscope_api_key")
 private val KEY_SYSTEM_PROMPT = stringPreferencesKey("dashscope_system_prompt")
 private val KEY_TTS_VOICE = stringPreferencesKey("dashscope_tts_voice")
+private val KEY_CLONED_VOICES = stringPreferencesKey("cloned_tts_voices") // JSON 数组
+private val CLONED_VOICES_JSON = Json { ignoreUnknownKeys = true; isLenient = true }
 private val KEY_ENABLE_CLOUD = stringPreferencesKey("enable_cloud_ai") // "1"/"0"
 private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")        // "0"=FollowSystem / "1"=Light / "2"=Dark
+private val KEY_PHONE_NFC_READ = stringPreferencesKey("phone_nfc_read_mode") // "1"/"0"
 
 class BadgeViewModel : ViewModel() {
     private val _apiKey = MutableStateFlow(BuildConfig.DASHSCOPE_API_KEY)
@@ -96,12 +106,20 @@ class BadgeViewModel : ViewModel() {
     private val _ttsVoice = MutableStateFlow(CloudDefaults.TTS_VOICE)
     val ttsVoice: StateFlow<String> = _ttsVoice.asStateFlow()
 
+    /** 已保存的复刻音色（与官方音色分组展示，持久化在 DataStore） */
+    private val _clonedVoices = MutableStateFlow<List<ClonedVoice>>(emptyList())
+    val clonedVoices: StateFlow<List<ClonedVoice>> = _clonedVoices.asStateFlow()
+
     private val _enableCloud = MutableStateFlow(true) // 默认启用云端AI
     val enableCloud: StateFlow<Boolean> = _enableCloud.asStateFlow()
 
     /** APP 主题模式(跟随系统/浅色/深色), DataStore 持久化 */
     private val _themeMode = MutableStateFlow(ThemeMode.FollowSystem)
     val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
+
+    /** 手机 NFC 读卡开关：App 级常驻（切页面不中断）并持久化，重开 App 保持 */
+    private val _phoneNfcReadMode = MutableStateFlow(false)
+    val phoneNfcReadMode: StateFlow<Boolean> = _phoneNfcReadMode.asStateFlow()
 
     /** BleService Binder 绑定 */
     val bleService = MutableStateFlow<BleService?>(null)
@@ -149,6 +167,11 @@ class BadgeViewModel : ViewModel() {
                 _apiKey.value = readApiKey(ctx, p) ?: BuildConfig.DASHSCOPE_API_KEY
                 p[KEY_SYSTEM_PROMPT]?.let { if (it.isNotBlank()) _systemPrompt.value = it }
                 p[KEY_TTS_VOICE]?.let { if (it.isNotBlank()) _ttsVoice.value = it }
+                p[KEY_CLONED_VOICES]?.let { raw ->
+                    _clonedVoices.value = runCatching {
+                        CLONED_VOICES_JSON.decodeFromString<List<ClonedVoice>>(raw)
+                    }.getOrDefault(emptyList())
+                }
                 _enableCloud.value = p[KEY_ENABLE_CLOUD] != "0"
                 // 主题模式: 0/缺失 → 跟随系统, 1 → 浅色, 2 → 深色
                 _themeMode.value = when (p[KEY_THEME_MODE]) {
@@ -157,6 +180,7 @@ class BadgeViewModel : ViewModel() {
                     else -> ThemeMode.FollowSystem
                 }
                 settingsNotifySyncLevel.value = NotifySyncLevel.parse(p[KEY_NOTIFY_SYNC_LEVEL])
+                _phoneNfcReadMode.value = p[KEY_PHONE_NFC_READ] == "1"
             }.onFailure { Log.w("BadgeViewModel", "读取设置失败, 使用默认值", it) }
         }
     }
@@ -195,6 +219,16 @@ class BadgeViewModel : ViewModel() {
         _ttsVoice.value = value
         viewModelScope.launch { ctx.settingsDataStore.edit { it[KEY_TTS_VOICE] = value } }
     }
+    /** 保存复刻音色列表（新增/重命名/删除后调用；只落本地，不碰远端） */
+    fun saveClonedVoices(ctx: Context, voices: List<ClonedVoice>) {
+        _clonedVoices.value = voices
+        viewModelScope.launch {
+            runCatching {
+                val enc = CLONED_VOICES_JSON.encodeToString(voices)
+                ctx.settingsDataStore.edit { it[KEY_CLONED_VOICES] = enc }
+            }.onFailure { Log.w("BadgeViewModel", "保存复刻音色失败", it) }
+        }
+    }
     fun saveEnableCloud(ctx: Context, enable: Boolean) {
         _enableCloud.value = enable
         viewModelScope.launch { ctx.settingsDataStore.edit { it[KEY_ENABLE_CLOUD] = if (enable) "1" else "0" } }
@@ -209,6 +243,14 @@ class BadgeViewModel : ViewModel() {
             ThemeMode.Dark -> "2"
         }
         viewModelScope.launch { ctx.settingsDataStore.edit { it[KEY_THEME_MODE] = v } }
+    }
+
+    /** 保存手机读卡开关：立即生效 + 重启后按保存值自动恢复 reader mode */
+    fun savePhoneNfcReadMode(ctx: Context, enable: Boolean) {
+        _phoneNfcReadMode.value = enable
+        viewModelScope.launch {
+            ctx.settingsDataStore.edit { it[KEY_PHONE_NFC_READ] = if (enable) "1" else "0" }
+        }
     }
 
     /** P2-14: 通知同步级别立即生效（监听服务直接读 DataStore，无需重连设备） */
@@ -332,6 +374,27 @@ class MainActivity : ComponentActivity() {
             val xfer by (ble?.transferState ?: remember { MutableStateFlow<TransferState>(TransferState.Idle) }).collectAsState()
             val tabIdx by vm.tabIndex.collectAsState()
             val themeMode by vm.themeMode.collectAsState()
+            /* 手机读卡做成 App 级能力：状态与 reader mode 注册都放在 Activity 根部，
+             * 不随 Tab 切换销毁；开关持久化在 ViewModel/DataStore。
+             * 全 App 只此一处 enableReaderMode，避免多处注册互相抢卡。 */
+            val phoneReadMode by vm.phoneNfcReadMode.collectAsState()
+            val phoneNfc = rememberPhoneNfcState(readMode = phoneReadMode)
+            val phoneNfcExec = remember { PhoneNfcExecState() }
+            PhoneNfcExecEffect(
+                ble = ble,
+                connected = bleState is BleState.Connected,
+                readMode = phoneReadMode,
+                nfc = phoneNfc,
+                exec = phoneNfcExec,
+            )
+            val onPhoneReadModeChange: (Boolean) -> Unit = { on ->
+                vm.savePhoneNfcReadMode(this@MainActivity, on)
+                phoneNfc.lastEvent = if (on) {
+                    "✅ 已开启手机读卡（跨页面常驻），请把卡贴到手机 NFC 区域"
+                } else {
+                    "⏹ 已关闭手机读卡"
+                }
+            }
             // 大屏断点：≥600dp 用侧栏 + 居中内容（两栏），手机仍用底部导航
             val isWide = LocalConfiguration.current.screenWidthDp >= 600
 
@@ -388,11 +451,21 @@ class MainActivity : ComponentActivity() {
                                     )
                                 ) {
                                     when (idx) {
-                                        0 -> ImagePage(vm = vm, permissions = permissions, modifier = Modifier.fillMaxSize())
+                                        0 -> ImagePage(
+                                            vm = vm,
+                                            permissions = permissions,
+                                            phoneNfc = phoneNfc,
+                                            phoneNfcExec = phoneNfcExec,
+                                            phoneNfcReadMode = phoneReadMode,
+                                            onPhoneNfcReadModeChange = onPhoneReadModeChange,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
                                         1 -> VoicePageScreen(vm = vm, modifier = Modifier.fillMaxSize())
                                         2 -> AiChatPageScreen(vm = vm, modifier = Modifier.fillMaxSize())
                                         3 -> SettingsPageScreen(vm = vm,
-                                            permissions = permissions, modifier = Modifier.fillMaxSize())
+                                            permissions = permissions,
+                                            phoneNfc = phoneNfc,
+                                            modifier = Modifier.fillMaxSize())
                                     }
                                 }
                             }

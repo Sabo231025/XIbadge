@@ -16,15 +16,23 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -33,10 +41,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.btdetails.badge.ui.theme.BadgeRadius
+import com.btdetails.badge.ui.theme.BadgeSizes
 import com.btdetails.badge.ui.theme.BadgeSpacing
 
 /**
@@ -58,17 +69,28 @@ fun EmptyState(
             .fillMaxWidth()
             .padding(vertical = BadgeSpacing.xxxl),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(BadgeSpacing.sm),
+        verticalArrangement = Arrangement.spacedBy(BadgeSpacing.md),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(72.dp),
-        )
+        Surface(
+            modifier = Modifier.size(88.dp),
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.primaryContainer,
+        ) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(40.dp),
+                )
+            }
+        }
         Text(
             text = title,
-            style = MaterialTheme.typography.titleMedium,
+            style = MaterialTheme.typography.titleLarge,
             color = MaterialTheme.colorScheme.onSurface,
             textAlign = TextAlign.Center,
         )
@@ -149,7 +171,7 @@ fun PttButton(
             )
             Box(
                 Modifier
-                    .size(180.dp)
+                    .size(188.dp)
                     .scale(pulseScale)
                     .clip(CircleShape)
                     .background(containerColor.copy(alpha = pulseAlpha))
@@ -161,7 +183,7 @@ fun PttButton(
             onClick = onClick,
             interactionSource = interactionSource,
             modifier = Modifier
-                .size(140.dp)
+                .size(144.dp)
                 .scale(scale)
                 .clip(CircleShape),
         ) {
@@ -175,7 +197,7 @@ fun PttButton(
                                   else Icons.Outlined.Mic,
                     contentDescription = null,
                     tint = contentColor,
-                    modifier = Modifier.size(44.dp),
+                    modifier = Modifier.size(46.dp),
                 )
                 androidx.compose.foundation.layout.Spacer(Modifier.size(6.dp))
                 Text(
@@ -185,6 +207,102 @@ fun PttButton(
                     style = MaterialTheme.typography.titleSmall,
                 )
             }
+        }
+    }
+}
+
+/**
+ * 列表内的搜索输入框: 统一的圆角、前置搜索图标与一键清空按钮。
+ * 两个长列表(设备文件 / NFC 规则)共用, 避免各自手搓输入框样式漂移。
+ */
+@Composable
+fun FilterSearchField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier.fillMaxWidth(),
+        placeholder = {
+            Text(placeholder, style = MaterialTheme.typography.bodySmall)
+        },
+        leadingIcon = {
+            Icon(
+                Icons.Outlined.Search,
+                contentDescription = null,
+                modifier = Modifier.size(BadgeSizes.iconInline),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
+        trailingIcon = {
+            if (value.isNotEmpty()) {
+                IconButton(onClick = { onValueChange("") }) {
+                    Icon(
+                        Icons.Outlined.Close,
+                        contentDescription = "清空搜索",
+                        modifier = Modifier.size(BadgeSizes.iconInline),
+                    )
+                }
+            }
+        },
+        singleLine = true,
+        shape = BadgeRadius.inputShape,
+        textStyle = MaterialTheme.typography.bodyMedium,
+    )
+}
+
+/**
+ * 可折叠分组标题: 左侧可选图标, 中间标题, 右侧数量与展开箭头。
+ * 点击整行切换折叠状态, 由调用方持有展开态(便于按内容量给默认值)。
+ */
+@Composable
+fun CollapsibleGroupHeader(
+    title: String,
+    count: Int,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+    leading: ImageVector? = null,
+    tint: Color = MaterialTheme.colorScheme.primary,
+) {
+    Surface(
+        onClick = onToggle,
+        shape = BadgeRadius.innerShape,
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = BadgeSpacing.sm, vertical = BadgeSpacing.xs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(BadgeSpacing.xs),
+        ) {
+            if (leading != null) {
+                Icon(
+                    leading,
+                    contentDescription = null,
+                    modifier = Modifier.size(BadgeSizes.iconInline),
+                    tint = tint,
+                )
+            }
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                "$count",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Icon(
+                if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                contentDescription = if (expanded) "收起" else "展开",
+                modifier = Modifier.size(BadgeSizes.iconInline),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

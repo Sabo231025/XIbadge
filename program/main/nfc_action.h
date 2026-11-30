@@ -44,6 +44,18 @@ void nfc_action_init(void);
 void nfc_action_cancel_current(void);
 
 /**
+ * @brief 新规则接管前的取消: 只停视频 / 音频, 保留 GIF 展示层。
+ * @details 供"刷卡 / APP 手动触发"使用。它们紧接着会按规则分发动作:
+ *          - 规则是 GIF: gif_wallpaper_show() 直接复用现有展示层, 不触发 LVGL
+ *            整屏重绘(GIF 模式下拆层会让 LVGL 重绘壁纸约 600ms 纯 CPU, 与音频
+ *            抢核时可达数秒, 期间新 GIF 拿不到 LVGL 锁 -> 黑屏);
+ *          - 规则是 JPEG / 视频: execute_action()/nfc_play_video() 内部各自调用
+ *            gif_wallpaper_stop() 真正拆除;
+ *          - 规则只有音频/提示音: GIF 壁纸保持(与"卡离场不撤销媒体"一致)。
+ */
+void nfc_action_cancel_for_next_rule(void);
+
+/**
  * @brief 重新从 SD 卡加载 nfc_map.txt 映射表 (热重载, 无需重启)
  * @return 加载到的规则条数; <0 表示文件缺失/失败(已回落默认动作)。
  */

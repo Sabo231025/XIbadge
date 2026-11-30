@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 从吧唧读回的文件统一放在应用私有 files/device_files 下 -->
+    <files-path name="device_files" path="device_files/" />
+</paths>

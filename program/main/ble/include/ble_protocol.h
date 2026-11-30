@@ -1,7 +1,7 @@
 /* =====================================================================
  * 本文件由 tools/gen_ble_protocol.py 从 tools/ble_protocol.json 自动生成。
  * !!! 禁止手动修改 !!! 协议变更请改 ble_protocol.json 后重新生成。
- * 与 APP 端 BleProtocolGen.kt 严格同步 (协议版本: v1.6)。
+ * 与 APP 端 BleProtocolGen.kt 严格同步 (协议版本: v1.7)。
  * ===================================================================== */
 #pragma once
 
@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 /* ---- 基本信息 ---- */
-#define BLE_PROTO_VERSION      "v1.6"
+#define BLE_PROTO_VERSION      "v1.7"
 #define BLE_DEVICE_NAME        "XI-BADGE"
 
 /* ---- 服务/特征 UUID (16-bit) ---- */
@@ -68,6 +68,24 @@ extern "C" {
 #define IMG_TYPE_SWITCH        0xFF   /* 编辑包: 切换显示 */
 #define IMG_TYPE_DELETE        0xF1   /* 编辑包: 删除 */
 #define IMG_TYPE_LIST          0xF2   /* 编辑包: 请求 SD 文件列表(mtu 内分片回传) */
+#define IMG_TYPE_READ          0xF3   /* 编辑包: 打开读会话 / 数据帧首字节 */
+#define IMG_TYPE_READ_ACK      0xF4   /* APP 回执: 读帧 ACK [0xF4][seq][status][0] */
+#define IMG_READ_OVERHEAD      13   /* 读帧固定开销: type+seq+flags+offset4+len2+crc4 */
+#define IMG_READ_CHUNK_MAX     480   /* 单帧 payload 上限 */
+#define IMG_READ_FLAG_LAST     1   /* bit0: 末帧 */
+#define IMG_READ_ERR_FLAG      128   /* bit7: 错误帧, 低 7 位为错误码 */
+#define IMG_READ_ERR_NOT_FOUND 1
+#define IMG_READ_ERR_OPEN      2   /* 打开失败/忙/是目录 */
+#define IMG_READ_ERR_TOO_BIG   3
+#define IMG_READ_ERR_SD        4   /* SD 不可用/读失败 */
+#define IMG_READ_ACK_OK        0
+#define IMG_READ_ACK_CRC       1   /* CRC 或序号错, 需重发 */
+#define IMG_READ_ACK_ABORT     2   /* APP 中止会话 */
+#define IMG_DEL_OK             0
+#define IMG_DEL_NOT_FOUND      1
+#define IMG_DEL_BUSY           2   /* 正在播放/正在读/正在上传 */
+#define IMG_DEL_FAILED         3
+#define IMG_DEL_IS_DIR         4   /* 目标是目录, 拒绝删除 */
 #define IMG_TYPE_CRC           0xFC   /* CRC 尾包/结果 notify 魔数 */
 #define IMG_FILENAME_MAX       22   /* 头包文件名字段(不含 NUL) */
 #define IMG_EDIT_NAME_MAX      23   /* 编辑包文件名字段(不含 NUL) */
@@ -185,6 +203,7 @@ extern "C" {
 #define NFCEDIT_ERR_OVERFLOW     11   /* 总长/累计长度越界 */
 #define NFCEDIT_ERR_NO_RULE      12   /* 未命中任何规则 */
 #define NFCEDIT_ERR_BAD_UID      13   /* uid_hex 格式非法 */
+#define NFCEDIT_ERR_TAG          14   /* 写卡内唯一 ID 失败(卡不在场/不可写) */
 
 /* ---- NFC 0x1202 分片写入 v1 (v1.4) ---- */
 #define NFC_CHUNK_MAGIC0       0x42   /* 'B' */

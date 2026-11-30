@@ -25,11 +25,18 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/timers.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
 
 static const char *TAG = "NFC_ACT";
 
 /* 映射文件: SD 卡根目录下的 nfc_map.txt (IMG_BASE_PATH = /sdcard) */
 #define NFC_MAP_PATH IMG_BASE_PATH "/nfc_map.txt"
+/* 原子落盘用的同卷临时/备份路径(rename 只在同一 FAT 卷内可靠) */
+#define NFC_MAP_TMP_PATH IMG_BASE_PATH "/.nfc_map.txt.tmp"
+#define NFC_MAP_BAK_PATH IMG_BASE_PATH "/.nfc_map.txt.bak"
+/* 卡内 NDEF "ID=<HEX>" 规则键的最大长度(与按 UID 执行支持的最长串一致) */
+#define NFC_NDEF_ID_MAX 20
 /* N1 扩展: 字段上限从 6 提到 10 (原有 6 + AUDIO/BRIGHT/STAY_MS/JUMP_IMG 四个) */
 #define NFC_MAP_MAX_FIELDS 10
 /* P1-13: 映射文件 FAT 访问的锁等待上限。
@@ -136,6 +143,9 @@ static const nfc_action_t g_default_actions[] = {
 static nfc_action_t *s_actions = NULL;
 static int           s_nactions = 0;
 static bool          s_heap = false;
+/* C4: 最近一次 parse_map_file() 实际解析出的规则条数(<0 = 未解析/失败),
+ * 供 reload 判断"文件写了但一条都没加载"的情况, 避免 APP 误报成功。 */
+static int           s_last_parsed = -1;
 
 /* ---------------- N2: 状态追踪 ---------------- */
 
@@ -279,6 +289,97 @@ static int parse_int_def(const char *s, int def)
     return (int)v;
 }
 
+/* 严格判断字段是否为合法开关记号(0/1/true/false/...)。
+ * parse_bool() 对任何非真值都返回 false, 无法区分"明确写 0"和"把文件名写进了开关列",
+ * 后者会让规则命中却全程无声且日志看不出原因 —— 解析期校验需要这个更严格的判断。 */
+static bool is_bool_token(const char *s)
+{
+    if (!s || s[0] == '\0') return true;   /* 空 = 未设置 */
+    return !strcasecmp(s, "0")     || !strcasecmp(s, "1") ||
+           !strcasecmp(s, "true")  || !strcasecmp(s, "false") ||
+           !strcasecmp(s, "t")     || !strcasecmp(s, "f") ||
+           !strcasecmp(s, "yes")   || !strcasecmp(s, "no") ||
+           !strcasecmp(s, "on")    || !strcasecmp(s, "off");
+}
+
+static bool name_has_ext(const char *s, const char *ext)
+{
+    if (!s || !ext) return false;
+    size_t n = strlen(s), m = strlen(ext);
+    return n >= m && !strcasecmp(s + n - m, ext);
+}
+
+static bool is_audio_name(const char *s)
+{
+    return name_has_ext(s, ".wav") || name_has_ext(s, ".mp3");
+}
+
+static bool is_video_name(const char *s)
+{
+    return name_has_ext(s, ".avi") || name_has_ext(s, ".mjpeg") || name_has_ext(s, ".mjpg");
+}
+
+/* 解析期列位校验(只报错, 不改变现有解析结果):
+ * 最常见的静默失效是"文件名写进了开关列"——例如把 zzz.mp3 写在 VIDEO 列,
+ * parse_bool() 对它返回 0、AUDIO 列为空, 刷卡命中但不播音频, 串口也只有一行
+ * "未配置 AUDIO 且 SOUND=0"。这里把列错位在加载规则时就明确指出来。
+ * i_* 为各字段在 fields[] 中的下标, first_col 为 fields[0] 对应的 CSV 列号(1 基),
+ * 用于把报错定位到用户肉眼可见的"第 N 列"。 */
+static void validate_columns(const char *ctx, char *const fields[], int nf,
+                             int i_sound, int i_screen, int i_video,
+                             int i_vf, int i_audio, int first_col)
+{
+    /* 注意: 本函数运行在启动期的 main 任务里(栈仅 3.5KB), 日志必须短。
+     * 每条只报"第几列 + 期望 + 实际", 原始规则行统一在最后打一条。 */
+    bool bad = false;
+
+    if (nf > i_sound && !is_bool_token(fields[i_sound])) {
+        ESP_LOGE(TAG, "规则第%d列(SOUND)应为0/1, 实际\"%s\"%s",
+                 first_col + i_sound, fields[i_sound],
+                 is_audio_name(fields[i_sound]) ? "; 音频应放 AUDIO 列" : "");
+        bad = true;
+    }
+    if (nf > i_screen && fields[i_screen][0] && parse_screen(fields[i_screen]) == SCR_NONE) {
+        ESP_LOGW(TAG, "规则第%d列(SCREEN)应为HOME/GALLERY/空, 实际\"%s\"",
+                 first_col + i_screen, fields[i_screen]);
+        bad = true;
+    }
+    if (nf > i_video && !is_bool_token(fields[i_video])) {
+        if (is_audio_name(fields[i_video])) {
+            ESP_LOGE(TAG, "规则第%d列(VIDEO)应为0/1, 实际是音频\"%s\"; 音频应写第%d列AUDIO, "
+                     "第%d列VF留空(例: UID,img,0,HOME,0,,%s)",
+                     first_col + i_video, fields[i_video], first_col + i_audio,
+                     first_col + i_vf, fields[i_video]);
+        } else if (is_video_name(fields[i_video])) {
+            ESP_LOGE(TAG, "规则第%d列(VIDEO)应为0/1, 视频\"%s\"应放第%d列VF且VIDEO=1",
+                     first_col + i_video, fields[i_video], first_col + i_vf);
+        } else {
+            ESP_LOGW(TAG, "规则第%d列(VIDEO)应为0/1, 实际\"%s\"(按0处理)",
+                     first_col + i_video, fields[i_video]);
+        }
+        bad = true;
+    }
+    if (nf > i_vf && is_audio_name(fields[i_vf])) {
+        ESP_LOGE(TAG, "规则第%d列(VF)是视频列, 音频\"%s\"应写第%d列AUDIO",
+                 first_col + i_vf, fields[i_vf], first_col + i_audio);
+        bad = true;
+    }
+    if (nf > i_vf && fields[i_vf][0] && is_bool_token(fields[i_video]) &&
+        !parse_bool(fields[i_video])) {
+        ESP_LOGW(TAG, "规则第%d列VF=\"%s\"但第%d列VIDEO=0, 视频不会播放",
+                 first_col + i_vf, fields[i_vf], first_col + i_video);
+        bad = true;
+    }
+    if (nf > i_audio && is_video_name(fields[i_audio])) {
+        ESP_LOGE(TAG, "规则第%d列(AUDIO)是音频列, 视频\"%s\"应放第%d列VF且VIDEO=1",
+                 first_col + i_audio, fields[i_audio], first_col + i_vf);
+        bad = true;
+    }
+    if (bad) {
+        ESP_LOGW(TAG, "出错规则: %s", ctx);
+    }
+}
+
 /* ==================== N1 打卡日志 ==================== */
 
 /* 把 UTC timeval 格式化成 "YYYY-MM-DDTHH:MM:SSZ" ISO 字符串 */
@@ -291,6 +392,57 @@ static void format_iso_time(const struct timeval *tv, char *out, size_t out_size
     if (gmtime_r(&s, &tm_buf) == NULL) return;
     size_t w = strftime(out, out_size, "%Y-%m-%dT%H:%M:%SZ", &tm_buf);
     (void)w;
+}
+
+/* ---------------- 打卡日志缓存(N1 优化) ----------------
+ * 原实现: UI 每 2 秒刷新要做 2 次全文件行数统计 + 3 次"从文件头逐字符扫描"的
+ * 读取, 日志越长越慢且每次都持全局 fatfs 锁。现在计数与末尾 3 行在模块内维护:
+ * 开机/追加/清空时更新, UI 只读内存; 只有查询历史行(非末尾 3 行)才走慢路径。 */
+#define PUNCH_TAIL_MAX 3
+static portMUX_TYPE s_punch_mux = portMUX_INITIALIZER_UNLOCKED;
+static int  s_punch_count  = -1;                       /* -1 = 尚未加载 */
+static char s_punch_tail[PUNCH_TAIL_MAX][128];         /* 末尾行(旧→新) */
+static int  s_punch_tail_n = 0;
+
+/* 全量重建缓存(调用方必须已持 fatfs_lock, 且不可再调 fatfs_lock) */
+static void punch_cache_rebuild_unlocked(void)
+{
+    int count = -1;
+    char tail[PUNCH_TAIL_MAX][128];
+    int tail_n = 0;
+    int head = 0;
+    memset(tail, 0, sizeof(tail));
+
+    FILE *f = fopen(NFC_PUNCH_LOG_PATH, "r");
+    if (f != NULL) {
+        count = 0;
+        char line[160];
+        while (fgets(line, sizeof(line), f) != NULL) {
+            size_t L = strlen(line);
+            while (L > 0 && (line[L - 1] == '\n' || line[L - 1] == '\r')) {
+                line[--L] = '\0';
+            }
+            count++;
+            strlcpy(tail[head], line, sizeof(tail[head]));
+            head = (head + 1) % PUNCH_TAIL_MAX;
+            if (tail_n < PUNCH_TAIL_MAX) tail_n++;
+        }
+        fclose(f);
+        /* 环形缓冲还原成"旧→新"顺序 */
+        char ordered[PUNCH_TAIL_MAX][128];
+        memset(ordered, 0, sizeof(ordered));
+        for (int i = 0; i < tail_n; i++) {
+            int src = (head - tail_n + i + PUNCH_TAIL_MAX) % PUNCH_TAIL_MAX;
+            memcpy(ordered[i], tail[src], sizeof(ordered[i]));
+        }
+        memcpy(tail, ordered, sizeof(tail));
+    }
+
+    taskENTER_CRITICAL(&s_punch_mux);
+    s_punch_count  = count;
+    s_punch_tail_n = tail_n;
+    memcpy(s_punch_tail, tail, sizeof(s_punch_tail));
+    taskEXIT_CRITICAL(&s_punch_mux);
 }
 
 esp_err_t nfc_punch_log_append(const char *uid_hex, const char *ndef_summary, const char *rule_type)
@@ -319,6 +471,31 @@ esp_err_t nfc_punch_log_append(const char *uid_hex, const char *ndef_summary, co
     }
     fprintf(f, "%s,%s,%s,%s\n", isots, uid_hex ? uid_hex : "", safe_ndef, safe_rule);
     fclose(f);
+
+    /* 同步缓存(仍持 fatfs 锁): 未知历史时重建一次, 否则增量计数+推入末尾行 */
+    bool need_rebuild;
+    taskENTER_CRITICAL(&s_punch_mux);
+    need_rebuild = (s_punch_count < 0);
+    taskEXIT_CRITICAL(&s_punch_mux);
+    if (need_rebuild) {
+        punch_cache_rebuild_unlocked();
+    } else {
+        char cache_line[128];
+        snprintf(cache_line, sizeof(cache_line), "%s,%s,%s,%s",
+                 isots, uid_hex ? uid_hex : "", safe_ndef, safe_rule);
+        taskENTER_CRITICAL(&s_punch_mux);
+        if (s_punch_count >= 0) {
+            s_punch_count++;
+            if (s_punch_tail_n < PUNCH_TAIL_MAX) {
+                s_punch_tail_n++;
+            } else {
+                memmove(s_punch_tail[0], s_punch_tail[1],
+                        sizeof(s_punch_tail[0]) * (PUNCH_TAIL_MAX - 1));
+            }
+            strlcpy(s_punch_tail[s_punch_tail_n - 1], cache_line, sizeof(s_punch_tail[0]));
+        }
+        taskEXIT_CRITICAL(&s_punch_mux);
+    }
     fatfs_unlock();
     return ESP_OK;
 }
@@ -340,15 +517,40 @@ static int punch_log_count_unlocked(void)
 
 int nfc_punch_log_count(void)
 {
+    int c;
+    taskENTER_CRITICAL(&s_punch_mux);
+    c = s_punch_count;
+    taskEXIT_CRITICAL(&s_punch_mux);
+    if (c >= 0) return c;
+
+    /* 缓存未建立(开机时 SD 未挂载等): 慢路径建一次, 之后全部走内存 */
     fatfs_lock();
-    int lines = punch_log_count_unlocked();
+    punch_cache_rebuild_unlocked();
     fatfs_unlock();
-    return lines;
+    taskENTER_CRITICAL(&s_punch_mux);
+    c = s_punch_count;
+    taskEXIT_CRITICAL(&s_punch_mux);
+    return c;
 }
 
 bool nfc_punch_log_read(int idx, char *out_line, size_t line_size)
 {
     if (!out_line || line_size == 0) return false;
+
+    /* 快速路径: 末尾 3 行直接取缓存(UI 打卡页只读这几行) */
+    bool hit = false;
+    taskENTER_CRITICAL(&s_punch_mux);
+    if (s_punch_count >= 0) {
+        int want = (idx == -1) ? (s_punch_count - 1) : idx;
+        if (want >= s_punch_count - s_punch_tail_n && want < s_punch_count) {
+            strlcpy(out_line, s_punch_tail[want - (s_punch_count - s_punch_tail_n)], line_size);
+            hit = true;
+        }
+    }
+    taskEXIT_CRITICAL(&s_punch_mux);
+    if (hit) return true;
+
+    /* 慢路径: 查询更早的行, 保留原有从文件头扫描的逻辑 */
     fatfs_lock();
     FILE *f = fopen(NFC_PUNCH_LOG_PATH, "r");
     if (!f) {
@@ -392,6 +594,10 @@ esp_err_t nfc_punch_log_clear(void)
     }
     fclose(f);
     fatfs_unlock();
+    taskENTER_CRITICAL(&s_punch_mux);
+    s_punch_count  = 0;
+    s_punch_tail_n = 0;
+    taskEXIT_CRITICAL(&s_punch_mux);
     return ESP_OK;
 }
 
@@ -503,11 +709,11 @@ static int split_pipe(char *s, char **parts, int max_parts)
 /* ---------------- 查找规则 ---------------- */
 
 /* 查找普通/默认规则 */
-static const nfc_action_t *find_normal_action(const char *hex)
+static const nfc_action_t *find_normal_action(const char *key)
 {
     for (int i = 0; i < s_nactions; i++) {
         if (s_actions[i].type != RULE_NORMAL) continue;
-        if (s_actions[i].uid_hex && strcmp(s_actions[i].uid_hex, hex) == 0) {
+        if (s_actions[i].uid_hex && strcmp(s_actions[i].uid_hex, key) == 0) {
             return &s_actions[i];
         }
     }
@@ -521,11 +727,11 @@ static const nfc_action_t *find_normal_action(const char *hex)
 }
 
 /* 查找计数规则 */
-static const nfc_action_t *find_count_action(const char *hex)
+static const nfc_action_t *find_count_action(const char *key)
 {
     for (int i = 0; i < s_nactions; i++) {
         if (s_actions[i].type != RULE_COUNT) continue;
-        if (s_actions[i].uid_hex && strcmp(s_actions[i].uid_hex, hex) == 0) {
+        if (s_actions[i].uid_hex && strcmp(s_actions[i].uid_hex, key) == 0) {
             return &s_actions[i];
         }
     }
@@ -547,11 +753,11 @@ static const nfc_action_t *find_combo_action(const char *last_hex, const char *c
 }
 
 /* 查找轮播规则 */
-static const nfc_action_t *find_carousel_action(const char *hex)
+static const nfc_action_t *find_carousel_action(const char *key)
 {
     for (int i = 0; i < s_nactions; i++) {
         if (s_actions[i].type != RULE_CAROUSEL) continue;
-        if (s_actions[i].uid_hex && strcmp(s_actions[i].uid_hex, hex) == 0) {
+        if (s_actions[i].uid_hex && strcmp(s_actions[i].uid_hex, key) == 0) {
             return &s_actions[i];
         }
     }
@@ -785,8 +991,9 @@ static bool add_action(nfc_action_t **list, int *cnt, int *cap, nfc_action_t *a)
 }
 
 /* 解析一行的 6 个基本 + 4 个扩展字段到 nfc_action_t (调用方已填 a.type/uid_hex/count_target 等头部信息)。
- * payload 指向 "IMG,SOUND,SCREEN,VIDEO,VF[,AUDIO,BRIGHT,STAY_MS,JUMP_IMG]" CSV 字符串 */
-static void parse_common_tail_fields(nfc_action_t *a, const char *payload)
+ * payload 指向 "IMG,SOUND,SCREEN,VIDEO,VF[,AUDIO,BRIGHT,STAY_MS,JUMP_IMG]" CSV 字符串;
+ * ctx 是原始整行, 仅用于列位校验报错定位。 */
+static void parse_common_tail_fields(nfc_action_t *a, const char *payload, const char *ctx)
 {
     a->audio_file = NULL;
     a->jump_img   = NULL;
@@ -800,6 +1007,9 @@ static void parse_common_tail_fields(nfc_action_t *a, const char *payload)
     int nf = split_csv(tmp, fields);
     if (nf < 5) return;
     for (int i = 0; i < nf; i++) str_trim(fields[i]);
+
+    /* tail 的 fields[0] 是整行的第 2 列(UID 之后) */
+    validate_columns(ctx, fields, nf, 1, 2, 3, 4, 5, 2);
 
     a->image      = str_dup(fields[0]);
     a->sound      = parse_bool(fields[1]);
@@ -826,6 +1036,7 @@ static void parse_common_tail_fields(nfc_action_t *a, const char *payload)
 
 static esp_err_t parse_map_file(void)
 {
+    s_last_parsed = -1;   /* C4: 失败路径统一为 -1, 成功时再写入实际条数 */
     /* P1-13: 读映射文件必须持 fatfs_lock(与图传/解码/热插拔并发保护)。
      * 本函数在持锁期间只做 fgets 与纯内存解析, 不调 LVGL、不碰 NVS;
      * 解析结果先在局部 list 里攒好, 文件关闭并释放 fatfs 锁后才在 action 锁内换表,
@@ -904,7 +1115,7 @@ static esp_err_t parse_map_file(void)
             *colon = ':';
             char *tail = comma + 1;
             *comma = ',';
-            parse_common_tail_fields(&a, tail);
+            parse_common_tail_fields(&a, tail, line);
         } else if (rtype == RULE_COMBO) {
             char *comma = strchr(payload, ',');
             if (!comma) continue;
@@ -919,7 +1130,7 @@ static esp_err_t parse_map_file(void)
             *plus = '+';
             char *tail = comma + 1;
             *comma = ',';
-            parse_common_tail_fields(&a, tail);
+            parse_common_tail_fields(&a, tail, line);
         } else if (rtype == RULE_CAROUSEL || rtype == RULE_RANDOM) {
             /* 第一字段 UID, 第二字段 "img1|img2|...", 剩余字段走 parse_common_tail_fields */
             char *comma1 = strchr(payload, ',');
@@ -946,7 +1157,7 @@ static esp_err_t parse_map_file(void)
                  * 否则 SOUND 值会被当成图片名、后续列全部左移一位 */
                 char tailbuf[512];
                 snprintf(tailbuf, sizeof(tailbuf), ",%s", comma2 + 1);
-                parse_common_tail_fields(&a, tailbuf);
+                parse_common_tail_fields(&a, tailbuf, line);
             } else {
                 a.carousel_images = str_dup(rest);
                 a.sound = true;
@@ -992,6 +1203,8 @@ static esp_err_t parse_map_file(void)
                 continue;
             }
             for (int i = 0; i < nf; i++) str_trim(fields[i]);
+            /* WHEN 列位: 0DAY 1NIGHT 2SOUND 3SCREEN 4VIDEO 5VF 6AUDIO */
+            validate_columns(line, fields, nf, 2, 3, 4, 5, 6, 3);
             a.image     = str_dup(fields[0]);     /* day img */
             a.img_night = str_dup(fields[1]);     /* night img (即使 NDEF fallback 也不会再解析) */
             a.sound      = parse_bool(fields[2]);
@@ -1037,6 +1250,8 @@ static esp_err_t parse_map_file(void)
                 continue;
             }
             for (int i = 0; i < nf; i++) str_trim(fields[i]);
+            /* NORMAL 列位: 0UID 1IMG 2SOUND 3SCREEN 4VIDEO 5VF 6AUDIO */
+            validate_columns(line, fields, nf, 2, 3, 4, 5, 6, 1);
             if (fields[0][0] != '\0') {
                 str_toupper(fields[0]);
                 a.uid_hex = str_dup(fields[0]);
@@ -1089,6 +1304,7 @@ static esp_err_t parse_map_file(void)
     if (cnt == 0) {
         ESP_LOGW(TAG, "%s 无有效规则, 回落到内置默认动作", NFC_MAP_PATH);
         if (list) free(list);
+        s_last_parsed = 0;
         /* load_from_default 内部持 action 锁; 此处已释放 fatfs 锁且不持 action 锁 */
         load_from_default();
         return ESP_OK;
@@ -1098,6 +1314,7 @@ static esp_err_t parse_map_file(void)
     free_actions();
     s_actions = list;
     s_nactions = cnt;
+    s_last_parsed = cnt;
     s_heap = true;
     action_unlock();
     ESP_LOGI(TAG, "已从 %s 加载 %d 条卡片动作", NFC_MAP_PATH, cnt);
@@ -1126,6 +1343,7 @@ static void nfc_play_video(const nfc_action_t *a)
             ESP_LOGW(TAG, "视频启动失败(%s): %s", esp_err_to_name(verr), path);
         }
     } else {
+        ESP_LOGI(TAG, "VIDEO=1 但未配置 VF 文件名, 播放 SD 卡中的演示视频");
         video_play_demo();
     }
 }
@@ -1146,6 +1364,87 @@ static void nfc_toast_async(const char *text)
     char *p = strdup(text);
     if (p == NULL) return;
     if (!ui_async_call(nfc_toast_cb, p)) free(p);
+}
+
+/* ---------------- NVS 落盘转发（内部 RAM 栈） ----------------
+ * nfc_card 任务因内部 RAM 不足实际运行在 PSRAM 栈上；动作里的
+ * nvs_change_img()/backlight_set_percent() 内部会 nvs_commit，flash 写期间缓存被
+ * 关闭，PSRAM 栈会命中 assert(esp_task_stack_is_sane_cache_disabled()) 重启。
+ * 因此把落盘请求投递给内部 RAM 栈的小任务，nfc_card 任务自身不再碰内部 flash。 */
+typedef enum {
+    NFC_PERSIST_IMG = 0,
+    NFC_PERSIST_BRIGHT,
+} nfc_persist_op_t;
+
+typedef struct {
+    uint8_t op;
+    uint8_t pct;
+    char name[64];
+} nfc_persist_req_t;
+
+static QueueHandle_t s_persist_q = NULL;
+
+static void nfc_persist_task(void *arg)
+{
+    (void)arg;
+    nfc_persist_req_t req;
+    while (xQueueReceive(s_persist_q, &req, portMAX_DELAY) == pdTRUE) {
+        if (req.op == NFC_PERSIST_IMG) {
+            esp_err_t r = nvs_change_img(req.name);
+            if (r == ESP_OK) {
+                app_img_change();
+            } else {
+                ESP_LOGW(TAG, "壁纸落盘失败(%s): %s", esp_err_to_name(r), req.name);
+            }
+        } else if (req.op == NFC_PERSIST_BRIGHT) {
+            backlight_set_percent(req.pct);
+        }
+    }
+}
+
+static void nfc_persist_init(void)
+{
+    s_persist_q = xQueueCreate(4, sizeof(nfc_persist_req_t));
+    if (s_persist_q == NULL) {
+        ESP_LOGE(TAG, "落盘队列创建失败, 动作将直接写 flash(存在 PSRAM 栈重启风险)");
+        return;
+    }
+    if (xTaskCreate(nfc_persist_task, "nfc_persist", 3072, NULL, 3, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "落盘任务创建失败, 动作将直接写 flash(存在 PSRAM 栈重启风险)");
+        vQueueDelete(s_persist_q);
+        s_persist_q = NULL;
+        return;
+    }
+    ESP_LOGI(TAG, "NVS 落盘任务就绪(内部 RAM 栈 3KB), nfc_card 任务不再直接写 flash");
+}
+
+/* 非阻塞投递; 队列未就绪时保持旧的直接调用行为 */
+static void nfc_persist_img(const char *name)
+{
+    if (name == NULL || name[0] == '\0') return;
+    if (s_persist_q == NULL) {
+        if (nvs_change_img((char *)name) == ESP_OK) app_img_change();
+        return;
+    }
+    nfc_persist_req_t req = { .op = NFC_PERSIST_IMG, .pct = 0 };
+    strncpy(req.name, name, sizeof(req.name) - 1);
+    req.name[sizeof(req.name) - 1] = '\0';
+    if (xQueueSend(s_persist_q, &req, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "落盘队列满, 丢弃壁纸持久化: %s", name);
+    }
+}
+
+static void nfc_persist_bright(int pct)
+{
+    if (pct < 0 || pct > 100) return;
+    if (s_persist_q == NULL) {
+        backlight_set_percent((uint8_t)pct);
+        return;
+    }
+    nfc_persist_req_t req = { .op = NFC_PERSIST_BRIGHT, .pct = (uint8_t)pct };
+    if (xQueueSend(s_persist_q, &req, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "落盘队列满, 丢弃亮度持久化: %d", pct);
+    }
 }
 
 /* ============================================================
@@ -1199,7 +1498,7 @@ static void execute_action(const nfc_action_t *a)
              a->video, a->screen, a->brightness);
     /* 1. 亮度 (先改, 后面的 UI 可见度更好) */
     if (a->brightness >= 0 && a->brightness <= 100) {
-        backlight_set_percent((uint8_t)a->brightness);
+        nfc_persist_bright(a->brightness);
     }
     /* 2. 图片 (image 非空就换图; video 优先于 image; .gif 走动态壁纸)
      *    GIF 分支刻意不写 NVS: 壁纸名是给 JPEG 解码器用的, 若把 "xxx.gif" 存进去,
@@ -1217,8 +1516,7 @@ static void execute_action(const nfc_action_t *a)
             }
         } else {
             gif_wallpaper_stop();   /* 切回 JPEG 壁纸前先收掉可能存在的动态壁纸 */
-            nvs_change_img((char *)a->image);
-            app_img_change();
+            nfc_persist_img(a->image);
         }
     }
     /* 3. 音效: 指定 audio_file 时播放 SD 卡音频(支持 WAV/MP3, 扩展名容错);
@@ -1232,7 +1530,8 @@ static void execute_action(const nfc_action_t *a)
         ESP_LOGI(TAG, "刷卡音频: 默认提示音");
         audio_play_beep(880, 150, 70);
     } else {
-        ESP_LOGW(TAG, "刷卡音频: 规则未配置 AUDIO 且 SOUND=0, 本次无声(属预期)");
+        ESP_LOGW(TAG, "刷卡音频: 规则未配置 AUDIO 且 SOUND=0, 本次无声(属预期)。"
+                 "若本意是播放文件, 请确认文件名在第7列 AUDIO(第5列 VIDEO 只填 0/1, 第6列 VF 留空)");
     }
     /* 4. 跳屏 */
     switch (a->screen) {
@@ -1373,6 +1672,16 @@ void nfc_action_cancel_current(void)
     audio_stop();
 }
 
+void nfc_action_cancel_for_next_rule(void)
+{
+    chain_cancel_pending("next-rule");
+    ESP_LOGI(TAG, "新动作接管: 停止视频 / 音频 (GIF 展示层保留, 交给下一条动作复用或拆除)");
+    if (video_play_stop() != ESP_OK) {
+        ESP_LOGW(TAG, "视频停止超时: 任务未在 1s 内退出, 继续执行后续动作");
+    }
+    audio_stop();
+}
+
 /* 动作执行体: 只在 pages worker 中运行, 不持 s_chain_state_mutex。
  * 入参保持非 const: nvs_change_img() 的参数类型不是 const char*, 原回调也传非 const。 */
 static void chain_step_run(chain_step_t *st)
@@ -1385,8 +1694,7 @@ static void chain_step_run(chain_step_t *st)
             gif_wallpaper_show(path);
         } else {
             gif_wallpaper_stop();
-            nvs_change_img(st->arg);
-            app_img_change();
+            nfc_persist_img(st->arg);
         }
     } else if (strcasecmp(st->op, "gif") == 0 && st->arg[0]) {
         char path[160];
@@ -1416,7 +1724,7 @@ static void chain_step_run(chain_step_t *st)
         audio_play_beep((uint32_t)(f > 0 ? f : 880), (uint32_t)(d > 0 ? d : 200), 70);
     } else if (strcasecmp(st->op, "bright") == 0) {
         int v = atoi(st->arg);
-        if (v >= 0 && v <= 100) backlight_set_percent((uint8_t)v);
+        if (v >= 0 && v <= 100) nfc_persist_bright(v);
     } else if (strcasecmp(st->op, "screen") == 0) {
         if (strcasecmp(st->arg, "GALLERY") == 0) app_gallery_open();
         else ui_async_call(load_home_cb, NULL); /* HOME / 默认 */
@@ -1609,6 +1917,8 @@ static void try_read_ndef(ndef_result_t *out)
     if (r != ESP_OK) return;
     out->has_ndef = true;
     out->record   = rec;
+    /* 解析结果直接打出来: 规则键取自这段文本, 内容错(重复/截断/编码)一眼可见 */
+    ESP_LOGI(TAG, "NDEF 内容: type=%d \"%.48s\"", (int)rec.type, rec.text);
     if (rec.type == NDEF_TEXT) {
         strlcpy(out->summary, rec.text, sizeof(out->summary));
     } else if (rec.type == NDEF_URI) {
@@ -1623,14 +1933,17 @@ static void apply_ndef_side_effects(const ndef_result_t *nr)
     if (nr->record.type == NDEF_TEXT) {
         const char *t = nr->record.text;
         if (strncasecmp(t, "IMG=", 4) == 0) {
-            nvs_change_img((char *)(t + 4));
-            app_img_change();
+            nfc_persist_img(t + 4);
             return;
         }
         if (strncasecmp(t, "URL=", 4) == 0) {
             char m[96];
             snprintf(m, sizeof(m), "NDEF: %s", t + 4);
             nfc_toast_async(m);
+            return;
+        }
+        /* C1: ID=<HEX> 是规则键, 只参与匹配, 不弹"卡内容"吐司 */
+        if (strncasecmp(t, "ID=", 3) == 0) {
             return;
         }
         /* 其他文本: 吐司首 48 字 */
@@ -1642,6 +1955,37 @@ static void apply_ndef_side_effects(const ndef_result_t *nr)
         snprintf(m, sizeof(m), "NDEF URL: %.110s", nr->record.text);
         nfc_toast_async(m);
     }
+}
+
+/* 这批卡出厂 UID 全部相同(克隆卡), 按 UID 无法区分。用户在 APP 里生成唯一 ID
+ * 写进卡内 NDEF 文本("ID=E1A2..."), 刷卡时优先用它匹配规则; 没有 ID= 的卡
+ * 继续用物理 UID, 旧规则与旧卡完全不受影响。 */
+static bool ndef_id_key(const ndef_result_t *nr, char *out, size_t cap)
+{
+    if (nr == NULL || !nr->has_ndef || nr->record.type != NDEF_TEXT) {
+        return false;
+    }
+    const char *t = nr->record.text;
+    if (strncasecmp(t, "ID=", 3) != 0) {
+        return false;
+    }
+    t += 3;
+    size_t n = strlen(t);
+    while (n > 0 && (t[n - 1] == ' ' || t[n - 1] == '\r' || t[n - 1] == '\n')) {
+        n--;   /* 容错 NDEF 文本尾部空白/换行 */
+    }
+    if (n < 4 || n > NFC_NDEF_ID_MAX || n + 1 > cap) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = t[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+        out[i] = (c >= 'a' && c <= 'f') ? (char)(c - 'a' + 'A') : c;
+    }
+    out[n] = '\0';
+    return true;
 }
 
 /* ============================================================
@@ -1682,8 +2026,7 @@ static void stay_job_exec(void *arg)
     }
     const nfc_action_t *a = &snap.act;
     if (a->jump_img && a->jump_img[0]) {
-        nvs_change_img((char *)a->jump_img);
-        app_img_change();
+        nfc_persist_img(a->jump_img);
     } else if (a->video) {
         nfc_play_video(a);
     }
@@ -1746,11 +2089,12 @@ static void dispatch_rule(rule_type_t rule, const action_snapshot_t *snap, const
     }
 }
 
-/* 单个 UID 段: 8/14/20 位十六进制 (4/7/10 字节 UID); 已转大写 */
+/* 单个 UID 段: 4~20 位十六进制。4~20 用于卡内 NDEF "ID=" 生成的伪 UID
+ * (APP 手机读卡后经 0x1204 下发); 8/14/20 仍是 4/7/10 字节物理 UID。已转大写 */
 static bool exec_uid_seg_ok(const char *s)
 {
     size_t n = strlen(s);
-    if (n != 8 && n != 14 && n != 20) return false;
+    if (n < 4 || n > NFC_NDEF_ID_MAX) return false;
     for (size_t i = 0; i < n; i++) {
         char c = s[i];
         if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return false;
@@ -1896,8 +2240,10 @@ esp_err_t nfc_action_execute_uid(const char *uid_hex)
     }
     ESP_LOGI(TAG, "APP 手动触发(来源=APP): UID=%s%s%s 规则=%d, 执行 (最新动作接管)",
              u1, u2[0] ? "+" : "", u2, (int)rule);
-    /* 与真实刷卡一致: 新动作立即接管, 打断正在播的音频/视频/GIF */
-    nfc_action_cancel_current();
+    /* 与真实刷卡一致: 新动作立即接管, 打断正在播的音频/视频。
+     * GIF 层不在这里拆: 下一条若是 GIF, show 直接复用; 是 JPEG/视频时各自会拆,
+     * 否则拆层触发的整屏重绘会让紧接着的 show 拿不到 LVGL 锁(黑屏)。 */
+    nfc_action_cancel_for_next_rule();
     dispatch_rule(rule, &snap, u1);
     return ESP_OK;
 }
@@ -1909,7 +2255,7 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
 {
     char hex[32];
     uid_to_hex(uid, len, hex);
-    ESP_LOGI(TAG, "检测到卡片 UID=%s (len=%d)", hex, len);
+    ESP_LOGI(TAG, "检测到卡片 物理 UID=%s (len=%d)", hex, len);
 
     /* 唤醒背光 */
     backlight_mark_activity();
@@ -1918,10 +2264,20 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
     ndef_result_t ndef;
     try_read_ndef(&ndef);
 
+    /* C1: 卡内写了 "ID=<HEX>" 就用它作规则键(同批卡 UID 相同), 否则用物理 UID */
+    char id_key[NFC_NDEF_ID_MAX + 1];
+    const char *key = hex;
+    if (ndef_id_key(&ndef, id_key, sizeof(id_key))) {
+        key = id_key;
+        ESP_LOGI(TAG, "卡内唯一 ID=%s, 以它作为规则键", key);
+    } else {
+        ESP_LOGI(TAG, "卡内无唯一 ID, 以物理 UID 作为规则键");
+    }
+
     /* ---- 锁内: 仅读取/修改共享状态, 拷贝出执行所需信息 ---- */
     action_lock();
 
-    /* 捕获模式(扩展 + 旧签名): 不执行动作, 回调返回 UID + NDEF */
+    /* 捕获模式(扩展 + 旧签名): 不执行动作, 回调返回规则键 + NDEF */
     if (s_capture_mode && (s_capture_cb_ext || s_capture_cb_old)) {
         nfc_capture_cb_t ext_cb = s_capture_cb_ext;
         void (*old_cb)(const char *) = s_capture_cb_old;
@@ -1932,21 +2288,21 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
         ndef_record_t copy = ndef.record;
         bool valid = ndef.has_ndef;
         action_unlock();
-        if (ext_cb) ext_cb(hex, valid ? &copy : NULL);
-        else if (old_cb) old_cb(hex);
+        if (ext_cb) ext_cb(key, valid ? &copy : NULL);
+        else if (old_cb) old_cb(key);
         return;
     }
 
     /* N1: 记录最近一次 NDEF 结果与开始在场时间 */
     s_last_ndef_valid = ndef.has_ndef;
     s_last_ndef = ndef.record;
-    strncpy(s_last_ndef_uid, hex, sizeof(s_last_ndef_uid) - 1);
+    strncpy(s_last_ndef_uid, key, sizeof(s_last_ndef_uid) - 1);
     s_last_ndef_uid[sizeof(s_last_ndef_uid) - 1] = '\0';
     uint32_t now = (uint32_t)esp_log_timestamp();
     s_last_stay_accum_ms = 0;
     s_last_card_in_ms = now;
     s_stay_long_fired = false;
-    strncpy(s_stay_watch_uid, hex, sizeof(s_stay_watch_uid) - 1);
+    strncpy(s_stay_watch_uid, key, sizeof(s_stay_watch_uid) - 1);
     s_stay_watch_uid[sizeof(s_stay_watch_uid) - 1] = '\0';
     if (s_stay_timer) {
         if (xTimerIsTimerActive(s_stay_timer)) xTimerStop(s_stay_timer, 0);
@@ -1960,9 +2316,9 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
         /* xTimerStart(s_stay_timer, 0); */
     }
 
-    /* 递增刷卡计数 */
-    inc_swipe_count(hex);
-    int cur_count = get_swipe_count(hex);
+    /* 递增刷卡计数 (按规则键计数: 同 UID 不同 ID= 的卡各算各的) */
+    inc_swipe_count(key);
+    int cur_count = get_swipe_count(key);
 
     /* 命中规则的栈上深拷贝快照(各分支互斥, 复用同一份) */
     action_snapshot_t snap;
@@ -1974,11 +2330,11 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
     char last_uid_snap[24] = {0};
     strlcpy(last_uid_snap, s_last_uid, sizeof(last_uid_snap));
     if (s_last_uid[0] && (now - s_last_swipe_time) < COMBO_TIMEOUT_MS) {
-        const nfc_action_t *combo = find_combo_action(s_last_uid, hex);
+        const nfc_action_t *combo = find_combo_action(s_last_uid, key);
         if (combo) {
-            ESP_LOGI(TAG, "组合触发: %s + %s", s_last_uid, hex);
+            ESP_LOGI(TAG, "组合触发: %s + %s", s_last_uid, key);
             strlcpy(s_last_combo_uid1, s_last_uid, sizeof(s_last_combo_uid1));
-            strlcpy(s_last_combo_uid2, hex, sizeof(s_last_combo_uid2));
+            strlcpy(s_last_combo_uid2, key, sizeof(s_last_combo_uid2));
             action_snapshot(&snap, combo);
             have_rule = true;
             rule_used = RULE_COMBO;
@@ -1987,20 +2343,20 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
     }
 
     /* 更新上次刷卡记录 */
-    strncpy(s_last_uid, hex, sizeof(s_last_uid) - 1);
+    strncpy(s_last_uid, key, sizeof(s_last_uid) - 1);
     s_last_uid[sizeof(s_last_uid) - 1] = '\0';
     s_last_swipe_time = now;
 
     if (!combo_triggered) {
         /* 2) 计数规则 */
-        const nfc_action_t *cnt_rule = find_count_action(hex);
+        const nfc_action_t *cnt_rule = find_count_action(key);
         if (cnt_rule && cur_count >= cnt_rule->count_target) {
-            ESP_LOGI(TAG, "计数触发: %s 第 %d 次(目标 %d)", hex, cur_count, cnt_rule->count_target);
+            ESP_LOGI(TAG, "计数触发: %s 第 %d 次(目标 %d)", key, cur_count, cnt_rule->count_target);
             action_snapshot(&snap, cnt_rule);
             have_rule = true;
             rule_used = RULE_COUNT;
             for (int i = 0; i < MAX_TRACKED_CARDS; i++) {
-                if (s_swipe_counts[i].uid[0] && strcmp(s_swipe_counts[i].uid, hex) == 0) {
+                if (s_swipe_counts[i].uid[0] && strcmp(s_swipe_counts[i].uid, key) == 0) {
                     s_swipe_counts[i].count = 0;
                     break;
                 }
@@ -2018,7 +2374,7 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
 
     if (!have_rule) {
         /* 3) 轮播规则 */
-        const nfc_action_t *carousel = find_carousel_action(hex);
+        const nfc_action_t *carousel = find_carousel_action(key);
         if (carousel) {
             action_snapshot(&snap, carousel);
             have_rule = true;
@@ -2029,7 +2385,7 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
         /* 4) 随机规则 (uid 匹配 RULE_RANDOM) */
         for (int i = 0; i < s_nactions; i++) {
             if (s_actions[i].type == RULE_RANDOM && s_actions[i].uid_hex &&
-                strcmp(s_actions[i].uid_hex, hex) == 0) {
+                strcmp(s_actions[i].uid_hex, key) == 0) {
                 action_snapshot(&snap, &s_actions[i]);
                 have_rule = true;
                 rule_used = RULE_RANDOM;
@@ -2041,7 +2397,7 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
         /* 5) WHEN 时段规则 */
         for (int i = 0; i < s_nactions; i++) {
             if (s_actions[i].type == RULE_WHEN && s_actions[i].uid_hex &&
-                strcmp(s_actions[i].uid_hex, hex) == 0) {
+                strcmp(s_actions[i].uid_hex, key) == 0) {
                 action_snapshot(&snap, &s_actions[i]);
                 have_rule = true;
                 rule_used = RULE_WHEN;
@@ -2053,7 +2409,7 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
         /* 6) CHAIN 动作链 */
         for (int i = 0; i < s_nactions; i++) {
             if (s_actions[i].type == RULE_CHAIN && s_actions[i].uid_hex &&
-                strcmp(s_actions[i].uid_hex, hex) == 0) {
+                strcmp(s_actions[i].uid_hex, key) == 0) {
                 action_snapshot(&snap, &s_actions[i]);
                 have_rule = true;
                 rule_used = RULE_CHAIN;
@@ -2063,7 +2419,7 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
     }
     if (!have_rule) {
         /* 7) 普通规则 + 默认规则 */
-        const nfc_action_t *a = find_normal_action(hex);
+        const nfc_action_t *a = find_normal_action(key);
         if (a) {
             action_snapshot(&snap, a);
             have_rule = true;
@@ -2086,17 +2442,19 @@ static void nfc_card_handler(const uint8_t *uid, uint8_t len)
     strncpy(punch_ndef, ndef.summary, sizeof(punch_ndef) - 1);
     punch_ndef[sizeof(punch_ndef) - 1] = '\0';
     char punch_uid[24];
-    strncpy(punch_uid, hex, sizeof(punch_uid) - 1);
+    strncpy(punch_uid, key, sizeof(punch_uid) - 1);
     punch_uid[sizeof(punch_uid) - 1] = '\0';
 
     action_unlock();
 
     /* --- 锁外: NDEF 副作用 → 打卡日志 → 规则副作用 --- */
 
-    /* 新刷卡 = 新动作, 立即接管: 先停掉上一次刷卡触发的视频/GIF/音频,
+    /* 新刷卡 = 新动作, 立即接管: 先停掉上一次刷卡触发的视频/音频,
      * 避免旧音频还在队列里把新动作的响应拖后。这是 P2-37 之后保留的
-     * "主动覆盖"入口之一(另外两处: 手动换壁纸、关机/睡眠)。 */
-    nfc_action_cancel_current();
+     * "主动覆盖"入口之一(另外两处: 手动换壁纸、关机/睡眠)。
+     * GIF 展示层留到 dispatch 里再决定: GIF 规则复用(拆层会触发整屏重绘,
+     * 期间新 GIF 拿不到 LVGL 锁 -> 黑屏), JPEG/视频规则各自调用停止。 */
+    nfc_action_cancel_for_next_rule();
 
     /* NDEF 内容触发 (先执行) */
     apply_ndef_side_effects(&ndef);
@@ -2133,9 +2491,23 @@ static void nfc_action_on_card_leave(void)
 
 /* ---------------- 对外 API ---------------- */
 
+/* C4: 映射文件是否存在。取不到 fatfs 锁时保守返回 true(不覆盖用户内容)。 */
+static bool nfc_map_file_exists(void)
+{
+    if (!fatfs_lock_timeout(NFC_FATFS_LOCK_TIMEOUT_MS)) {
+        return true;
+    }
+    FILE *f = fopen(NFC_MAP_PATH, "rb");
+    bool exists = (f != NULL);
+    if (f) {
+        fclose(f);
+    }
+    fatfs_unlock();
+    return exists;
+}
+
 void nfc_action_init(void)
 {
-    /* 互斥锁必须在 NFC 任务启动前就绪 */
     s_action_mutex = xSemaphoreCreateMutexStatic(&s_action_mutex_buf);
     /* P1-03: CHAIN 状态锁与动作串行锁(静态分配, 无堆失败路径) */
     s_chain_state_mutex = xSemaphoreCreateMutexStatic(&s_chain_state_mutex_buf);
@@ -2143,6 +2515,9 @@ void nfc_action_init(void)
     if (s_chain_state_mutex == NULL || s_chain_exec_mutex == NULL) {
         ESP_LOGE(TAG, "CHAIN 互斥量创建失败, CHAIN 动作将不会执行");
     }
+
+    /* 落盘转发任务: nfc_card 任务栈可能退回 PSRAM, 不能直接写内部 flash */
+    nfc_persist_init();
 
     /* N1 长贴彩蛋: 创建一次性软件定时器, 初始周期取默认值, 刷卡时再改 period */
     s_stay_timer = xTimerCreateStatic("nfc_stay",
@@ -2167,15 +2542,22 @@ void nfc_action_init(void)
     action_unlock();
 
     /* P1-13: 文件 I/O 在 action 锁外进行(parse/write_template 各自持 fatfs 锁,
-     * load_from_default 内部持 action 锁), 锁顺序固定为 fatfs → action。 */
+     * load_from_default 内部持 action 锁), 锁顺序固定为 fatfs → action。
+     * C4: 只有文件不存在时才补模板; 文件存在但解析失败(锁超时/IO错)绝不能覆盖用户规则。 */
     if (parse_map_file() != ESP_OK) {
-        write_template();
+        if (!nfc_map_file_exists()) {
+            write_template();
+        }
         load_from_default();
     }
 
+    /* 打卡日志缓存: 开机扫一次文件建立计数/末尾行, 之后 UI 刷新只读内存 */
+    fatfs_lock();
+    punch_cache_rebuild_unlocked();
+    fatfs_unlock();
+
     nfc_set_card_callback(nfc_card_handler);
-    nfc_set_card_leave_callback(nfc_action_on_card_leave);   /* P2-37: 仅记录在场时长, 不撤销媒体 */
-    /* APP 手动触发(0x1204): 投递到与刷卡同一个工作任务, 绝不在 BLE 回调里跑动作链 */
+    nfc_set_card_leave_callback(nfc_action_on_card_leave);   /* P2-37: 仅记录在场时长, 不撤销媒体 */    /* APP 手动触发(0x1204): 投递到与刷卡同一个工作任务, 绝不在 BLE 回调里跑动作链 */
     nfc_set_manual_uid_callback(nfc_action_execute_uid);
     nfc_start_task();
 }
@@ -2188,13 +2570,19 @@ int nfc_action_reload(void)
     /* P1-13: 解析与模板写入都在 action 锁外, 各自按 fatfs → action 顺序取锁 */
     esp_err_t r = parse_map_file();
     if (r != ESP_OK) {
-        write_template();
+        /* C4: 解析失败(锁超时/IO错)只回落默认表, 不再写模板覆盖用户刚写入的文件 */
         load_from_default();
+        return -1;
+    }
+    if (s_last_parsed == 0) {
+        /* C4: 文件写了但一条有效规则都没有, 必须回报失败, 否则 APP 会误显示"写入成功" */
+        ESP_LOGW(TAG, "reload: %s 解析出 0 条有效规则(已回落默认表)", NFC_MAP_PATH);
+        return -1;
     }
     action_lock();
     int n = s_nactions;
     action_unlock();
-    return (r == ESP_OK) ? n : -1;
+    return n;
 }
 
 int nfc_action_count(void)
@@ -2379,16 +2767,21 @@ static esp_err_t save_map_file(void)
                  NFC_MAP_PATH, NFC_FATFS_LOCK_TIMEOUT_MS);
         return ESP_ERR_TIMEOUT;
     }
-    FILE *f = fopen(NFC_MAP_PATH, "w");
+    /* C5: 原子落盘。旧实现直接 fopen(NFC_MAP_PATH, "w") 先截断再写, SD 满/
+     * 写失败时会把用户规则留成 0 字节(现场已出现)。改为"写同卷临时文件 →
+     * 完整落盘校验 → 旧文件改名备份 → 临时文件转正 → 删备份", 任一步失败
+     * 都回滚, 正式文件在新内容完整落盘之前绝不被截断。 */
+    errno = 0;
+    FILE *f = fopen(NFC_MAP_TMP_PATH, "w");
     if (!f) {
+        int e = errno;
         fatfs_unlock();
-        ESP_LOGE(TAG, "无法写入 %s (SD 卡可能未挂载/只读)", NFC_MAP_PATH);
+        ESP_LOGE(TAG, "无法写入临时文件 %s (SD 卡可能未挂载/只读, errno=%d)",
+                 NFC_MAP_TMP_PATH, e);
         return ESP_FAIL;
     }
-    bool ok = true;
-    if (fputs(NFC_MAP_TEMPLATE, f) == EOF) {
-        ok = false;
-    }
+    int wr = fputs(NFC_MAP_TEMPLATE, f);
+    bool ok = (wr != EOF);
     action_lock();
     for (int i = 0; ok && i < s_nactions; i++) {
         char line[512];   /* P2-34: 与解析侧 line[512] 同一上限(预检已保证不会截断) */
@@ -2398,14 +2791,40 @@ static esp_err_t save_map_file(void)
         }
     }
     action_unlock();
-    if (fclose(f) != 0) {
-        ok = false;
-    }
-    fatfs_unlock();
-    if (!ok) {
-        ESP_LOGE(TAG, "映射文件写入失败(可能未完整落盘): %s", NFC_MAP_PATH);
+    int ferr = ferror(f);
+    int ce = fclose(f);
+    if (!ok || ferr != 0 || ce != 0) {
+        remove(NFC_MAP_TMP_PATH);
+        fatfs_unlock();
+        ESP_LOGE(TAG, "映射文件临时写入失败(fputs=%d ferror=%d fclose=%d), 原文件保持不变: %s",
+                 wr, ferr, ce, NFC_MAP_PATH);
         return ESP_FAIL;
     }
+    remove(NFC_MAP_BAK_PATH);   /* 清掉上次异常残留的备份 */
+    errno = 0;
+    bool had_old = (rename(NFC_MAP_PATH, NFC_MAP_BAK_PATH) == 0);
+    if (!had_old && errno != ENOENT) {
+        int e = errno;
+        remove(NFC_MAP_TMP_PATH);
+        fatfs_unlock();
+        ESP_LOGE(TAG, "备份旧 %s 失败 errno=%d, 本次未落盘", NFC_MAP_PATH, e);
+        return ESP_FAIL;
+    }
+    errno = 0;
+    if (rename(NFC_MAP_TMP_PATH, NFC_MAP_PATH) != 0) {
+        int e = errno;
+        if (had_old) {
+            rename(NFC_MAP_BAK_PATH, NFC_MAP_PATH);   /* 回滚: 恢复旧规则 */
+        }
+        remove(NFC_MAP_TMP_PATH);
+        fatfs_unlock();
+        ESP_LOGE(TAG, "临时文件转正失败 errno=%d%s", e, had_old ? "(旧文件已回滚)" : "");
+        return ESP_FAIL;
+    }
+    if (had_old) {
+        remove(NFC_MAP_BAK_PATH);
+    }
+    fatfs_unlock();
     return ESP_OK;
 }
 

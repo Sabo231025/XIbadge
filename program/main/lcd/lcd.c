@@ -12,6 +12,7 @@
 #include "freertos/semphr.h"
 #include "esp_lcd_touch_cst816s.h"
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include <string.h>
 
 static const char *TAG = "LCD";
@@ -20,7 +21,7 @@ static const char *TAG = "LCD";
 
 /* 单块 DMA 完成等待上限。一块 = 360x10x2 = 7200 B, 40MHz QSPI(4 数据线) 约 360 μs,
  * 50 ms 有 100 倍以上余量; 超时只用于判定驱动/DMA 异常, 不是正常路径。 */
-#define LCD_BLIT_DONE_TIMEOUT_MS 50
+#define LCD_BLIT_DONE_TIMEOUT_MS 200
 
 /* QSPI 时钟。40MHz 是原设定。
  * 2026-11-02 排查"有背光无画面"时曾降到 10MHz 验证信号完整性, 结果症状完全相同
@@ -28,6 +29,12 @@ static const char *TAG = "LCD";
 #define LCD_QSPI_PCLK_HZ (40 * 1000 * 1000)
 
 static DMA_ATTR uint16_t s_blit_dma_buf[LCD_WID * LCD_BLIT_CHUNK_LINES];
+
+/* GIF/视频直刷的大块缓冲: 每块之后都要等一次 DMA 完成中断 + 任务唤醒(实测每个
+ * 等待约 3ms, 远大于 3.6KB 数据本身 0.37ms 的传输时间)。把块从 10 行加大到
+ * ~16KB, 180x180 的 GIF 就从 18 块降到 5 块, 唤醒开销降到 1/3 以下。 */
+#define LCD_BLIT_BIG_BUF_BYTES (16 * 1024)
+static uint16_t *s_blit_big_buf;
 
 static void lcd_rgb565_swap(uint16_t *buf, size_t px_count)
 {
@@ -49,8 +56,13 @@ static esp_lcd_panel_io_handle_t tp_io_handle = NULL;
  * 里; 下一轮 memcpy 直接覆盖 → 撕裂/错行/随机花块。这里用 on_color_trans_done
  * 中断给出二值信号量, 每块 draw 前等上一块真正读完。 */
 static SemaphoreHandle_t s_blit_done_sem = NULL;
-static bool s_blit_buf_busy = false;          /* 缓冲可能仍在 DMA 读取(仅在持 LVGL 锁时访问) */
-static volatile bool s_blit_notify = false;   /* ISR 只在该标志为 true 时给信号量 */
+/* 直刷期间的在途块计数: 每次 draw 前 +1, on_color_trans_done 里 -1。
+ * 不用"抑制信号"那套: 音频任务会把本任务抢占几毫秒, 大块(16KB≈3ms)的完成
+ * 中断正好落在这段时间里就会被抑制掉, 之后 busy 永远清不掉, 每帧都超时放弃,
+ * 屏幕一帧都刷不出去(纯黑)。计数法只认"提交了几块, 完成了几块", 丢中断才会
+ * 出问题, 而中断本身不会丢。 */
+static volatile int  s_blit_pending = 0;      /* 已提交未完成的块数 */
+static volatile bool s_blit_in_frame = false; /* 只在直刷帧内才统计完成中断 */
 
 static bool lcd_color_trans_done_cb(esp_lcd_panel_io_handle_t panel_io,
                                     esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
@@ -60,8 +72,11 @@ static bool lcd_color_trans_done_cb(esp_lcd_panel_io_handle_t panel_io,
     (void)user_ctx;
     BaseType_t need_yield = pdFALSE;
 
-    if (s_blit_notify && s_blit_done_sem != NULL) {
-        xSemaphoreGiveFromISR(s_blit_done_sem, &need_yield);
+    if (s_blit_in_frame && s_blit_pending > 0) {
+        s_blit_pending--;
+        if (s_blit_done_sem != NULL) {
+            xSemaphoreGiveFromISR(s_blit_done_sem, &need_yield);
+        }
     }
 
     /* 同一个 panel_io 只有一个 on_color_trans_done 槽: 本回调取代了
@@ -73,17 +88,19 @@ static bool lcd_color_trans_done_cb(esp_lcd_panel_io_handle_t panel_io,
     return (need_yield == pdTRUE);
 }
 
-/* 等上一块 DMA 读完。成功返回 true 并清除 busy; 超时返回 false 且**保留** busy ——
- * 调用方必须放弃本帧剩余块, 由下一次刷屏开头再等。任何情况下都不允许继续覆盖在途缓冲。 */
+/* 等已提交的块全部读完。超时返回 false 且**保留** pending —— 调用方必须放弃
+ * 本帧剩余块, 由下一次刷屏开头再等。任何情况下都不允许继续覆盖在途缓冲。 */
 static bool lcd_blit_wait_done(void)
 {
-    if (!s_blit_buf_busy) {
-        return true;
+    int guard = 0;
+    while (s_blit_pending > 0) {
+        if (xSemaphoreTake(s_blit_done_sem, pdMS_TO_TICKS(LCD_BLIT_DONE_TIMEOUT_MS)) != pdTRUE) {
+            return false;
+        }
+        if (++guard > 32) {
+            return false;
+        }
     }
-    if (xSemaphoreTake(s_blit_done_sem, pdMS_TO_TICKS(LCD_BLIT_DONE_TIMEOUT_MS)) != pdTRUE) {
-        return false;
-    }
-    s_blit_buf_busy = false;
     return true;
 }
 
@@ -367,8 +384,11 @@ void lvgl_lcd_init(){
     const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = io_handle,
         .panel_handle = panel_handle,
-        .buffer_size = LCD_WID * LCD_HIGH / 15,   /* 360x24 = 17.3KB, 内部 RAM 可容纳 */
-        .double_buffer = false,
+        /* 双缓冲: 每块 360x10 = 7.2KB, 两块合计 14.4KB(比旧单缓冲 17.3KB 少 2.9KB),
+         * 为 DMA 连续内存留出余量(DMA 连续块曾掉到 0KB → 白屏/刷屏失败)。
+         * 条带数从 30 增到 36, 整屏刷新耗时略增, 换取稳定性。 */
+        .buffer_size = LCD_WID * 10,
+        .double_buffer = true,
         .hres = LCD_WID,
         .vres = LCD_HIGH,
         .monochrome = false,
@@ -421,22 +441,46 @@ void lcd_blit_rgb565(int x, int y, int w, int h, const uint16_t *pixels)
         return;
     }
 
-    const int chunk_lines = LCD_BLIT_CHUNK_LINES;
+    /* 分块行数按"每块约 16KB"算, 并回退到静态小缓冲的行数 */
+    int chunk_lines = LCD_BLIT_BIG_BUF_BYTES / (w * (int)sizeof(uint16_t));
+    if (chunk_lines < LCD_BLIT_CHUNK_LINES) {
+        chunk_lines = LCD_BLIT_CHUNK_LINES;
+    }
+    uint16_t *dst = s_blit_dma_buf;
+    if (chunk_lines > LCD_BLIT_CHUNK_LINES) {
+        if (s_blit_big_buf == NULL) {
+            s_blit_big_buf = (uint16_t *)heap_caps_malloc(LCD_BLIT_BIG_BUF_BYTES,
+                                                          MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        }
+        if (s_blit_big_buf != NULL) {
+            dst = s_blit_big_buf;
+        } else {
+            chunk_lines = LCD_BLIT_CHUNK_LINES;
+        }
+    }
 
-    if (!lvgl_port_lock(100)) {
+    /* 250ms: GIF 模式下 LVGL 任务与音频同核(优先级更低), 可能在持锁期间被
+     * 抢占数十毫秒; 等待太短会导致整帧 blit 被丢弃(画面直接卡住)。 */
+    if (!lvgl_port_lock(250)) {
         ESP_LOGE(TAG, "blit lock failed");
         return;
     }
 
-    /* 上一帧的末块(或上一帧超时放弃后在途的那块)可能还在 DMA 中, 先等它读完,
+    /* 上一帧的末块(或上一帧超时放弃后在途的块)可能还在 DMA 中, 先等它读完,
      * 否则第一块 memcpy 就会覆盖在途数据。 */
-    s_blit_notify = true;
     if (!lcd_blit_wait_done()) {
         ESP_LOGE(TAG, "blit 放弃: 上一块 DMA 超过 %d ms 未完成 (x=%d y=%d w=%d h=%d)",
                  LCD_BLIT_DONE_TIMEOUT_MS, x, y, w, h);
         lvgl_port_unlock();
         return;
     }
+
+    /* 拿锁前 LVGL 可能刚提交最后一条刷新带(约 1.6ms), 它在本帧期间完成会被
+     * 计入我们的 pending。等它落地再开始统计。 */
+    vTaskDelay(pdMS_TO_TICKS(2));
+
+    s_blit_pending = 0;
+    s_blit_in_frame = true;
 
     int fail_cnt = 0;
     esp_err_t first_err = ESP_OK;
@@ -448,37 +492,34 @@ void lcd_blit_rgb565(int x, int y, int w, int h, const uint16_t *pixels)
         }
 
         /* 首块不用等(开头已确认没有在途块); 其余块在 memcpy 前必须等上一块读完。 */
-        if (row > 0 && !lcd_blit_wait_done()) {
-            ESP_LOGE(TAG, "blit 放弃本帧剩余块: 第 %d 行块 DMA 超过 %d ms 未完成 (x=%d y=%d w=%d h=%d)",
-                     row, LCD_BLIT_DONE_TIMEOUT_MS, x, y, w, h);
-            lvgl_port_unlock();
-            return;   /* s_blit_buf_busy 保持 true, 下一次刷屏开头会重新等 */
-        }
-
-        /* 首块 draw 之前关掉完成通知: draw 内部会同步排空所有更早的传输
-         * (含 LVGL flush), 它们在这期间给出的信号属于"陈旧信号", 不能当成我们的块完成。 */
-        if (row == 0) {
-            s_blit_notify = false;
+        if (row > 0) {
+            if (!lcd_blit_wait_done()) {
+                ESP_LOGE(TAG, "blit 放弃本帧剩余块: 第 %d 行块 DMA 超过 %d ms 未完成 (x=%d y=%d w=%d h=%d)",
+                         row, LCD_BLIT_DONE_TIMEOUT_MS, x, y, w, h);
+                lvgl_port_unlock();
+                return;   /* pending 保持非 0, 下一次刷屏开头会重新等 */
+            }
         }
 
         size_t px = (size_t)w * lines;
-        memcpy(s_blit_dma_buf, pixels + (size_t)row * w, px * sizeof(uint16_t));
-        lcd_rgb565_swap(s_blit_dma_buf, px);
-        esp_err_t e = esp_lcd_panel_draw_bitmap(panel_handle, x, y + row, x + w, y + row + lines, s_blit_dma_buf);
-        s_blit_buf_busy = (e == ESP_OK);
-
-        if (row == 0) {
-            xSemaphoreTake(s_blit_done_sem, 0);   /* 清掉 blit 开始前可能残留的陈旧信号 */
-            s_blit_notify = true;                 /* 之后的完成通知只对应我们自己的块 */
-        }
-
+        memcpy(dst, pixels + (size_t)row * w, px * sizeof(uint16_t));
+        lcd_rgb565_swap(dst, px);
+        s_blit_pending = 1;
+        esp_err_t e = esp_lcd_panel_draw_bitmap(panel_handle, x, y + row, x + w, y + row + lines, dst);
         if (e != ESP_OK) {
+            s_blit_pending = 0;   /* 提交失败不会有完成中断 */
             if (fail_cnt == 0) {
                 first_err = e;
             }
             fail_cnt++;
         }
     }
+
+    /* 等最后一块读完再放锁: 保证缓冲不再被 DMA 引用, 也让下一帧从干净状态开始。 */
+    if (!lcd_blit_wait_done()) {
+        ESP_LOGE(TAG, "blit 末块等待超时 (x=%d y=%d w=%d h=%d)", x, y, w, h);
+    }
+    s_blit_in_frame = false;
 
     /* 返回值以前从没检查过: QSPI 写入失败时 LVGL 以为刷成功了, 界面静默黑屏。 */
     if (fail_cnt) {
@@ -489,7 +530,7 @@ void lcd_blit_rgb565(int x, int y, int w, int h, const uint16_t *pixels)
 
     lvgl_port_unlock();
 }
- 
+
 void get_touch(uint16_t* touchx,uint16_t* touchy){
     if (touch_handle == NULL) {
         *touchx = 0;

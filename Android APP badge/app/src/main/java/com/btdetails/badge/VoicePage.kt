@@ -167,6 +167,18 @@ fun VoicePageScreen(
                     }
                 }
                 CloudAiEvent.TtsFinished -> stageHint = null
+                is CloudAiEvent.TtsVoiceFallback -> {
+                    // 复刻音色被删除/失效: 管线已自动用默认音色重试，这里清掉失效的持久化选择
+                    vm.saveTtsVoice(ctx, ev.fallbackVoice)
+                    vm.toast("复刻音色已失效，已自动切回默认音色")
+                    logs.add(
+                        ChatLog.Sys(
+                            nextChatLogId(),
+                            "原复刻音色不可用（${ev.reason}），已自动切回默认音色",
+                            failed = true
+                        )
+                    )
+                }
                 is CloudAiEvent.TtsFailed -> {
                     logs.add(ChatLog.Sys(nextChatLogId(), "TTS 失败：${ev.reason}", failed = true))
                     stageHint = null

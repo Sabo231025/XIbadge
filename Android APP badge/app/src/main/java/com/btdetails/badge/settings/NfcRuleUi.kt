@@ -12,6 +12,41 @@ internal enum class NfcRuleKind(val label: String) {
 /** 单条规则的 UI 展示信息（不参与协议） */
 internal data class NfcRuleUi(val kind: NfcRuleKind, val uid: String, val summary: String)
 
+/** 规则列表中的一行：展示信息 + 校验结果 + 能否按 UID 执行 */
+internal data class NfcRuleRow(
+    val lineIdx: Int,
+    val line: String,
+    val rule: NfcRuleUi,
+    val error: String?,
+    val execUid: String?,
+) {
+    /** 格式合法且 UID 能编码成 4~20 位 HEX（固件 exec_uid 实际范围）时才允许点「执行」 */
+    val executable: Boolean get() = error == null && execUid != null
+
+    /** 无法执行的原因；可执行时为 null */
+    val reason: String?
+        get() = error ?: if (execUid == null)
+            "该行 UID 不是 4~20 位十六进制，无法按 UID 执行（可改用刷卡触发）" else null
+}
+
+/**
+ * 把 nfc_map.txt 原文展开为列表行。
+ * 空行与 '#' 注释行不属于规则，不进入列表（仍保留在高级 CSV 编辑器中）。
+ */
+internal fun buildNfcRuleRows(mapText: String): List<NfcRuleRow> =
+    mapText.lines().withIndex()
+        .filter { it.value.isNotBlank() && !it.value.trimStart().startsWith("#") }
+        .map { (idx, line) ->
+            val rule = classifyNfcRule(line)
+            val error = validateNfcRuleLine(line)
+            // exec_uid 的实际范围是 4~20 位 HEX（物理 UID 8/14/20 + 卡内 ID= 伪 UID），
+            // 与固件 exec_uid_seg_ok() 一致；这里统一用同一入口判定，避免各路径口径不同。
+            val execUid = rule.uid.takeIf {
+                error == null && BleProtocol.buildExecUidPayloadFromRule(it) != null
+            }
+            NfcRuleRow(idx, line, rule, error, execUid)
+        }
+
 /** 解析单行规则用于列表概览展示 */
 internal fun classifyNfcRule(line: String): NfcRuleUi {
     val t = line.trim()
@@ -78,6 +113,12 @@ internal fun validateNfcRuleLine(line: String): String? {
     if (f.size < 2) return "至少需要 UID 与 IMG 两个逗号分隔字段"
     val head = f[0]
     val prefixes = listOf("COUNT:", "COMBO:", "CAROUSEL:", "WHEN:", "RANDOM:", "CHAIN:")
+    // C4: 与固件 parse_map_file() 的字段门槛对齐，避免"APP 校验通过、固件整行丢弃"。
+    if (head.startsWith("WHEN:")) {
+        if (f.size < 6) return "WHEN 规则至少 6 个逗号分隔字段 (固件要求)"
+    } else if (prefixes.none { head.startsWith(it) }) {
+        if (f.size < 5) return "普通规则至少 5 个字段: UID,IMG,SOUND,SCREEN,VIDEO"
+    }
     // 提取真实 UID 段并校验 HEX。COMBO 为 "UID1+UID2" 组合地址，必须按 '+' 拆成两段分别校验，
     // 否则 "04AA+04BB" 会被整串判为非 HEX —— 这是合法 COMBO 规则永远无法写回的直接原因（P1-01）。
     val rawUid = when {

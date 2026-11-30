@@ -13,6 +13,9 @@ esp_err_t DecodeImg(char *imgpath,uint8_t** imgData,esp_jpeg_image_output_t *out
  * scale 取值见 esp_jpeg_image_scale_t: 0=原尺寸 1=1/2 2=1/4 3=1/8
  * 调用方负责 free(*imgData) */
 esp_err_t DecodeImgScaled(char *imgpath, uint8_t scale, uint8_t **imgData, esp_jpeg_image_output_t *outimage);
+/* 自动档位缩放解码(壁纸/相册大图): 按源图长边在 1/2、1/4、1/8 中选
+ * "最小但仍不小于 min_dim"的档位。用于避免 1080p/4K 全尺寸解码爆内存。 */
+esp_err_t DecodeImgScaledAuto(char *imgpath, uint16_t min_dim, uint8_t **imgData, esp_jpeg_image_output_t *outimage);
 void fatfs_remove_allData(const char *dir_path);
 bool fats_img_isOK(char* img_path);
 esp_err_t fatfs_write_file(const char *path, const uint8_t *data, size_t len);

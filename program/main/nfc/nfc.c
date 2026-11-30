@@ -63,6 +63,79 @@ static void nfc_unlock(void)
     }
 }
 
+/* ---------------- 内存闸门与 I2C 预分配 ----------------
+ * 旧闸门用"内部堆总空闲 < 3KB 就暂停 1s"判断: 动作开始前只剩 2.5KB 时,
+ * 每轮都停在暂停分支 —— 从保护变成了死锁。现改为:
+ *   1) 只看"最大连续 DMA 块"(I2C 命令链/驱动缓冲真正需要的连续内部内存),
+ *      不看被碎片化后的总空闲;
+ *   2) 双门限滞回(3KB 进降级 / 6KB 退降级), 门限附近不再反复告警;
+ *   3) 探测不足时降级(缩短 I2C 应答分包、降低空轮询密度), 不阻断动作;
+ *   4) I2C 命令链与收发帧静态预分配, 动作期零堆分配, 从根上消除
+ *      "命令链分配失败 → head=NULL → cmd_begin 解引用崩溃"这条路径。 */
+#define NFC_DMA_ENTER_DEGRADE  (3 * 1024)
+#define NFC_DMA_EXIT_DEGRADE   (6 * 1024)
+
+#define NFC_RX_CHUNK_NORMAL    64
+#define NFC_RX_CHUNK_DEGRADED  32
+
+/* 命令链承载缓冲: 最大事务(start+地址+写/读+NACK读+stop)约 5 个节点,
+ * 512B 足够且留足余量。必须是内部 RAM 且 4 字节对齐(i2c 驱动按指针结构体解释)。 */
+#define NFC_I2C_LINK_BUF_SIZE  512
+static uint8_t s_i2c_link_buf[NFC_I2C_LINK_BUF_SIZE] __attribute__((aligned(4)));
+
+/* 收发帧缓冲: 由 s_nfc_mutex 串行化, 同一时刻只有一个事务在使用。
+ * 放 .bss(内部 RAM) 而非任务栈: 既避免 nfc_card 任务栈退回 PSRAM 时
+ * i2c 驱动因"数据缓冲不在内部 RAM"拒绝事务, 也省掉调用方约 330B 栈占用。 */
+static uint8_t s_tx_frame[2 + 3 + 1 + 254 + 2];
+static uint8_t s_rx_frame[NFC_RX_CHUNK_NORMAL];
+static uint8_t s_status_byte;
+
+static volatile bool s_mem_degraded = false;
+
+static size_t nfc_dma_largest_block(void)
+{
+    return heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+}
+
+/* 探测一次内存并按滞回更新降级状态; 只在跨门限时打印一行日志 */
+static bool nfc_mem_probe(void)
+{
+    size_t largest = nfc_dma_largest_block();
+    static bool baseline_logged = false;
+    if (!baseline_logged) {
+        /* 首轮打印一次基线, 便于和旧版 3KB 硬闸门日志对比 */
+        baseline_logged = true;
+        ESP_LOGI(TAG, "内存闸门基线: 最大连续 DMA 块=%uB 内部空闲=%uB "
+                 "(进降级<%uB, 退降级>=%uB)",
+                 (unsigned)largest,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)NFC_DMA_ENTER_DEGRADE,
+                 (unsigned)NFC_DMA_EXIT_DEGRADE);
+    }
+    if (!s_mem_degraded) {
+        if (largest < NFC_DMA_ENTER_DEGRADE) {
+            s_mem_degraded = true;
+            ESP_LOGW(TAG, "最大连续 DMA 块不足(%uB < %uB), 进入降级: "
+                     "I2C 应答分包 %d→%dB, 空轮询 30→60ms (内部空闲=%uB)",
+                     (unsigned)largest, (unsigned)NFC_DMA_ENTER_DEGRADE,
+                     NFC_RX_CHUNK_NORMAL, NFC_RX_CHUNK_DEGRADED,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        }
+    } else if (largest >= NFC_DMA_EXIT_DEGRADE) {
+        s_mem_degraded = false;
+        ESP_LOGI(TAG, "最大连续 DMA 块恢复(%uB >= %uB), 退出降级 (内部空闲=%uB)",
+                 (unsigned)largest, (unsigned)NFC_DMA_EXIT_DEGRADE,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    }
+    return s_mem_degraded;
+}
+
+/* 在预分配缓冲上新建一条命令链: 不产生任何堆分配 */
+static i2c_cmd_handle_t nfc_link_begin(void)
+{
+    return i2c_cmd_link_create_static(s_i2c_link_buf, sizeof(s_i2c_link_buf));
+}
+
 /* PN532 I2C 帧常量 */
 #define PN532_PREAMBLE       0x00
 #define PN532_STARTCODE1     0x00
@@ -83,21 +156,20 @@ static esp_err_t pn532_wait_ready(TickType_t timeout)
      * 某些克隆芯片 IRQ 不拉低, 轮询状态字节更可靠。 */
     TickType_t start = xTaskGetTickCount();
     while ((xTaskGetTickCount() - start) < timeout) {
-        uint8_t status = 0;
-        i2c_cmd_handle_t h = i2c_cmd_link_create();
+        s_status_byte = 0;
+        i2c_cmd_handle_t h = nfc_link_begin();
         if (h == NULL) {
-            /* 内存紧张时链接创建会失败: 跳过本轮轮询, 拿 NULL 句柄继续用
-             * 会 StoreProhibited 崩掉整个任务(实测) */
+            /* 静态缓冲异常(不应发生): 跳过本轮, 绝不用 NULL 句柄调 cmd_begin */
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
         i2c_master_start(h);
         i2c_master_write_byte(h, (PN532_I2C_ADDR << 1) | I2C_MASTER_READ, true);
-        i2c_master_read_byte(h, &status, I2C_MASTER_NACK);
+        i2c_master_read_byte(h, &s_status_byte, I2C_MASTER_NACK);
         i2c_master_stop(h);
         esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_NUM, h, pdMS_TO_TICKS(50));
-        i2c_cmd_link_delete(h);
-        if (ret == ESP_OK && status == PN532_I2C_READY) {
+        i2c_cmd_link_delete_static(h);
+        if (ret == ESP_OK && s_status_byte == PN532_I2C_READY) {
             return ESP_OK;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -119,7 +191,7 @@ esp_err_t nfc_write_command(const uint8_t *cmd, uint8_t len)
 {
     /* 帧: 00 00 FF LEN LCS D4 <cmd...> DCS 00
      * LEN = TFI(1) + cmd数据长度, 必须包含 TFI 字节! */
-    uint8_t frame[2 + 3 + 1 + 254 + 2];
+    uint8_t *frame = s_tx_frame;   /* 静态复用: 总线锁保证单事务 */
     if (len > 250) return ESP_ERR_INVALID_SIZE;
 
     uint8_t idx = 0;
@@ -137,9 +209,9 @@ esp_err_t nfc_write_command(const uint8_t *cmd, uint8_t len)
     frame[idx++] = dcs;
     frame[idx++] = PN532_POSTAMBLE;
 
-    i2c_cmd_handle_t h = i2c_cmd_link_create();
+    i2c_cmd_handle_t h = nfc_link_begin();
     if (h == NULL) {
-        ESP_LOGE(TAG, "I2C 命令链创建失败(内存不足), 本次发送放弃");
+        ESP_LOGE(TAG, "I2C 命令链缓冲不可用, 本次发送放弃");
         return ESP_ERR_NO_MEM;
     }
     i2c_master_start(h);
@@ -147,7 +219,7 @@ esp_err_t nfc_write_command(const uint8_t *cmd, uint8_t len)
     i2c_master_write(h, frame, idx, true);
     i2c_master_stop(h);
     esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_NUM, h, pdMS_TO_TICKS(100));
-    i2c_cmd_link_delete(h);
+    i2c_cmd_link_delete_static(h);
     return ret;
 }
 
@@ -162,21 +234,25 @@ int nfc_read_response(uint8_t *buf, size_t maxlen)
     while ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(1500)) {
         poll_count++;
         /* 一次性读完整帧: [状态][00][00][FF][LEN][LCS][TFI][data...][DCS][00]
-         * 读 64 字节足够覆盖最长响应(InListPassiveTarget ~20B), 避免克隆芯片
-         * 在大长度读取时出现异常。多余字节为 0x80(SDA空闲)。 */
-        uint8_t full[64] = {0};
-        i2c_cmd_handle_t h = i2c_cmd_link_create();
+         * 正常读 64 字节足够覆盖最长响应(InListPassiveTarget ~20B), 避免克隆芯片
+         * 在大长度读取时出现异常。降级模式改为 32 字节分包: 本模块用到的响应
+         * (InList/固件版本/InDataExchange READ 的 19 字节 LEN) 都 < 26 字节,
+         * 32 字节仍能收全整帧, 同时减少单次 I2C 传输与 RX FIFO 压力。 */
+        memset(s_rx_frame, 0, sizeof(s_rx_frame));
+        uint8_t *full = s_rx_frame;
+        size_t chunk = s_mem_degraded ? NFC_RX_CHUNK_DEGRADED : NFC_RX_CHUNK_NORMAL;
+        i2c_cmd_handle_t h = nfc_link_begin();
         if (h == NULL) {
-            /* 内存紧张: 跳过本轮(循环有 1.5s 总超时兜底), NULL 句柄会崩任务 */
+            /* 静态缓冲异常(不应发生): 跳过本轮, 循环有 1.5s 总超时兜底 */
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
         i2c_master_start(h);
         i2c_master_write_byte(h, (PN532_I2C_ADDR << 1) | I2C_MASTER_READ, true);
-        i2c_master_read(h, full, sizeof(full), I2C_MASTER_LAST_NACK);
+        i2c_master_read(h, full, chunk, I2C_MASTER_LAST_NACK);
         i2c_master_stop(h);
         esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_NUM, h, pdMS_TO_TICKS(300));
-        i2c_cmd_link_delete(h);
+        i2c_cmd_link_delete_static(h);
 
         if (ret != ESP_OK) {
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -217,7 +293,7 @@ int nfc_read_response(uint8_t *buf, size_t maxlen)
                 continue;
             }
             uint8_t dcs_pos = (uint8_t)(6 + len);
-            if (dcs_pos < sizeof(full)) {
+            if (dcs_pos < sizeof(s_rx_frame)) {
                 uint8_t sum = 0;
                 for (uint8_t i = 6; i <= dcs_pos; i++) {
                     sum += full[i];
@@ -232,7 +308,7 @@ int nfc_read_response(uint8_t *buf, size_t maxlen)
             /* 调试: 转储完整帧前 24 字节 */
             char hex[120] = {0};
             int hp = 0;
-            for (int i = 0; i < 24 && i < (int)sizeof(full) && hp < (int)sizeof(hex)-4; i++) {
+            for (int i = 0; i < 24 && i < (int)sizeof(s_rx_frame) && hp < (int)sizeof(hex)-4; i++) {
                 hp += snprintf(hex + hp, sizeof(hex) - hp, "%02X ", full[i]);
             }
             ESP_LOGD(TAG, "PN532 原始帧: %s", hex);
@@ -240,7 +316,7 @@ int nfc_read_response(uint8_t *buf, size_t maxlen)
             uint8_t skip = 2;  /* TFI + cmd */
             uint8_t avail = (len > skip) ? (len - skip) : 0;
             /* 卡侧可控的 LEN 最大 255, 而 full[] 只有 64B —— 越界钳制防 OOB 读 */
-            uint8_t cap = (uint8_t)(sizeof(full) - 8);
+            uint8_t cap = (uint8_t)(sizeof(s_rx_frame) - 8);
             if (avail > cap) avail = cap;
             uint8_t n = (avail > maxlen) ? (uint8_t)maxlen : avail;
             for (uint8_t i = 0; i < n; i++) {
@@ -296,6 +372,29 @@ static esp_err_t nfc_transact(const uint8_t *cmd, uint8_t cmd_len,
     err = nfc_transact_locked(cmd, cmd_len, resp, resp_cap, resp_len);
     nfc_unlock();
     return err;
+}
+
+/* 深睡前让 PN532 进入 PowerDown, 避免其待机/轮询电流。
+ * 0x16 0x00: 不使能任何唤醒源(深睡后系统重启, 不需要 PN532 唤醒)。
+ * 若命令失败(总线忙/芯片异常), 回退为 RST 拉低并 hold 住。 */
+void nfc_power_down_for_sleep(void)
+{
+    uint8_t cmd[] = {0x16, 0x00};
+    uint8_t resp[8] = {0};
+    int n = -1;
+    esp_err_t err = nfc_transact(cmd, sizeof(cmd), resp, sizeof(resp), &n,
+                                 pdMS_TO_TICKS(200));
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "PN532 PowerDown 失败(%s), 回退 RST 拉低", esp_err_to_name(err));
+        gpio_set_level(PIN_NFC_RST, 0);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        gpio_hold_en(PIN_NFC_RST);
+    } else {
+        ESP_LOGW(TAG, "PN532 已进入 PowerDown");
+    }
+    /* IRQ 内部上拉在 PN532 停机后可能经其输出/漏电产生电流, 深睡前改浮空 */
+    gpio_set_pull_mode(PIN_NFC_IRQ, GPIO_FLOATING);
+    s_nfc_ready = false;
 }
 
 esp_err_t nfc_get_firmware_version(uint8_t *buf)
@@ -407,22 +506,22 @@ esp_err_t nfc_init(void)
         /* 额外诊断: 只发地址不写数据, 直接读 1 字节。
          * 若这里仍 NACK, 说明芯片连自己的 I2C 地址都不应答,
          * 与命令帧内容无关 -> 问题锁定在供电/复位/时钟/焊接 */
-        uint8_t st = 0;
+        s_status_byte = 0;
         esp_err_t e;
-        i2c_cmd_handle_t h = i2c_cmd_link_create();
+        i2c_cmd_handle_t h = nfc_link_begin();
         if (h == NULL) {
-            e = ESP_ERR_NO_MEM;   /* 内存不足跳过探测, 不拿 NULL 句柄冒险 */
+            e = ESP_ERR_NO_MEM;   /* 静态缓冲异常, 跳过探测 */
         } else {
             i2c_master_start(h);
             i2c_master_write_byte(h, (PN532_I2C_ADDR << 1) | I2C_MASTER_READ, true);
-            i2c_master_read(h, &st, 1, I2C_MASTER_LAST_NACK);
+            i2c_master_read(h, &s_status_byte, 1, I2C_MASTER_LAST_NACK);
             i2c_master_stop(h);
             e = i2c_master_cmd_begin(I2C_MASTER_NUM, h, pdMS_TO_TICKS(100));
-            i2c_cmd_link_delete(h);
+            i2c_cmd_link_delete_static(h);
         }
         ESP_LOGW(TAG, "未读到 PN532 固件版本 (检查连线/地址)");
         ESP_LOGW(TAG, "PN532 地址探测: err=%s(%d) 读到status=0x%02X RST=%d IRQ=%d",
-                 esp_err_to_name(e), (int)e, st,
+                 esp_err_to_name(e), (int)e, s_status_byte,
                  gpio_get_level(PIN_NFC_RST), gpio_get_level(PIN_NFC_IRQ));
         return ESP_ERR_NOT_FOUND;   /* P2-19: 芯片不在线, UI 显示"NFC 未连接" */
     }
@@ -566,6 +665,23 @@ esp_err_t nfc_read_passive_target(uint8_t *uid, uint8_t *uid_len)
         *uid_len = nfcid_len;
         s_active_tg = resp[1];   /* 记录逻辑目标号, 供 InDataExchange 使用 */
 
+        /* 卡型诊断: 同一张卡只打印一次。SEL_RES(SAK)=0x00 多为 NTAG/Ultralight
+         * (可写 NDEF, 支持 APP 写唯一 ID); 0x08 为 MIFARE Classic(本固件无认证,
+         * 不能写)。仅用于选型判断, 不影响读卡流程。 */
+        static uint8_t log_uid[10];
+        static uint8_t log_len = 0, log_sens = 0, log_sel = 0;
+        if (nfcid_len != log_len || memcmp(uid, log_uid, nfcid_len) != 0 ||
+            resp[2] != log_sens || resp[4] != log_sel) {
+            ESP_LOGI(TAG, "卡型: SENS_RES=%02X%02X SEL_RES=%02X (%s)",
+                     resp[2], resp[3], resp[4],
+                     (resp[4] == 0x00) ? "NTAG/Ultralight, 可写 NDEF"
+                                       : "MIFARE Classic/其他, 不支持写入");
+            memcpy(log_uid, uid, nfcid_len);
+            log_len = nfcid_len;
+            log_sens = resp[2];
+            log_sel = resp[4];
+        }
+
         char uidstr[32] = {0};
         for (uint8_t i = 0; i < nfcid_len; i++) {
             snprintf(uidstr + i * 3, sizeof(uidstr) - i * 3, "%02X ", uid[i]);
@@ -615,16 +731,11 @@ static void nfc_task(void *arg)
 #ifdef CONFIG_ESP_TASK_WDT_EN
         esp_task_wdt_reset();
 #endif
-        /* 内部堆告急保护: i2c_master_cmd_begin 在堆耗尽时命令链分配失败,
-         * head 留 NULL, cmd_begin 内解引用 → StoreProhibited 崩溃重启
-         * (IDF 的 append 失败不回收句柄, 应用层只能从源头避开)。
-         * 暂停轮询直到堆恢复 —— NFC 刷卡晚几秒响应远好于整机重启。 */
-        if (esp_get_free_internal_heap_size() < 3072) {
-            ESP_LOGW(TAG, "内部堆告急, NFC 轮询暂停 1s (free=%u)",
-                     (unsigned)esp_get_free_internal_heap_size());
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            continue;
-        }
+        /* 内存闸门(最大连续 DMA 块 + 滞回): 命令链/帧缓冲已静态预分配,
+         * 动作期零堆分配, 分配失败崩溃路径已消除。因此内存不足只降级
+         * (缩短 I2C 应答分包、降低空轮询密度), 不再暂停动作 —— 旧逻辑按
+         * 内部堆总空闲 <3KB 硬停, 动作前只剩 2.5KB 时会永远卡在暂停分支。 */
+        bool degraded = nfc_mem_probe();
         esp_err_t ret = nfc_read_passive_target(uid, &uid_len);
         if (ret == ESP_OK) {
             fail_streak = 0;
@@ -688,12 +799,14 @@ static void nfc_task(void *arg)
                 card_seen = false;
                 if (s_leave_cb) s_leave_cb();
             }
-            vTaskDelay(pdMS_TO_TICKS(30));  /* 空轮询: 原 150ms。
+            vTaskDelay(pdMS_TO_TICKS(degraded ? 60 : 30));  /* 空轮询: 原 150ms。
                                              * 短贴之所以抓不到, 就因为卡只在
                                              * nfc_read_passive_target() 真正读的那一瞬
                                              * 才可能被采到, 其余时间全在延时里空转。
                                              * 压到 30ms 后 ~150ms 的短贴也能命中。
-                                             * 代价: 空轮询 I2C 次数 ×5, 但换来了可用性。*/
+                                             * 代价: 空轮询 I2C 次数 ×5, 但换来了可用性。
+                                             * 降级模式放慢到 60ms: 少一半事务与中断,
+                                             * 仍足够覆盖常见贴卡时长。*/
         }
     }
 }
@@ -713,9 +826,10 @@ esp_err_t nfc_start_task(void)
     }
 
     /* 卡片处理任务: 优先级低于检测任务。
-     * 栈放内部 RAM(放不下降到 16KB, 再不行退回 PSRAM 并告警): 该任务会执行
-     * nvs_change_img 等 NVS flash 写, flash 写期间缓存被禁用, 此时访问 PSRAM 栈
-     * 会触发 LoadStoreError → 重启(IDF 不支持该用法)。 */
+     * 栈放内部 RAM(放不下降到 16KB, 再不行退回 PSRAM 并告警)。注意: 该任务历史上
+     * 会在动作链里直接 nvs_change_img / backlight_set_percent 写 flash, 栈在 PSRAM
+     * 时会命中 spi_flash_disable... 断言重启; 现在这些落盘已统一转交 nfc_action.c 的
+     * nfc_persist 任务(内部 RAM 栈), 因此退回 PSRAM 只影响性能, 不再触发该重启。 */
     BaseType_t r2 = xTaskCreateWithCaps(nfc_card_worker, "nfc_card",
                                         NFC_CARD_STACK, NULL, 4, NULL,
                                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -771,15 +885,18 @@ static esp_err_t nfc_in_data_exchange_locked(const uint8_t *data, uint8_t len,
     if (nfc_transact_locked(cmd, len + 2, buf, sizeof(buf), &n) != ESP_OK) {
         return ESP_FAIL;
     }
-    if (n < 2) return ESP_FAIL;
-    /* buf[0]=0x41(InDataExchange 响应), buf[1]=状态(0x00=成功) */
-    if (buf[0] != 0x41 || buf[1] != 0x00) {
+    if (n < 1) return ESP_FAIL;
+    /* nfc_read_response() 返回的 payload 已剥离 TFI(0xD5) 与响应命令码(0x41),
+     * 因此 buf[0] 就是 InDataExchange 的 Status(0x00=成功), 数据从 buf[1] 起。
+     * 原实现把 buf[0] 当命令码 0x41 校验、数据从 buf[2] 起, 导致每次交换都判失败,
+     * NDEF 读取永远 ESP_FAIL, 刷卡只能退回物理 UID(同批克隆卡无法区分)。 */
+    if (buf[0] != 0x00) {
+        ESP_LOGW(TAG, "InDataExchange 失败: PN532 状态=0x%02X (n=%d)", buf[0], n);
         return ESP_FAIL;
     }
-    /* 有效数据从 buf[2] 开始 */
-    uint8_t avail = (uint8_t)(n - 2);
+    uint8_t avail = (uint8_t)(n - 1);
     if (avail > maxlen) avail = maxlen;
-    memcpy(resp, &buf[2], avail);
+    memcpy(resp, &buf[1], avail);
     *resp_len = avail;
     return ESP_OK;
 }
@@ -1027,16 +1144,19 @@ static esp_err_t ndef_read_locked(uint8_t *msg_buf, uint16_t *msg_len_out)
             if (tlv_idx >= 16) break;   /* 累加越页, 防回绕死循环 */
         }
     }
-    uint8_t next_page = 5;   /* NDEF 数据续读页: 页 4 分支从页 5 起, 页 5 回退分支从页 6 起 */
+    /* READ(0x30) 一次返回 4 页 = 16 字节, 所以"续读页"必须跳过已读过的 4 页,
+     * 否则会把已收集的字节再读一遍拼进消息(实测 "ID=F2F4648D" 变成
+     * "ID=F2F4648DID=F2F4648D", 匹配键超长被丢弃, 刷卡退回物理 UID)。 */
+    uint8_t next_page = 8;   /* 页 4 的读已覆盖页 4~7, 续读从页 8 起 */
     if (tlv_idx >= 16) {
         /* 需要读更多页寻找 NDEF TLV, 简化处理: 读页 5 */
         if (ntag_read_page_locked(5, page_buf) != ESP_OK) return ESP_FAIL;
         if (page_buf[0] != 0x03) return ESP_ERR_NOT_FOUND;
         /* P2-18: 回退分支必须跳过本页第 0 字节的 0x03 标签, 否则会把标签值
          * 当成长度(得到 3), 且从 start=1 起收集, 交给 ndef_parse_message 必然
-         * 解析失败; 同时续读页应顺延到页 6, 原硬编码 5 会重复读本页。 */
+         * 解析失败; 同时续读页应顺延到页 9(页 5 的读覆盖页 5~8)。 */
         tlv_idx = 1;
-        next_page = 6;
+        next_page = 9;
     } else {
         tlv_idx++;  /* 跳过 0x03 标签 */
         if (tlv_idx >= 16) {

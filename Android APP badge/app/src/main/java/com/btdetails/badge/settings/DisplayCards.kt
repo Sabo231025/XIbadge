@@ -202,7 +202,7 @@ internal fun ThemeColorCard(vm: BadgeViewModel, ble: BleService?) {
                             )
                     )
                     Spacer(Modifier.height(4.dp))
-                    Text(name, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(name, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }

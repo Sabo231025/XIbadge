@@ -88,6 +88,10 @@ CONFIG_COMPILER_OPTIMIZATION_PERF=y
 # 中断看门狗 300ms (IDF 默认 800ms)
 CONFIG_ESP_INT_WDT_TIMEOUT_MS=300
 
+# main 任务栈: 启动期要在 main 里解析 nfc_map 规则并打日志(含规则原文),
+# IDF 默认 3584B 太紧, 长规则+解析期报错会栈溢出复位。
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
+
 # P2-36 方案 A: coredump 落 flash (2026-11-05)
 # 崩溃现场写入 coredump 分区, ELF 格式可直接用 esp-coredump / GDB 解析。
 # 分区容量 256KB 已按 21 个任务栈合计约 117KB 估算 (16KB 不足)。

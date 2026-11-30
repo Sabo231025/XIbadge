@@ -1,4 +1,4 @@
-/* Settings page (brightness/sleep/volume/beep/factory-reset) + home settings btn + first-run hint
+/* Settings page (brightness/idle-off/volume/beep/factory-reset) + home settings btn + first-run hint
  * P5.3: split from pages.c (independent compilation unit).
  */
 #include "lvgl.h"
@@ -16,12 +16,12 @@
 #include "fonts.h"
 #include "lcd.h"
 #include "backlight.h"
-#include "power.h"
 #include "audio.h"
 #include "ble.h"
 #include "nfc.h"
 #include "nfc_action.h"
 #include "voice_capture.h"
+#include "voice_loop.h"
 #include "video_player.h"
 #include "time.h"
 #include "time_sync.h"
@@ -45,8 +45,6 @@ static lv_obj_t *settings_bright_slider;
 static lv_obj_t *settings_bright_val;
 static lv_obj_t *settings_idle_slider;
 static lv_obj_t *settings_idle_val;
-static lv_obj_t *settings_sleep_slider;
-static lv_obj_t *settings_sleep_val;
 static lv_obj_t *settings_vol_slider;
 static lv_obj_t *settings_vol_val;
 static bool settings_ready;
@@ -77,14 +75,204 @@ static void settings_nvs_set_u16(const char *key, uint16_t v)
     }
 }
 
+static void settings_nvs_set_u8(const char *key, uint8_t v)
+{
+    nvs_handle_t h;
+    if (nvs_open(SETTINGS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "NVS 打开失败, %s=%u 未持久化", key, (unsigned)v);
+        return;
+    }
+    esp_err_t set_rc = nvs_set_u8(h, key, v);
+    esp_err_t cmt_rc = nvs_commit(h);
+    nvs_close(h);
+    if (set_rc != ESP_OK || cmt_rc != ESP_OK) {
+        ESP_LOGW(TAG, "NVS 写入失败 %s=%u set=%s commit=%s",
+                 key, (unsigned)v, esp_err_to_name(set_rc), esp_err_to_name(cmt_rc));
+    }
+}
+
+/* ===================== 壁纸轮播 =====================
+ * 设置页可开关 / 设间隔(15~600 秒) / 顺序或随机。状态与间隔存 settings 命名空间,
+ * 重启恢复。定时器跑在 LVGL 线程, 只负责判断"现在能不能切", 真正的 SD 枚举 +
+ * NVS 写 + 解码全在 pages worker(ui_home_wallpaper_next), 不阻塞界面。 */
+#define SLIDE_SEC_MIN      15
+#define SLIDE_SEC_MAX      600
+#define SLIDE_SEC_DEFAULT  60
+
+static lv_obj_t *settings_slide_switch;
+static lv_obj_t *settings_slide_slider;
+static lv_obj_t *settings_slide_val;
+static lv_obj_t *settings_slide_rand_switch;
+static lv_timer_t *s_slide_timer = NULL;
+static bool     s_slide_on   = false;
+static bool     s_slide_rand = true;
+static uint16_t s_slide_sec  = SLIDE_SEC_DEFAULT;
+
+static void settings_slide_interval_format(char *buf, size_t cap, int sec)
+{
+    if (sec < 60) {
+        snprintf(buf, cap, "%d 秒", sec);
+    } else if (sec % 60 == 0) {
+        snprintf(buf, cap, "%d 分钟", sec / 60);
+    } else {
+        snprintf(buf, cap, "%d分%d秒", sec / 60, sec % 60);
+    }
+}
+
+/* 关掉轮播时把"间隔/随机"置灰, 避免误以为还在生效 */
+static void settings_slide_update_enabled(void)
+{
+    lv_obj_t *objs[2] = { settings_slide_slider, settings_slide_rand_switch };
+    for (int i = 0; i < 2; i++) {
+        if (objs[i] == NULL) continue;
+        if (s_slide_on) {
+            lv_obj_remove_state(objs[i], LV_STATE_DISABLED);
+        } else {
+            lv_obj_add_state(objs[i], LV_STATE_DISABLED);
+        }
+    }
+}
+
+static void settings_slide_refresh_ui(void)
+{
+    if (settings_slide_switch) {
+        if (s_slide_on) lv_obj_add_state(settings_slide_switch, LV_STATE_CHECKED);
+        else            lv_obj_remove_state(settings_slide_switch, LV_STATE_CHECKED);
+    }
+    if (settings_slide_rand_switch) {
+        if (s_slide_rand) lv_obj_add_state(settings_slide_rand_switch, LV_STATE_CHECKED);
+        else              lv_obj_remove_state(settings_slide_rand_switch, LV_STATE_CHECKED);
+    }
+    if (settings_slide_slider && settings_slide_val) {
+        lv_slider_set_value(settings_slide_slider, s_slide_sec, LV_ANIM_OFF);
+        char buf[24];
+        settings_slide_interval_format(buf, sizeof(buf), s_slide_sec);
+        lv_label_set_text(settings_slide_val, buf);
+    }
+    settings_slide_update_enabled();
+}
+
+/* 周期/启停同步: 打开时重置倒计时, 关闭时暂停(不空转) */
+static void slideshow_timer_sync(void)
+{
+    if (s_slide_timer == NULL) return;
+    lv_timer_set_period(s_slide_timer, (uint32_t)s_slide_sec * 1000U);
+    if (s_slide_on) {
+        lv_timer_resume(s_slide_timer);
+        lv_timer_reset(s_slide_timer);
+    } else {
+        lv_timer_pause(s_slide_timer);
+    }
+}
+
+/* 只在"用户看得见首页"时切: 其它页面/浮层、熄屏、媒体播放中都跳过 */
+static bool slideshow_can_switch(void)
+{
+    if (lv_screen_active() != guider_ui.image) return false;
+    if (app_gallery_is_open() || ui_funclist_is_open() ||
+        ui_ble_page_is_open() || ui_nfc_page_is_open() || ui_nfc_page_is_open_bind() ||
+        ui_video_page_is_open() || ui_about_page_is_open()) return false;
+    if (backlight_is_off()) return false;
+    /* 文件播放 / TTS PCM / 对讲 / 语音对话阶段都不要切壁纸 */
+    if (audio_is_busy() || voice_loop_busy()) return false;
+    /* 手指正按着屏幕时不要换(避免打断滑动/点击手势) */
+    for (lv_indev_t *indev = lv_indev_get_next(NULL); indev != NULL;
+         indev = lv_indev_get_next(indev)) {
+        if (lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED) return false;
+    }
+    return true;
+}
+
+static void slideshow_timer_cb(lv_timer_t *t)
+{
+    LV_UNUSED(t);
+    /* 熄屏期间不切图; 若此前有"仅 RAM"的轮播结果, 趁熄屏落一次盘 */
+    if (backlight_is_off()) {
+        app_img_flush_pending_async();
+        return;
+    }
+    if (!slideshow_can_switch()) return;
+    ui_home_wallpaper_next(s_slide_rand);
+}
+
+void app_slideshow_init(void)
+{
+    uint8_t on = 0, rand = 1;
+    uint16_t sec = SLIDE_SEC_DEFAULT;
+    nvs_handle_t h;
+    if (nvs_open(SETTINGS_NS, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, "slide_on", &on) != ESP_OK) on = 0;
+        if (nvs_get_u8(h, "slide_rand", &rand) != ESP_OK) rand = 1;
+        if (nvs_get_u16(h, "slide_sec", &sec) != ESP_OK) sec = SLIDE_SEC_DEFAULT;
+        nvs_close(h);
+    }
+    s_slide_on = (on != 0);
+    s_slide_rand = (rand != 0);
+    if (sec < SLIDE_SEC_MIN) sec = SLIDE_SEC_MIN;
+    if (sec > SLIDE_SEC_MAX) sec = SLIDE_SEC_MAX;
+    s_slide_sec = sec;
+
+    if (s_slide_timer == NULL) {
+        s_slide_timer = lv_timer_create(slideshow_timer_cb,
+                                        (uint32_t)s_slide_sec * 1000U, NULL);
+    }
+    slideshow_timer_sync();
+    /* WARN 级: 本工程 LOG_MAXIMUM_LEVEL=2(INFO 被编译掉), 开机要用 WARN 才可见 */
+    ESP_LOGW(TAG, "壁纸轮播: %s 间隔=%us 模式=%s", s_slide_on ? "开" : "关",
+             (unsigned)s_slide_sec, s_slide_rand ? "随机" : "顺序");
+}
+
+static void settings_slide_on_cb(lv_event_t *e)
+{
+    lv_obj_t *sw = lv_event_get_target(e);
+    s_slide_on = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    settings_nvs_set_u8("slide_on", s_slide_on ? 1 : 0);
+    settings_slide_update_enabled();
+    slideshow_timer_sync();
+    /* 关闭轮播是落盘点: 把运行期只改 RAM 的最后一张壁纸写回 NVS */
+    if (!s_slide_on) app_img_flush_pending_async();
+    ESP_LOGW(TAG, "壁纸轮播: %s", s_slide_on ? "已开启" : "已关闭");
+}
+
+static void settings_slide_rand_cb(lv_event_t *e)
+{
+    lv_obj_t *sw = lv_event_get_target(e);
+    s_slide_rand = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    settings_nvs_set_u8("slide_rand", s_slide_rand ? 1 : 0);
+    slideshow_timer_sync();
+}
+
+static void settings_slide_interval_cb(lv_event_t *e)
+{
+    int v = lv_slider_get_value(settings_slide_slider);
+    if (v < SLIDE_SEC_MIN) v = SLIDE_SEC_MIN;
+    if (v > SLIDE_SEC_MAX) v = SLIDE_SEC_MAX;
+    char buf[24];
+    settings_slide_interval_format(buf, sizeof(buf), v);
+    lv_label_set_text(settings_slide_val, buf);
+    s_slide_sec = (uint16_t)v;
+    slideshow_timer_sync();
+    if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) {
+        settings_nvs_set_u16("slide_sec", (uint16_t)v);   /* 松手才落盘 */
+    }
+}
+
 static void settings_apply_defaults(void)
 {
     backlight_set_percent(80);
     backlight_set_idle_thresholds(15000, 30000, 20);
-    power_set_idle_sleep(5);
     settings_nvs_set_u16("idle_off", 30);
-    settings_nvs_set_u16("sleep_min", 5);
     settings_nvs_set_u16("beep_vol", 50);
+    /* 壁纸轮播恢复默认: 关闭 / 60 秒 / 随机 */
+    settings_nvs_set_u8("slide_on", 0);
+    settings_nvs_set_u8("slide_rand", 1);
+    settings_nvs_set_u16("slide_sec", SLIDE_SEC_DEFAULT);
+    s_slide_on = false;
+    s_slide_rand = true;
+    s_slide_sec = SLIDE_SEC_DEFAULT;
+    slideshow_timer_sync();
+    /* 关闭轮播 + 复位前把运行期只改 RAM 的壁纸落盘一次 */
+    app_img_flush_pending_async();
     /* 恢复出厂后必须同时刷新引擎与确认值: lv_slider_set_value 不触发事件,
      * 否则界面显示 50% 而引擎仍是旧值(含 0) */
     settings_vol_committed = 50;
@@ -116,18 +304,6 @@ static void settings_idle_cb(lv_event_t *e)
     } else {
         backlight_set_idle_thresholds(dim_ms, off_ms, 20);   /* 松开: 持久化一次 */
         settings_nvs_set_u16("idle_off", (uint16_t)v);
-    }
-}
-
-static void settings_sleep_cb(lv_event_t *e)
-{
-    int v = lv_slider_get_value(settings_sleep_slider);
-    lv_label_set_text_fmt(settings_sleep_val, "%d 分钟", v);
-    if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) {
-        power_apply_idle_sleep((uint32_t)v);
-    } else {
-        power_set_idle_sleep((uint32_t)v);   /* 松开: 持久化一次(config 命名空间) */
-        settings_nvs_set_u16("sleep_min", (uint16_t)v);
     }
 }
 
@@ -170,7 +346,6 @@ static void settings_reset_yes_cb(lv_event_t *e)
     lv_msgbox_close(mbox);
     settings_apply_defaults();
     wifi_clear_credentials();
-    ui_setup_wizard_reset();   /* 恢复出厂后下次开机重新进配置向导 */
     /* 重置成功后即时把滑块与数值刷新到默认值，用户立即可见 */
     if (settings_bright_slider) {
         lv_slider_set_value(settings_bright_slider, 80, LV_ANIM_OFF);
@@ -180,14 +355,11 @@ static void settings_reset_yes_cb(lv_event_t *e)
         lv_slider_set_value(settings_idle_slider, 30, LV_ANIM_OFF);
         lv_label_set_text_fmt(settings_idle_val, "%d 秒", 30);
     }
-    if (settings_sleep_slider) {
-        lv_slider_set_value(settings_sleep_slider, 5, LV_ANIM_OFF);
-        lv_label_set_text_fmt(settings_sleep_val, "%d 分钟", 5);
-    }
     if (settings_vol_slider) {
         lv_slider_set_value(settings_vol_slider, 50, LV_ANIM_OFF);
         lv_label_set_text_fmt(settings_vol_val, "%d%%", 50);
     }
+    settings_slide_refresh_ui();   /* 轮播三项回默认并同步界面 */
 }
 
 static void settings_reset_no_cb(lv_event_t *e)
@@ -201,7 +373,7 @@ static void settings_reset_cb(lv_event_t *e)
     LV_UNUSED(e);
     lv_obj_t *mbox = lv_msgbox_create(settings_screen);
     lv_msgbox_add_title(mbox, "恢复出厂设置");
-    lv_msgbox_add_text(mbox, "将清除已保存的 WiFi 密码并恢复默认亮度/休眠/提示音设置（壁纸不变）。确认？");
+    lv_msgbox_add_text(mbox, "将清除已保存的 WiFi 密码并恢复默认亮度/提示音/壁纸轮播设置（壁纸不变）。确认？");
     lv_obj_t *btn_yes = lv_msgbox_add_footer_button(mbox, "确定");
     lv_obj_add_event_cb(btn_yes, settings_reset_yes_cb, LV_EVENT_CLICKED, mbox);
     lv_obj_t *btn_no = lv_msgbox_add_footer_button(mbox, "取消");
@@ -260,6 +432,31 @@ static void settings_row(lv_obj_t *parent, const char *label,
     if (val_out) *val_out = val_w;
 }
 
+/* 一行: 标题 | 弹簧 | 开关 */
+static lv_obj_t *settings_switch_row(lv_obj_t *parent, const char *label,
+                                     bool on, lv_event_cb_t cb)
+{
+    lv_obj_t *row = lv_obj_create(parent);
+    lv_obj_set_size(row, 280, 44);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_set_style_pad_all(row, 0, 0);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *lbl = lv_label_create(row);
+    lv_label_set_text(lbl, label);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_flex_grow(lbl, 1);
+    fonts_apply_cn(lbl);
+
+    lv_obj_t *sw = lv_switch_create(row);
+    lv_obj_set_size(sw, 44, 22);
+    if (on) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    return sw;
+}
+
 static void settings_page_create(void)
 {
     if (settings_ready) {
@@ -308,11 +505,10 @@ static void settings_page_create(void)
     lv_obj_set_style_pad_row(cont, 4, 0);
     lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_AUTO);
 
-    uint16_t idle = 30, sleep = 5, vol = 50;
+    uint16_t idle = 30, vol = 50;
     nvs_handle_t h;
     if (nvs_open(SETTINGS_NS, NVS_READONLY, &h) == ESP_OK) {
         if (nvs_get_u16(h, "idle_off", &idle) != ESP_OK) idle = 30;
-        if (nvs_get_u16(h, "sleep_min", &sleep) != ESP_OK) sleep = 5;
         if (nvs_get_u16(h, "beep_vol", &vol) != ESP_OK) vol = 50;
         nvs_close(h);
     }
@@ -321,6 +517,22 @@ static void settings_page_create(void)
     audio_set_beep_volume((uint8_t)vol);
     ESP_LOGI(TAG, "音量档位同步: 界面/NVS/引擎 = %u%%", (unsigned)vol);
 
+    /* ---- 壁纸轮播(置顶, 开机恢复上次的开关/间隔/模式) ---- */
+    settings_slide_switch = settings_switch_row(cont, "壁纸轮播", s_slide_on,
+                                                settings_slide_on_cb);
+
+    settings_row(cont, "切换时间", &settings_slide_slider, &settings_slide_val,
+                 SLIDE_SEC_MIN, SLIDE_SEC_MAX, s_slide_sec, settings_slide_interval_cb);
+    {
+        char ibuf[24];
+        settings_slide_interval_format(ibuf, sizeof(ibuf), s_slide_sec);
+        lv_label_set_text(settings_slide_val, ibuf);
+    }
+
+    settings_slide_rand_switch = settings_switch_row(cont, "随机切换", s_slide_rand,
+                                                     settings_slide_rand_cb);
+    settings_slide_update_enabled();
+
     settings_row(cont, "亮度", &settings_bright_slider, &settings_bright_val,
                  10, 100, backlight_get_percent(), settings_bright_cb);
     lv_label_set_text_fmt(settings_bright_val, "%d%%", backlight_get_percent());
@@ -328,10 +540,6 @@ static void settings_page_create(void)
     settings_row(cont, "自动熄屏", &settings_idle_slider, &settings_idle_val,
                  5, 120, idle, settings_idle_cb);
     lv_label_set_text_fmt(settings_idle_val, "%d 秒", idle);
-
-    settings_row(cont, "自动休眠", &settings_sleep_slider, &settings_sleep_val,
-                 1, 60, sleep, settings_sleep_cb);
-    lv_label_set_text_fmt(settings_sleep_val, "%d 分钟", sleep);
 
     settings_row(cont, "提示音", &settings_vol_slider, &settings_vol_val,
                  0, 100, vol, settings_vol_cb);
@@ -376,6 +584,8 @@ static void app_settings_page_open_impl(void)
     if (settings_vol_slider) {
         audio_set_beep_volume((uint8_t)lv_slider_get_value(settings_vol_slider));
     }
+    /* 轮播状态以内存态为准(恢复出厂/其它入口改动后同步回界面) */
+    settings_slide_refresh_ui();
     lv_scr_load(settings_screen);
 }
 
@@ -414,107 +624,4 @@ static void app_settings_page_close_async_cb(void *arg)
 void app_settings_page_close(void)
 {
     lv_async_call(app_settings_page_close_async_cb, NULL);
-}
-
-/* ---------- 首次开机操作引导(P1-08) ----------
- * 点击关闭与 4s 超时关闭是互斥的两条路径: 任一先到都先取消另一条, 谁后到都
- * 看到句柄已是 NULL, 因此不会二次 lv_obj_del。
- * hint 是首页 image 屏内的普通子对象(不是 top-layer overlay):
- *   - 点击路径是"事件目标自删", 直接复用 ui_overlay_close_async()
- *     (摘 NULL → lv_indev_reset → lv_obj_delete_async);
- *   - 超时路径不在事件链里, 如果也做 lv_indev_reset 会打断用户当下正在进行的
- *     滑动(与本缺陷无关的行为回归), 所以只做等价的"摘 NULL → lv_obj_delete_async";
- *     若此刻手指正按在 hint 上, 真正删除时 lv_obj_delete 会自行解除 indev 引用。
- * 两条路径都先把静态句柄摘成 NULL, 再排入异步删除。 */
-static lv_obj_t *s_first_hint = NULL;
-static lv_timer_t *s_first_hint_timer = NULL;
-
-static void first_hint_cancel_timer(void)
-{
-    if (s_first_hint_timer) {
-        lv_timer_del(s_first_hint_timer);
-        s_first_hint_timer = NULL;
-    }
-}
-
-/* 兜底: hint 被任何其他路径销毁时, 不能留下仍指向它的定时器。
- * 只处理"自己就是当前句柄"的情况: 正常关闭时句柄已提前摘 NULL, 这里不会
- * 误动(可能已重建的)新 hint 及其定时器。 */
-static void first_hint_delete_cb(lv_event_t *e)
-{
-    lv_obj_t *obj = lv_event_get_current_target(e);
-    if (obj != s_first_hint) return;
-    first_hint_cancel_timer();
-    s_first_hint = NULL;
-}
-
-static void first_hint_timer_cb(lv_timer_t *t)
-{
-    /* 先摘定时器句柄: 本回调返回后该 timer 已释放; LVGL 允许在定时器
-     * 自身回调里删除自己(lv_timer.c 的 timer_deleted 状态)。 */
-    s_first_hint_timer = NULL;
-    lv_timer_del(t);
-
-    if (s_first_hint) {
-        lv_obj_t *o = s_first_hint;
-        s_first_hint = NULL;
-        lv_obj_delete_async(o);
-    }
-}
-
-static void first_hint_click_cb(lv_event_t *e)
-{
-    LV_UNUSED(e);
-    first_hint_cancel_timer();
-    ui_overlay_close_async(&s_first_hint);
-}
-
-/* 首次启动显示一次操作引导，之后不再显示（NVS 持久化） */
-void ui_maybe_show_first_hint(void)
-{
-    nvs_handle_t h;
-    bool shown = false;
-    if (nvs_open("config", NVS_READONLY, &h) == ESP_OK) {
-        uint8_t v = 0;
-        if (nvs_get_u8(h, "guide_shown", &v) == ESP_OK && v) {
-            shown = true;
-        }
-        nvs_close(h);
-    }
-    if (shown) {
-        return;
-    }
-    if (s_first_hint) {
-        return;   /* 已在显示(或正在异步删除): 不重复创建, 避免覆盖唯一句柄 */
-    }
-
-    lv_obj_t *hint = lv_obj_create(guider_ui.image);
-    s_first_hint = hint;
-    lv_obj_set_size(hint, 300, 116);
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -94);
-    lv_obj_set_style_bg_color(hint, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(hint, LV_OPA_70, 0);
-    lv_obj_set_style_radius(hint, 16, 0);
-    lv_obj_set_style_border_width(hint, 0, 0);
-    lv_obj_set_style_pad_all(hint, 10, 0);
-    lv_obj_add_flag(hint, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(hint, first_hint_click_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_add_event_cb(hint, first_hint_delete_cb, LV_EVENT_DELETE, NULL);
-
-    lv_obj_t *t = lv_label_create(hint);
-    lv_label_set_text(t, "操作引导\n左滑: WiFi   右滑: 设置\n长按: 隐藏/显示UI   图片键: 相册");
-    lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(t, 280);
-    lv_obj_set_style_text_color(t, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_center(t);
-    fonts_apply_cn(t);
-
-    s_first_hint_timer = lv_timer_create(first_hint_timer_cb, 4000, NULL);
-
-    if (nvs_open("config", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, "guide_shown", 1);
-        nvs_commit(h);
-        nvs_close(h);
-    }
 }

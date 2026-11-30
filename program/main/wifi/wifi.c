@@ -10,6 +10,7 @@
 #include "esp_system.h"
 #include "esp_mac.h"
 #include "esp_random.h"
+#include "esp_heap_caps.h"
 #include "aes/esp_aes.h"
 #include "mbedtls/sha256.h"
 #include "freertos/FreeRTOS.h"
@@ -50,6 +51,52 @@ static bool s_manual_connect = false;
 static char s_connected_ssid[33] = {0};
 static char s_last_password[65] = {0};
 static wifi_store_t s_store = {0};
+
+/* ---------------- 惰性初始化状态 ----------------
+ * 无凭据开机时完全不碰 esp_netif/esp_wifi, 省下 WiFi 驱动 + lwIP 的内部 RAM;
+ * 首次配网(或用户主动扫描)时再由 wifi_ensure_started() 拉起协议栈.
+ * 状态与 s_connected 分离: s_connected 表示"已关联 AP", 而对外状态只有拿到
+ * IP 才是 CONNECTED —— 避免"配好网但 DHCP 没通"却显示已连接. */
+static wifi_state_t s_state = WIFI_STATE_NOT_STARTED;
+static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_stack_started = false;
+static SemaphoreHandle_t s_lifecycle_mutex = NULL;
+static bool s_netif_created = false;
+static bool s_wifi_inited = false;
+static bool s_wifi_started = false;
+static bool s_handlers_registered = false;
+
+/* 连接看门狗: 启动/关联成功但迟迟拿不到 IP 时主动判失败, 防止界面永远停在"启动中". */
+#define WIFI_CONNECT_TIMEOUT_MS 20000
+static esp_timer_handle_t s_conn_timeout_timer = NULL;
+static volatile bool s_timeout_disconnect = false;
+
+static void wifi_state_set(wifi_state_t st)
+{
+    taskENTER_CRITICAL(&s_state_mux);
+    s_state = st;
+    taskEXIT_CRITICAL(&s_state_mux);
+}
+
+wifi_state_t wifi_get_state(void)
+{
+    wifi_state_t st;
+    taskENTER_CRITICAL(&s_state_mux);
+    st = s_state;
+    taskEXIT_CRITICAL(&s_state_mux);
+    return st;
+}
+
+static const char *wifi_state_name(wifi_state_t st)
+{
+    switch (st) {
+    case WIFI_STATE_NOT_STARTED: return "未启动";
+    case WIFI_STATE_STARTING:    return "启动中";
+    case WIFI_STATE_CONNECTED:   return "已连接";
+    case WIFI_STATE_DISCONNECTED:return "未连接";
+    default:                     return "未知";
+    }
+}
 
 /* 凭据表互斥: s_store/s_last_password 会被三处并发访问 ——
  *   · WiFi 事件任务(IP_EVENT_STA_GOT_IP → wifi_store_credentials + 清密码)
@@ -231,6 +278,50 @@ static void notify_ui(wifi_ui_event_t event, void *data)
 {
     if (s_ui_cb) {
         s_ui_cb(event, data);
+    }
+}
+
+static void wifi_conn_timeout_cb(void *arg)
+{
+    (void)arg;
+    if (wifi_get_state() != WIFI_STATE_STARTING) {
+        return;
+    }
+    ESP_LOGW(TAG, "连接超时(%d ms): 未获取 IP, 判为失败并重试", WIFI_CONNECT_TIMEOUT_MS);
+    wifi_state_set(WIFI_STATE_DISCONNECTED);
+    notify_ui(WIFI_UI_EVENT_DISCONNECTED, NULL);
+    /* 关联成功但 DHCP 未完成时也必须断开重来, 否则会永久卡在"启动中" */
+    s_timeout_disconnect = true;
+    s_connecting = false;
+    s_manual_connect = false;
+    s_connected = false;
+    esp_err_t err = esp_wifi_disconnect();
+    if (err != ESP_OK) {
+        /* 没有可断开的连接(或驱动已复位), 直接排队重连 */
+        s_timeout_disconnect = false;
+        wifi_schedule_reconnect();
+    }
+}
+
+static void wifi_conn_timeout_start(void)
+{
+    if (s_conn_timeout_timer == NULL) {
+        const esp_timer_create_args_t targs = {
+            .callback = &wifi_conn_timeout_cb,
+            .name = "wifi_conn_to",
+        };
+        if (esp_timer_create(&targs, &s_conn_timeout_timer) != ESP_OK) {
+            return;
+        }
+    }
+    esp_timer_stop(s_conn_timeout_timer);
+    esp_timer_start_once(s_conn_timeout_timer, (uint64_t)WIFI_CONNECT_TIMEOUT_MS * 1000ULL);
+}
+
+static void wifi_conn_timeout_stop(void)
+{
+    if (s_conn_timeout_timer) {
+        esp_timer_stop(s_conn_timeout_timer);
     }
 }
 
@@ -557,6 +648,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                 }
             }
             wifi_reset_reconn_state();   /* P3.2: 连接成功, 清退避计数 */
+            /* 关联成功 ≠ 能通: 拿到 IP 前仍保持 STARTING, 看门狗继续计时 */
+            wifi_state_set(WIFI_STATE_STARTING);
             notify_ui(WIFI_UI_EVENT_CONNECTED, event_data);
             break;
         }
@@ -565,17 +658,28 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
             s_connected = false;
             s_connected_ssid[0] = '\0';
             if (s_connecting && event->reason == WIFI_REASON_ASSOC_LEAVE) {
+                /* 这是 wifi_connect_ap 为切换配置主动断开产生的过渡事件,
+                 * 新的连接尝试已经/即将发起, 不能把它当失败处理. */
                 break;
             }
+            wifi_conn_timeout_stop();
             s_connecting = false;
             bool manual = s_manual_connect;
             s_manual_connect = false;
+            bool timeout_retry = s_timeout_disconnect;
+            s_timeout_disconnect = false;
+            wifi_state_set(WIFI_STATE_DISCONNECTED);
             notify_ui(WIFI_UI_EVENT_DISCONNECTED, event_data);
             /* P3.2: 非主动断开时启动指数退避自动重连.
              * 首次 3s → 6s → 12s → 24s → 60s, 最多 10 次. */
             if (event->reason == WIFI_REASON_ASSOC_LEAVE) {
-                /* 主动断开, 不重连 */
-                wifi_reset_reconn_state();
+                if (timeout_retry) {
+                    ESP_LOGW(TAG, "连接超时后已断开, 启动自动重连");
+                    wifi_schedule_reconnect();
+                } else {
+                    /* 主动断开, 不重连 */
+                    wifi_reset_reconn_state();
+                }
             } else if (manual) {
                 /* 用户手动配网失败: 不自动重连, 让用户看清失败原因后重试 */
                 ESP_LOGW(TAG, "手动连接失败 reason=%u, 停止自动重连, 等待用户重试",
@@ -593,6 +697,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         s_connecting = false;
         s_manual_connect = false;
+        s_timeout_disconnect = false;
+        wifi_conn_timeout_stop();
+        wifi_state_set(WIFI_STATE_CONNECTED);
         char ssid_buf[33] = {0};
         char pwd_buf[65] = {0};
         /* 在锁内把"当前 SSID + 本次密码"快照出来, 并清掉内存明文;
@@ -619,12 +726,152 @@ void wifi_set_ui_callback(wifi_ui_event_cb_t cb)
     s_ui_cb = cb;
 }
 
+/* 真正拉起协议栈. 调用方必须持有 s_lifecycle_mutex.
+ * 逐级记录已完成步骤: 某一步失败后再次配网可继续重试, 不会重复 esp_wifi_init. */
+static esp_err_t wifi_stack_start_locked(void)
+{
+    esp_err_t ret;
+
+    wifi_state_set(WIFI_STATE_STARTING);
+    ESP_LOGI(TAG, "惰性启动 WiFi 协议栈...");
+
+    ret = esp_netif_init();
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "esp_netif_init 失败: %s", esp_err_to_name(ret));
+        goto fail;
+    }
+    ret = esp_event_loop_create_default();
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "esp_event_loop_create_default 失败: %s", esp_err_to_name(ret));
+        goto fail;
+    }
+
+    if (!s_netif_created) {
+        if (esp_netif_create_default_wifi_sta() == NULL) {
+            ret = ESP_FAIL;
+            ESP_LOGE(TAG, "创建默认 STA netif 失败");
+            goto fail;
+        }
+        s_netif_created = true;
+    }
+
+    if (!s_wifi_inited) {
+        wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+        init_cfg.ampdu_rx_enable = 0;
+        init_cfg.ampdu_tx_enable = 0;
+        /* 惰性启动发生在 UI/语音初始化之后, 内部 RAM 只剩 ~50KB、最大连续块 ~31KB.
+         * 默认配置里 mgmt_sbuf_num=32 单项就要 ~50KB, 实测 esp_wifi_init 直接
+         * ESP_ERR_NO_MEM(还会把驱动半初始化后泄漏 16KB). 本机 WiFi 只承担 SNTP/
+         * 时间同步和少量状态查询, 不需要高吞吐, 收窄到最小可用缓冲即可. */
+        init_cfg.static_rx_buf_num = 2;
+        init_cfg.dynamic_rx_buf_num = 4;
+        init_cfg.static_tx_buf_num = 2;
+        init_cfg.dynamic_tx_buf_num = 4;
+        init_cfg.rx_mgmt_buf_num = 1;
+        init_cfg.mgmt_sbuf_num = 6;     /* 驱动允许的最小值 */
+        init_cfg.cache_tx_buf_num = 0;
+        ret = esp_wifi_init(&init_cfg);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "esp_wifi_init 失败: %s", esp_err_to_name(ret));
+            goto fail;
+        }
+        s_wifi_inited = true;
+
+        /* P1-14: 只存 RAM, 凭据由加密 blob 持久化, 避免驱动再写明文副本 */
+        ret = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "esp_wifi_set_storage(RAM) 失败: %s, 驱动可能仍会写明文配置",
+                     esp_err_to_name(ret));
+        }
+    }
+
+    if (!s_handlers_registered) {
+        ret = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                  &wifi_event_handler, NULL, NULL);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "注册 WiFi 事件处理器失败: %s", esp_err_to_name(ret));
+            goto fail;
+        }
+        ret = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                  &wifi_event_handler, NULL, NULL);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "注册 IP 事件处理器失败: %s", esp_err_to_name(ret));
+            goto fail;
+        }
+        s_handlers_registered = true;
+    }
+
+    if (!s_wifi_started) {
+        ret = esp_wifi_set_mode(WIFI_MODE_STA);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "esp_wifi_set_mode 失败: %s", esp_err_to_name(ret));
+            goto fail;
+        }
+        ret = esp_wifi_start();
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "esp_wifi_start 失败: %s", esp_err_to_name(ret));
+            goto fail;
+        }
+        s_wifi_started = true;
+    }
+
+    /* 关闭省电: 省电模式下射频周期休眠, 部分 AP 收不到认证帧(扫描正常但 auth 超时) */
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+    int8_t txp = 0;
+    if (esp_wifi_get_max_tx_power(&txp) != ESP_OK) {
+        ESP_LOGW(TAG, "读取最大发射功率失败");
+    }
+    /* 供电受限(见 WIFI_TX_POWER_RAW 注释), 限功率发射 */
+    esp_wifi_set_max_tx_power(WIFI_TX_POWER_RAW);
+
+    /* 不设国家码默认 "01", 12/13 信道只能被动扫描; 按中国区配置 */
+    if (esp_wifi_set_country_code("CN", true) != ESP_OK) {
+        ESP_LOGW(TAG, "设置国家码 CN 失败");
+    }
+
+    s_stack_started = true;
+    wifi_state_set(WIFI_STATE_DISCONNECTED);
+    ESP_LOGI(TAG, "WiFi 协议栈启动完成(惰性), 状态=%s, 内部空闲=%uKB 最大连续=%uKB",
+             wifi_state_name(wifi_get_state()),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+    return ESP_OK;
+
+fail:
+    /* 允许下次配网继续尝试: 已完成步骤由上面的标志跳过 */
+    wifi_state_set(WIFI_STATE_NOT_STARTED);
+    ESP_LOGE(TAG, "WiFi 协议栈启动失败, 保持未启动以便重试");
+    return ret;
+}
+
+/* 惰性拉起协议栈(幂等). 首次配网/主动扫描时调用. */
+static esp_err_t wifi_ensure_started(void)
+{
+    if (s_lifecycle_mutex == NULL) {
+        s_lifecycle_mutex = xSemaphoreCreateMutex();
+        if (s_lifecycle_mutex == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY);
+    esp_err_t err = s_stack_started ? ESP_OK : wifi_stack_start_locked();
+    xSemaphoreGive(s_lifecycle_mutex);
+    return err;
+}
+
 esp_err_t wifi_scan_refresh(void)
 {
+    esp_err_t err = wifi_ensure_started();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "扫描前启动 WiFi 失败: %s", esp_err_to_name(err));
+        return err;
+    }
+
     wifi_scan_config_t scan_cfg = {
         .show_hidden = false,
     };
-    esp_err_t err = esp_wifi_scan_start(&scan_cfg, false);
+    err = esp_wifi_scan_start(&scan_cfg, false);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "开始扫描 WiFi");
     }
@@ -633,6 +880,9 @@ esp_err_t wifi_scan_refresh(void)
 
 esp_err_t wifi_scan_list(uint16_t *num, wifi_ap_record_t **list)
 {
+    if (wifi_get_state() == WIFI_STATE_NOT_STARTED) {
+        return ESP_ERR_WIFI_STATE;
+    }
     esp_wifi_scan_get_ap_num(num);
     if (*num == 0) {
         *list = NULL;
@@ -667,6 +917,14 @@ esp_err_t wifi_connect_ap(const char *ssid, const char *password)
     s_last_password[sizeof(s_last_password) - 1] = '\0';
     wifi_store_unlock();
 
+    /* 惰性初始化: 无凭据开机时协议栈未启动, 此处先拉起再连接.
+     * 启动失败必须把错误返回给调用方, 不能"凭据已存但 WiFi 没起来". */
+    esp_err_t err = wifi_ensure_started();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "连接 %s 失败: WiFi 协议栈无法启动(%s)", ssid, esp_err_to_name(err));
+        return err;
+    }
+
     esp_wifi_scan_stop();   /* 扫描过程中不允许改配置; 不在扫描时返回错误可忽略 */
 
     /* 上一次连接还没结束就再次点"连接": esp_wifi_set_config/connect 会返回
@@ -681,10 +939,13 @@ esp_err_t wifi_connect_ap(const char *ssid, const char *password)
 
     s_manual_connect = true;
     s_connecting = true;
-    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+    s_timeout_disconnect = false;
+    wifi_state_set(WIFI_STATE_STARTING);
+    err = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
     if (err != ESP_OK) {
         s_connecting = false;
         s_manual_connect = false;
+        wifi_state_set(WIFI_STATE_DISCONNECTED);
         ESP_LOGE(TAG, "连接 %s 失败: set_config %s", ssid, esp_err_to_name(err));
         return err;
     }
@@ -692,21 +953,29 @@ esp_err_t wifi_connect_ap(const char *ssid, const char *password)
     if (err != ESP_OK) {
         s_connecting = false;
         s_manual_connect = false;
+        wifi_state_set(WIFI_STATE_DISCONNECTED);
         ESP_LOGE(TAG, "连接 %s 失败: esp_wifi_connect %s", ssid, esp_err_to_name(err));
         return err;
     }
-    ESP_LOGI(TAG, "开始连接 %s (密码 %s)", ssid, (password && password[0]) ? "已填" : "空");
+    wifi_conn_timeout_start();
+    ESP_LOGI(TAG, "开始连接 %s (密码 %s), 状态=%s", ssid,
+             (password && password[0]) ? "已填" : "空",
+             wifi_state_name(wifi_get_state()));
     return err;
 }
 
 esp_err_t wifi_disconnect_ap(void)
 {
+    if (wifi_get_state() == WIFI_STATE_NOT_STARTED) {
+        return ESP_ERR_WIFI_STATE;
+    }
     return esp_wifi_disconnect();
 }
 
 bool wifi_is_connected(void)
 {
-    return s_connected;
+    /* 只有拿到 IP 才算"能通"; 关联成功但 DHCP 未完成仍为 STARTING */
+    return wifi_get_state() == WIFI_STATE_CONNECTED;
 }
 
 const char *wifi_get_connected_ssid(void)
@@ -716,132 +985,76 @@ const char *wifi_get_connected_ssid(void)
 
 void wifi_init(void)
 {
-    esp_err_t ret;
-    /* 凭据锁必须最先创建: wifi_store_load() 及后续自动连接都要用它 */
+    /* 凭据锁/生命周期锁必须最先创建: 后续 BLE 配网与 LVGL 扫描都可能并发调用 */
     if (s_store_mutex == NULL) {
         s_store_mutex = xSemaphoreCreateMutex();
     }
-    /* P3.2: 所有 ESP_ERROR_CHECK 改为日志+降级. WiFi 子系统失败时 BLE/LVGL 仍可运行.
-     * esp_netif_init() 在系统已启动时可能返回 ESP_ERR_INVALID_STATE, 此处视为可接受继续 */
-    ret = esp_netif_init();
-    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "esp_netif_init 失败: %s, WiFi 降级为不可用", esp_err_to_name(ret));
+    if (s_lifecycle_mutex == NULL) {
+        s_lifecycle_mutex = xSemaphoreCreateMutex();
+    }
+    if (s_store_mutex == NULL || s_lifecycle_mutex == NULL) {
+        ESP_LOGE(TAG, "WiFi 互斥量创建失败, WiFi 不可用");
         return;
-    }
-    ret = esp_event_loop_create_default();
-    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "esp_event_loop_create_default 失败: %s, WiFi 降级为不可用", esp_err_to_name(ret));
-        return;
-    }
-
-    esp_netif_create_default_wifi_sta();
-
-    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
-    init_cfg.ampdu_rx_enable = 0;
-    init_cfg.ampdu_tx_enable = 0;
-    ret = esp_wifi_init(&init_cfg);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "esp_wifi_init 失败: %s, WiFi 降级为不可用", esp_err_to_name(ret));
-        return;
-    }
-
-    /* P1-14: 默认 WIFI_STORAGE_FLASH 会让驱动把 SSID/密码再以明文写入
-     * nvs.net80211, 与本模块的加密 blob 形成两份副本. 改为仅存 RAM:
-     * 开机由 wifi_store_load() 解密后重新下发配置, 持久化只保留加密 blob. */
-    ret = esp_wifi_set_storage(WIFI_STORAGE_RAM);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "esp_wifi_set_storage(RAM) 失败: %s, 驱动可能仍会写明文配置",
-                 esp_err_to_name(ret));
-    }
-
-    ret = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                              &wifi_event_handler, NULL, NULL);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "注册 WiFi 事件处理器失败: %s", esp_err_to_name(ret));
-    }
-    ret = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
-                                              &wifi_event_handler, NULL, NULL);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "注册 IP 事件处理器失败: %s", esp_err_to_name(ret));
-    }
-
-    ret = esp_wifi_set_mode(WIFI_MODE_STA);
-    if (ret != ESP_OK) { ESP_LOGE(TAG, "esp_wifi_set_mode 失败: %s", esp_err_to_name(ret)); return; }
-    ret = esp_wifi_start();
-    if (ret != ESP_OK) { ESP_LOGE(TAG, "esp_wifi_start 失败: %s", esp_err_to_name(ret)); return; }
-
-    /* 关闭省电(默认 WIFI_PS_MIN_MODEM): 省电模式下射频周期性休眠, 部分 AP/热点
-     * 在休眠窗口内收不到 STA 的认证帧, 表现就是扫描正常但 auth 一直超时.
-     * 徽章主要靠电池但联网时优先保证可连通性. */
-    esp_wifi_set_ps(WIFI_PS_NONE);
-
-    int8_t txp = 0;
-    if (esp_wifi_get_max_tx_power(&txp) == ESP_OK) {
-        ESP_LOGI(TAG, "最大发射功率=%d (0.25dBm 单位, 80=20dBm)", (int)txp);
-    } else {
-        ESP_LOGW(TAG, "读取最大发射功率失败");
-    }
-
-    /* 供电受限(见 WIFI_TX_POWER_RAW 注释), 限功率发射 */
-    esp_wifi_set_max_tx_power(WIFI_TX_POWER_RAW);
-    {
-        int8_t txp = 0;
-        if (esp_wifi_get_max_tx_power(&txp) == ESP_OK) {
-            ESP_LOGI(TAG, "发射功率=%d (约 %d dBm, 受供电限制)", (int)txp, (int)txp / 4);
-        }
-    }
-
-    /* 不设置国家码时默认是 "01"(世界通用): 12/13 信道只能被动扫描, 不允许发射.
-     * 若路由器工作在 13 信道, 认证帧根本发不出去, 现象就是 auth 一直超时
-     * (WIFI_REASON_AUTH_EXPIRE=2), 而扫描又能看到这个 AP. 按中国区配置. */
-    ret = esp_wifi_set_country_code("CN", true);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "设置国家码 CN 失败: %s", esp_err_to_name(ret));
-    } else {
-        ESP_LOGI(TAG, "国家码已设为 CN (允许 1-13 信道主动发射)");
     }
 
     wifi_store_entry_t first = {0};
     wifi_store_lock();
-    wifi_store_load_locked();
+    esp_err_t err = wifi_store_load_locked();
     if (s_store.count > 0) {
         memcpy(&first, &s_store.entries[0], sizeof(first));
     }
     wifi_store_unlock();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "WiFi 凭据加载失败: %s", esp_err_to_name(err));
+    }
 
     /* P2③: 存量设备升级后的自愈清理 —— 加密 blob 就绪后擦掉 nvs.net80211 里的
      * 历史明文凭据键(详见 wifi_purge_legacy_plaintext_creds 注释)。 */
     wifi_purge_legacy_plaintext_creds();
-    /* 开机自动连接: 如果之前保存过至少一个 SSID, 用第一条立即发起连接.
-     * 后续失败由 WIFI_EVENT_STA_DISCONNECTED 驱动的指数退避重连接管 (最多 10 次). */
-    if (first.ssid[0] != '\0') {
-        wifi_store_entry_t *e = &first;
-        wifi_config_t cfg = {0};
-        strlcpy((char *)cfg.sta.ssid, e->ssid, sizeof(cfg.sta.ssid));
-        strlcpy((char *)cfg.sta.password, e->password, sizeof(cfg.sta.password));
-        cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
-        /* PMF 保持不支持, 原因见 wifi_connect_ap() */
-        cfg.sta.pmf_cfg.capable = false;
-        cfg.sta.pmf_cfg.required = false;
-        ESP_LOGI(TAG, "开机自动连接: SSID='%s' 密码长度=%u", e->ssid, (unsigned)strlen(e->password));
-        esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
-        if (err == ESP_OK) {
-            err = esp_wifi_connect();
-            if (err == ESP_OK) {
-                s_connecting = true;
-                wifi_store_lock();
-                strlcpy(s_last_password, e->password, sizeof(s_last_password));
-                wifi_store_unlock();
-                ESP_LOGI(TAG, "开机自动连接: %s", e->ssid);
-            } else {
-                ESP_LOGW(TAG, "开机自动连接 set_config 成功但 connect 失败: %s", esp_err_to_name(err));
-            }
-        } else {
-            ESP_LOGW(TAG, "开机自动连接 set_config 失败: %s", esp_err_to_name(err));
-        }
-    } else {
-        ESP_LOGI(TAG, "无已保存的 WiFi 凭据, 进入扫描等待手动配网");
+
+    /* 无凭据: 完全不启动 esp_netif/lwIP/WiFi 驱动, 等 BLE 配网或用户在设置页扫描时
+     * 由 wifi_ensure_started() 惰性拉起. */
+    if (first.ssid[0] == '\0') {
+        wifi_state_set(WIFI_STATE_NOT_STARTED);
+        ESP_LOGI(TAG, "无已保存 WiFi 凭据: WiFi 协议栈未启动(惰性), 内部空闲=%uKB 最大连续=%uKB",
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+        return;
     }
 
-    wifi_scan_refresh();
+    ESP_LOGI(TAG, "检测到已保存 WiFi 凭据, 启动协议栈并自动连接: SSID='%s'", first.ssid);
+    err = wifi_ensure_started();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "WiFi 协议栈启动失败, 本次开机 WiFi 不可用: %s", esp_err_to_name(err));
+        return;
+    }
+
+    /* 开机自动连接: 用第一条凭据立即发起连接.
+     * 后续失败由 WIFI_EVENT_STA_DISCONNECTED 驱动的指数退避重连接管 (最多 10 次). */
+    wifi_config_t cfg = {0};
+    strlcpy((char *)cfg.sta.ssid, first.ssid, sizeof(cfg.sta.ssid));
+    strlcpy((char *)cfg.sta.password, first.password, sizeof(cfg.sta.password));
+    cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    /* PMF 保持不支持, 原因见 wifi_connect_ap() */
+    cfg.sta.pmf_cfg.capable = false;
+    cfg.sta.pmf_cfg.required = false;
+    ESP_LOGI(TAG, "开机自动连接: SSID='%s' 密码长度=%u", first.ssid,
+             (unsigned)strlen(first.password));
+    err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    if (err == ESP_OK) {
+        err = esp_wifi_connect();
+    }
+    if (err == ESP_OK) {
+        s_connecting = true;
+        s_timeout_disconnect = false;
+        wifi_state_set(WIFI_STATE_STARTING);
+        wifi_conn_timeout_start();
+        wifi_store_lock();
+        strlcpy(s_last_password, first.password, sizeof(s_last_password));
+        wifi_store_unlock();
+        ESP_LOGI(TAG, "开机自动连接已发起, 状态=%s", wifi_state_name(wifi_get_state()));
+    } else {
+        ESP_LOGW(TAG, "开机自动连接失败: %s", esp_err_to_name(err));
+        wifi_state_set(WIFI_STATE_DISCONNECTED);
+    }
 }

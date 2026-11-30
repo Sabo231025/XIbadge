@@ -18,8 +18,8 @@ android {
         // 兼容 Android 9 (Pie) 及以上，覆盖 ~95% 活跃设备
         minSdk = 28
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.2.1"
+        versionCode = 5
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -106,6 +106,8 @@ dependencies {
     implementation(libs.activity.compose)
     implementation(libs.lifecycle.viewmodel.compose)
     implementation(libs.coil.compose)
+    // GIF 预处理：AnimatedGifEncoder（Glide gifencoder 模块），上传前压平透明底/圆屏裁切
+    implementation(libs.glide.gifencoder)
     debugImplementation(libs.compose.ui.tooling)
 
     // 网络：OkHttp（通义 DashScope HTTP / WebSocket）

@@ -7,7 +7,7 @@ import java.util.UUID
 /**
  * 本文件由 tools/gen_ble_protocol.py 从 tools/ble_protocol.json 自动生成。
  * !!! 禁止手动修改 !!! 协议变更请改 ble_protocol.json 后重新生成。
- * 与固件 program/main/ble/include/ble_protocol.h 严格同步 (协议版本: v1.6)。
+ * 与固件 program/main/ble/include/ble_protocol.h 严格同步 (协议版本: v1.7)。
  *
  * 帧构建逻辑(非常量)见 [BleProtocol]。
  */
@@ -67,6 +67,24 @@ object BleProtocolGen {
     const val IMG_TYPE_SWITCH: Int = 255
     const val IMG_TYPE_DELETE: Int = 241
     const val IMG_TYPE_LIST: Int = 242   // 文件列表请求(mtu 内分片回传)
+    const val IMG_TYPE_READ: Int = 243   // 打开读会话 / 数据帧首字节
+    const val IMG_TYPE_READ_ACK: Int = 244   // 读帧 ACK [0xF4][seq][status][0]
+    const val IMG_READ_OVERHEAD: Int = 13
+    const val IMG_READ_CHUNK_MAX: Int = 480
+    const val IMG_READ_FLAG_LAST: Int = 1
+    const val IMG_READ_ERR_FLAG: Int = 128
+    const val IMG_READ_ERR_NOT_FOUND: Int = 1
+    const val IMG_READ_ERR_OPEN: Int = 2
+    const val IMG_READ_ERR_TOO_BIG: Int = 3
+    const val IMG_READ_ERR_SD: Int = 4
+    const val IMG_READ_ACK_OK: Int = 0
+    const val IMG_READ_ACK_CRC: Int = 1
+    const val IMG_READ_ACK_ABORT: Int = 2
+    const val IMG_DEL_OK: Int = 0
+    const val IMG_DEL_NOT_FOUND: Int = 1
+    const val IMG_DEL_BUSY: Int = 2
+    const val IMG_DEL_FAILED: Int = 3
+    const val IMG_DEL_IS_DIR: Int = 4
     const val IMG_TYPE_CRC: Int = 252
     const val IMG_FILENAME_MAX: Int = 22
     const val IMG_EDIT_NAME_MAX: Int = 23
@@ -183,6 +201,7 @@ object BleProtocolGen {
     const val NFCEDIT_ERR_OVERFLOW: Int = 11  // 总长/累计长度越界
     const val NFCEDIT_ERR_NO_RULE: Int = 12  // 未命中任何规则
     const val NFCEDIT_ERR_BAD_UID: Int = 13  // uid_hex 格式非法
+    const val NFCEDIT_ERR_TAG: Int = 14  // 写卡内唯一 ID 失败(卡不在场/不可写)
 
     // ================== NFC 0x1202 分片写入 v1 (v1.4) ==================
     const val NFC_CHUNK_MAGIC0: Int = 66   // 'B'

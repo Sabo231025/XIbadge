@@ -35,6 +35,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -48,6 +49,8 @@ import androidx.compose.ui.unit.sp
 import com.btdetails.badge.BleProtocol
 import com.btdetails.badge.BleService
 import com.btdetails.badge.ui.components.CardItem
+import com.btdetails.badge.ui.components.CollapsibleGroupHeader
+import com.btdetails.badge.ui.components.FilterSearchField
 import com.btdetails.badge.ui.theme.BadgeSizes
 import com.btdetails.badge.ui.theme.BadgeSpacing
 import com.btdetails.badge.ui.theme.extendedColors
@@ -77,6 +80,12 @@ internal fun reduceNfcExecResult(r: Result<Unit>?): NfcExecUiState? = r?.let {
             NfcExecUiState(busy = false, lineIdx = -1, status = "❌ ${e.message ?: "执行失败"}")
         }
     )
+}
+
+/** 生成 4~20 位 HEX 的唯一 ID（用于写进卡内 NDEF，区分同 UID 的克隆卡） */
+private fun randomHexId(len: Int): String {
+    val chars = "0123456789ABCDEF"
+    return buildString { repeat(len) { append(chars.random()) } }
 }
 
 /**
@@ -115,10 +124,14 @@ internal class NfcEditorState {
 internal fun NfcEditorCard(
     ble: BleService?,
     connected: Boolean,
-    unsupported: (Int) -> Boolean
+    unsupported: (Int) -> Boolean,
+    phoneNfc: PhoneNfcState,
 ) {
     val extendedColor = extendedColors()
     val st = remember { NfcEditorState() }
+    // 规则列表：搜索词 + 分组展开态（key = kind_<类型> / invalid）
+    var ruleQuery by remember { mutableStateOf("") }
+    val ruleExpanded = remember { mutableStateMapOf<String, Boolean>() }
 
     CardItem(
         Icons.Outlined.SmartButton,
@@ -153,7 +166,10 @@ internal fun NfcEditorCard(
                 } else {
                     st.fUid = uid  // 自动填入快速添加表单, 免去手动复制
                     st.formOpen = true
-                    st.lastStatus = "🎴 抓到卡 UID=$uid，已自动填入下方表单，填好图片名后点「追加到规则」"
+                    st.lastStatus = if (uid.length == 16)
+                        "🎴 抓到卡：卡内唯一 ID=$uid，已填入表单"
+                    else
+                        "🎴 抓到卡 UID=$uid。这批卡 UID 相同，建议点「生成唯一 ID」再点「写入这张卡」"
                 }
             }
         }
@@ -179,6 +195,10 @@ internal fun NfcEditorCard(
             }.onFailure {
                 st.lastStatus = "❌ 写入失败: ${it.message}"
             }
+        }
+        // 手机写卡结果（本地 NDEF 写入，不再经 BLE tag_id.txt）
+        LaunchedEffect(phoneNfc.writeStatus) {
+            phoneNfc.writeStatus?.let { st.lastStatus = it }
         }
         // v1.5 按 UID 执行 → 等 [0xFD][code]
         LaunchedEffect(nfcExecResult, st.execBusy) {
@@ -317,11 +337,12 @@ internal fun NfcEditorCard(
                 if (st.captureBusy && capturedUid == null) return@run "🟡 等待刷到卡片（抓卡中，10 秒内未刷到请重试）"
                 if (st.readBusy) return@run "🟡 读取 nfc_map.txt 中 ..."
                 if (st.writeBusy) return@run "🟡 写入 nfc_map.txt 中 ..."
+                if (phoneNfc.pendingWrite != null) return@run "🟡 等待贴卡写卡：请把卡贴到手机 NFC 区域 ..."
                 st.lastStatus
             },
             fontSize = 13.sp,
             color = when {
-                st.captureBusy || st.readBusy || st.writeBusy || st.execBusy -> extendedColor.warning
+                st.captureBusy || st.readBusy || st.writeBusy || phoneNfc.pendingWrite != null || st.execBusy -> extendedColor.warning
                 st.lastStatus.startsWith("❌") -> MaterialTheme.colorScheme.error
                 st.lastStatus.startsWith("✅") || st.lastStatus.startsWith("📄") || st.lastStatus.startsWith("🎴") -> extendedColor.success
                 else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -420,6 +441,36 @@ internal fun NfcEditorCard(
                     ),
                     modifier = Modifier.fillMaxWidth()
                 )
+                // C3: 唯一 ID —— 这批卡出厂 UID 相同, 每张卡写入不同的卡内 ID 后即可区分
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedButton(
+                        onClick = { st.fUid = randomHexId(16) },
+                        enabled = !st.writeBusy,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("🆔 生成唯一 ID", fontSize = 12.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            val id = st.fUid.trim()
+                            if (id.length !in 4..20) {
+                                st.lastStatus = "❌ 请先生成或填写 4~20 位 HEX 唯一 ID"
+                                return@OutlinedButton
+                            }
+                            phoneNfc.requestWrite(id)
+                            st.lastStatus = phoneNfc.writeStatus
+                                ?: "📲 请把卡贴到手机 NFC 区域，正在写入唯一 ID ..."
+                        },
+                        enabled = !st.writeBusy,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("📲 写入这张卡", fontSize = 12.sp) }
+                }
+                Text(
+                    "这批卡出厂 UID 相同：点「生成唯一 ID」→ 点「写入这张卡」→ 把卡贴到手机 NFC 区；之后刷卡按卡内 ID 匹配规则。",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 // 计数次数字段（仅计数类型）
                 if (st.fKind == 1) {
                     OutlinedTextField(
@@ -501,11 +552,14 @@ internal fun NfcEditorCard(
                 }
                 // 追加按钮
                 val fScreenStr = listOf("NONE", "HOME", "GALLERY")[st.fScreen]
+                // UID 可行性直接沿用 exec_uid 的同一判定（4~20 位 HEX），
+                // 避免"表单能加、列表说无法编码"的口径不一致。
+                val uidOk = BleProtocol.isExecUid(st.fUid)
                 val canAdd = when (st.fKind) {
-                    2 -> st.fImg.split('|').all { BleProtocol.isFilenameSafe(it) } && st.fImg.isNotBlank() && st.fUid.length >= 4
+                    2 -> st.fImg.split('|').all { BleProtocol.isFilenameSafe(it) } && st.fImg.isNotBlank() && uidOk
                     3 -> BleProtocol.isFilenameSafe(st.fImg) && BleProtocol.isFilenameSafe(st.fNightImg) &&
-                            Regex("\\d{1,2}-\\d{1,2}").matches(st.fWindow) && st.fUid.length >= 4
-                    else -> BleProtocol.isFilenameSafe(st.fImg) && st.fUid.length >= 4
+                            Regex("\\d{1,2}-\\d{1,2}").matches(st.fWindow) && uidOk
+                    else -> BleProtocol.isFilenameSafe(st.fImg) && uidOk
                 }
                 Button(
                     onClick = {
@@ -523,7 +577,7 @@ internal fun NfcEditorCard(
                     modifier = Modifier.fillMaxWidth().height(48.dp)
                 ) { Text("➕ 追加到规则列表", fontSize = 14.sp) }
                 if (!canAdd) {
-                    Text("需先填 UID(≥4位) 与合法文件名" + if (st.fKind == 2) "，轮播多图用 | 分隔" else "",
+                    Text("需先填 UID(4~20 位 HEX) 与合法文件名" + if (st.fKind == 2) "，轮播多图用 | 分隔" else "",
                         fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
@@ -533,11 +587,13 @@ internal fun NfcEditorCard(
 
         NfcSegmentHeader(3, "规则", "查看已保存规则，可单条执行或删除；高级语法在下方 CSV 编辑")
 
-        // ── 规则列表（结构化预览 + 单条删除）──
+        // ── 规则列表（按类型分组 + 搜索；无法执行的规则默认折叠）──
         val allNfcLines = st.mapText.lines()
-        val ruleEntries = allNfcLines.withIndex().filter { it.value.isNotBlank() }
+        val ruleRows = remember(st.mapText) { buildNfcRuleRows(st.mapText) }
+        val invalidCount = ruleRows.count { !it.executable }
         Text(
-            "当前规则 (${ruleEntries.size} 条)，点 ▶ 执行、点 🗑 删除单条",
+            "当前规则 (${ruleRows.size} 条)" +
+                    if (invalidCount > 0) "，其中 $invalidCount 条无法执行（已折叠）" else "",
             fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             fontWeight = FontWeight.W600
@@ -550,7 +606,7 @@ internal fun NfcEditorCard(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(4.dp))
-        if (ruleEntries.isEmpty()) {
+        if (ruleRows.isEmpty()) {
             Text(
                 "暂无规则：可点「📄 读取规则」拉取设备上的 nfc_map.txt，或用上方表单添加",
                 fontSize = 12.sp, lineHeight = 16.sp,
@@ -558,99 +614,94 @@ internal fun NfcEditorCard(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
             )
         } else {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                ruleEntries.forEach { (lineIdx, line) ->
-                    val rule = classifyNfcRule(line)
-                    val rowErr = remember(line) { validateNfcRuleLine(line) }
-                    // 只有能解析出合法 8/14/20 位 UID（COMBO 为 UID1+UID2）的行才允许执行
-                    val execPayload = remember(line) {
-                        BleProtocol.buildExecUidPayloadFromRule(rule.uid)
-                    }
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLowest
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = if (rowErr != null) MaterialTheme.colorScheme.errorContainer
-                                else MaterialTheme.colorScheme.secondaryContainer
-                            ) {
-                                Text(
-                                    if (rowErr != null) "错误" else rule.kind.label,
-                                    fontSize = 13.sp,
-                                    color = if (rowErr != null) MaterialTheme.colorScheme.onErrorContainer
-                                    else MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    if (rowErr != null) "第${lineIdx + 1}行 $rowErr" else rule.summary,
-                                    fontSize = 12.sp, lineHeight = 18.sp, maxLines = 2,
-                                    color = if (rowErr != null) MaterialTheme.colorScheme.error
-                                    else MaterialTheme.colorScheme.onSurface
-                                )
-                                if (rowErr == null && rule.uid.isNotEmpty()) {
-                                    Text(rule.uid,
-                                        fontSize = 13.sp,
-                                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                if (rowErr == null && execPayload == null) {
-                                    Text(
-                                        "该行 UID 不是 8/14/20 位十六进制，无法按 UID 执行（可改用刷卡触发）",
-                                        fontSize = 13.sp,
-                                        color = MaterialTheme.colorScheme.error
-                                    )
-                                }
-                            }
-                            // ▶ 执行：一次只发一条，发送期间转圈；失败可再点重试
-                            TextButton(
-                                onClick = {
-                                    if (!nfcAvailable || execPayload == null || st.execBusy) return@TextButton
+            FilterSearchField(
+                value = ruleQuery,
+                onValueChange = { ruleQuery = it },
+                placeholder = "搜索 UID / 文件名 / 规则内容",
+            )
+            val q = ruleQuery.trim()
+            val matched = if (q.isEmpty()) ruleRows else ruleRows.filter {
+                it.line.contains(q, ignoreCase = true) ||
+                        it.rule.uid.contains(q, ignoreCase = true) ||
+                        it.rule.summary.contains(q, ignoreCase = true)
+            }
+            if (matched.isEmpty()) {
+                Text(
+                    "没有匹配「$q」的规则",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                )
+            } else {
+                val validRows = matched.filter { it.executable }
+                val invalidRows = matched.filterNot { it.executable }
+                // 规则少时默认展开；规则多时按分组折叠，避免一屏铺开
+                val defaultOpen = validRows.size <= NFC_GROUP_AUTO_OPEN_MAX
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    NfcRuleKind.entries.forEach { kind ->
+                        val rows = validRows.filter { it.rule.kind == kind }
+                        if (rows.isEmpty()) return@forEach
+                        val key = "kind_${kind.name}"
+                        val open = if (q.isNotEmpty()) true else ruleExpanded[key] ?: defaultOpen
+                        CollapsibleGroupHeader(
+                            title = kind.label,
+                            count = rows.size,
+                            expanded = open,
+                            onToggle = { ruleExpanded[key] = !open },
+                        )
+                        if (open) rows.forEach { row ->
+                            NfcRuleRowItem(
+                                row = row,
+                                nfcAvailable = nfcAvailable,
+                                execBusy = st.execBusy,
+                                execRunning = st.execBusy && st.execLineIdx == row.lineIdx,
+                                onExec = {
                                     val svc = ble
                                     if (svc == null) {
                                         // 服务为空时不会有任何异步回调, 必须当场复位并提示, 否则只能干等 6s 超时
                                         st.lastStatus = "❌ 执行失败：BLE 服务未就绪，请返回重连后再试"
-                                        return@TextButton
+                                    } else {
+                                        st.execBusy = true
+                                        st.execLineIdx = row.lineIdx
+                                        st.lastStatus = "⏳ 正在触发 ${row.rule.uid}…"
+                                        // 结果（0/12/13/本地校验失败）统一由 nfcExecResult 回传
+                                        svc.execNfcUid(row.rule.uid)
                                     }
-                                    st.execBusy = true
-                                    st.execLineIdx = lineIdx
-                                    st.lastStatus = "⏳ 正在触发 ${rule.uid}…"
-                                    // 结果（0/12/13/本地校验失败）统一由 nfcExecResult 回传
-                                    svc.execNfcUid(rule.uid)
                                 },
-                                enabled = nfcAvailable && execPayload != null && !st.execBusy,
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                modifier = Modifier.height(30.dp)
-                            ) {
-                                if (st.execBusy && st.execLineIdx == lineIdx) {
-                                    CircularProgressIndicator(
-                                        Modifier.size(12.dp), strokeWidth = 2.dp
-                                    )
-                                } else {
-                                    Icon(Icons.Outlined.PlayArrow, contentDescription = "执行该规则",
-                                        modifier = Modifier.size(14.dp))
-                                }
-                                Spacer(Modifier.width(2.dp))
-                                Text("执行", fontSize = 13.sp, maxLines = 1)
-                            }
-                            IconButton(
-                                onClick = {
+                                onDelete = {
                                     st.mapText = allNfcLines.toMutableList()
-                                        .also { it.removeAt(lineIdx) }.joinToString("\n")
+                                        .also { it.removeAt(row.lineIdx) }.joinToString("\n")
                                 },
-                                modifier = Modifier.size(30.dp)
-                            ) {
-                                Icon(Icons.Outlined.Delete, contentDescription = "删除该行",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(16.dp))
+                            )
+                        }
+                    }
+                    if (invalidRows.isNotEmpty()) {
+                        val open = if (q.isNotEmpty()) true else ruleExpanded[NFC_INVALID_KEY] ?: false
+                        CollapsibleGroupHeader(
+                            title = "无法执行",
+                            count = invalidRows.size,
+                            expanded = open,
+                            onToggle = { ruleExpanded[NFC_INVALID_KEY] = !open },
+                            tint = MaterialTheme.colorScheme.error,
+                        )
+                        if (open) {
+                            Text(
+                                "以下规则格式不合法，或 UID 不是 4~20 位 HEX，固件不会按 UID 执行；可在下方高级编辑中修正后写回",
+                                fontSize = 12.sp, lineHeight = 16.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            invalidRows.forEach { row ->
+                                NfcRuleRowItem(
+                                    row = row,
+                                    nfcAvailable = nfcAvailable,
+                                    execBusy = st.execBusy,
+                                    execRunning = false,
+                                    onExec = {},
+                                    onDelete = {
+                                        st.mapText = allNfcLines.toMutableList()
+                                            .also { it.removeAt(row.lineIdx) }.joinToString("\n")
+                                    },
+                                )
                             }
                         }
                     }
@@ -691,7 +742,7 @@ internal fun NfcEditorCard(
                     lineHeight = 16.sp
                 )
             )
-        } else if (st.mapText.isNotBlank() && ruleEntries.isNotEmpty()) {
+        } else if (st.mapText.isNotBlank() && ruleRows.isNotEmpty()) {
             Text("修改请展开高级编辑或用表单重新添加；点「写回固件」前会自动逐行校验",
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -710,3 +761,99 @@ private fun NfcSegmentHeader(index: Int, title: String, hint: String) {
         )
     }
 }
+
+/** 规则列表行：类型/错误徽章 + 摘要 + 执行/删除。无法执行的行禁用「执行」并显示原因。 */
+@Composable
+private fun NfcRuleRowItem(
+    row: NfcRuleRow,
+    nfcAvailable: Boolean,
+    execBusy: Boolean,
+    execRunning: Boolean,
+    onExec: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val err = row.error
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = if (row.executable) MaterialTheme.colorScheme.secondaryContainer
+                else MaterialTheme.colorScheme.errorContainer
+            ) {
+                Text(
+                    when {
+                        err != null -> "错误"
+                        !row.executable -> "不可执行"
+                        else -> row.rule.kind.label
+                    },
+                    fontSize = 13.sp,
+                    color = if (row.executable) MaterialTheme.colorScheme.onSecondaryContainer
+                    else MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (err != null) "第${row.lineIdx + 1}行 $err" else row.rule.summary,
+                    fontSize = 12.sp, lineHeight = 18.sp,
+                    maxLines = if (err != null) 4 else 2,
+                    color = if (err != null) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurface
+                )
+                if (err == null && row.rule.uid.isNotEmpty()) {
+                    Text(row.rule.uid,
+                        fontSize = 13.sp,
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (!row.executable && err == null) {
+                    Text(
+                        row.reason ?: "",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+            // ▶ 执行：一次只发一条，发送期间转圈；失败可再点重试
+            TextButton(
+                onClick = { if (nfcAvailable && row.executable && !execBusy) onExec() },
+                enabled = nfcAvailable && row.executable && !execBusy,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                modifier = Modifier.height(30.dp)
+            ) {
+                if (execRunning) {
+                    CircularProgressIndicator(
+                        Modifier.size(12.dp), strokeWidth = 2.dp
+                    )
+                } else {
+                    Icon(Icons.Outlined.PlayArrow, contentDescription = "执行该规则",
+                        modifier = Modifier.size(14.dp))
+                }
+                Spacer(Modifier.width(2.dp))
+                Text("执行", fontSize = 13.sp, maxLines = 1)
+            }
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.size(30.dp)
+            ) {
+                Icon(Icons.Outlined.Delete, contentDescription = "删除该行",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp))
+            }
+        }
+    }
+}
+
+/** 可执行规则数不超过该值时分组默认展开，否则默认折叠 */
+private const val NFC_GROUP_AUTO_OPEN_MAX = 12
+
+/** 「无法执行」分组的展开态 key */
+private const val NFC_INVALID_KEY = "invalid"

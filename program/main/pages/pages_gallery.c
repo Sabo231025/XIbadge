@@ -41,7 +41,15 @@
 
 #define GALLERY_MAX_IMGS   32      /* 最多 32 张; 缩略图按选择位置开窗解码 + LRU */
 #define GALLERY_THUMB_SIZE 56
-#define GALLERY_MAIN_SZ    240
+/* 圆屏(360x360, 圆心 180,180 半径 180)安全区布局:
+ *   顶部索引 y=6 / 主预览 180 圆形 y=32..212 / 缩略图条 260x64 @y=216 /
+ *   底部操作按钮 208x34 @y=284。
+ * 旧版把缩略图条贴在屏幕最底部(y≈284..348, 宽 300): 圆屏 y=348 处可视宽度
+ * 只剩约 130px, 两侧缩略图被物理遮挡, 中间那张下半截也被切掉, 再加上缩略图
+ * 条目没有点击事件 —— 这就是"点不中图片"的两个根因。 */
+#define GALLERY_MAIN_SZ    180
+#define GALLERY_STRIP_W    260
+#define GALLERY_STRIP_H    64
 /* 缩略图解码缩放: 1/8 of 360 ≈ 45px, 单张缓冲 ~4KB, 16 张共 ~64KB */
 #define GALLERY_THUMB_SCALE 3
 
@@ -69,9 +77,9 @@ static lv_obj_t *gallery_overlay;
 static lv_obj_t *gallery_preview_frame;
 static lv_obj_t *gallery_preview;
 static lv_obj_t *gallery_index_label;
-static lv_obj_t *gallery_hint_label;
 static lv_obj_t *gallery_strip;
 static lv_obj_t *gallery_empty_label;
+static lv_obj_t *gallery_actions;     /* 底部操作按钮容器(设壁纸/删除/退出) */
 
 static uint8_t *gallery_preview_data;
 static lv_image_dsc_t gallery_preview_dsc;
@@ -98,6 +106,9 @@ static void gallery_free_preview_data(void)
         gallery_preview_data = NULL;
     }
 }
+
+static void gallery_set_index(int index);
+static void gallery_request_delete(void);
 
 /* ===================== 缩略图缓存与后台解码 ===================== */
 static void gallery_thumb_clear_all(void)
@@ -247,17 +258,31 @@ static void thumb_retry_timer_cb(lv_timer_t *t)
     }
 }
 
+/* 缩略图是否落在缩略图条的可视范围内(用绝对坐标判断, 不受滚动/内边距影响) */
+static bool gallery_thumb_slot_visible(int idx)
+{
+    if (gallery_strip == NULL) return false;
+    lv_obj_t *item = lv_obj_get_child(gallery_strip, idx);
+    if (item == NULL) return false;
+    lv_area_t ia, sa;
+    lv_obj_get_coords(item, &ia);
+    lv_obj_get_coords(gallery_strip, &sa);
+    return (ia.x1 < sa.x2 && ia.x2 > sa.x1);
+}
+
 /* 扫描缓存, 为下一个"未解码且未失败且未进行中"的槽位启动解码任务 */
 static void gallery_thumb_decode_pump(void)
 {
     if (s_thumb_decode_running || !gallery_open || gallery_count == 0) return;
+    lv_obj_update_layout(gallery_strip);
 
     for (int i = 0; i < gallery_count; i++) {
         gallery_thumb_t *t = &s_thumbs[i];
         if (t->decoding || t->failed || t->data) continue;
-        /* 开窗解码: 只解选中位置 ±2 的缩略图(用户需求: 按组缓冲);
-         * 全量解码在照片多时又慢又占内存。选择移动时 pump 跟进解码。 */
-        if (abs(i - gallery_index) > 2) continue;
+        /* 开窗解码: 解"选中位置 ±2"以及"当前滚动可见"的缩略图。
+         * 全量解码在照片多时又慢又占内存; 可见窗口保证手动滑动缩略图条时
+         * 露出来的条目也能补解码, 不会一直是占位图标。 */
+        if (abs(i - gallery_index) > 2 && !gallery_thumb_slot_visible(i)) continue;
         t->decoding = true;
         s_thumb_decode_running = true;
         /* P4.1: 一次性任务 → worker 池 */
@@ -293,11 +318,11 @@ static void gallery_update_index_label(void)
         return;
     }
     if (gallery_count == 0) {
-        lv_label_set_text(gallery_index_label, "无图片");
+        lv_label_set_text(gallery_index_label, "相册 无图片");
         return;
     }
     char text[32];
-    snprintf(text, sizeof(text), "%d / %d", gallery_index + 1, gallery_count);
+    snprintf(text, sizeof(text), "相册 %d / %d", gallery_index + 1, gallery_count);
     lv_label_set_text(gallery_index_label, text);
 }
 
@@ -327,24 +352,56 @@ static void gallery_strip_center_active(lv_anim_enable_t anim)
     lv_obj_scroll_to_x(gallery_strip, scroll_x, anim);
 }
 
+/* 缩略图条目样式：普通/选中两套共享样式。逐条目 set_style 会为每个对象各分配
+ * 一份局部样式(32 张缩略图很吃内部 RAM)，共享样式零额外分配。 */
+static lv_style_t s_thumb_style;
+static lv_style_t s_thumb_sel_style;
+static bool s_thumb_styles_ready = false;
+
+static void gallery_thumb_styles_init(void)
+{
+    if (s_thumb_styles_ready) return;
+
+    lv_style_init(&s_thumb_style);
+    lv_style_set_radius(&s_thumb_style, 10);
+    lv_style_set_bg_color(&s_thumb_style, lv_color_hex(0x111111));
+    lv_style_set_bg_opa(&s_thumb_style, LV_OPA_COVER);
+    lv_style_set_border_color(&s_thumb_style, lv_color_hex(0x333333));
+    lv_style_set_border_width(&s_thumb_style, 1);
+    lv_style_set_pad_all(&s_thumb_style, 2);
+    lv_style_set_clip_corner(&s_thumb_style, true);
+
+    lv_style_init(&s_thumb_sel_style);
+    lv_style_set_bg_color(&s_thumb_sel_style, lv_color_hex(0x16324F));
+    lv_style_set_border_color(&s_thumb_sel_style, lv_color_hex(0x4A90E2));
+    lv_style_set_border_width(&s_thumb_sel_style, 3);
+
+    s_thumb_styles_ready = true;
+}
+
 static void gallery_refresh_strip_highlight(lv_anim_enable_t scroll_anim)
 {
     if (gallery_strip == NULL) {
         return;
     }
 
+    gallery_thumb_styles_init();
     uint32_t child_cnt = lv_obj_get_child_count(gallery_strip);
     for (uint32_t i = 0; i < child_cnt; i++) {
         lv_obj_t *item = lv_obj_get_child(gallery_strip, i);
-        if (i == (uint32_t)gallery_index) {
-            lv_obj_set_style_border_color(item, lv_color_hex(0x4A90E2), 0);
-            lv_obj_set_style_border_width(item, 2, 0);
-            lv_obj_set_style_bg_color(item, lv_color_hex(0x1A1A1A), 0);
-        } else {
-            lv_obj_set_style_border_color(item, lv_color_hex(0x333333), 0);
-            lv_obj_set_style_border_width(item, 1, 0);
-            lv_obj_set_style_bg_color(item, lv_color_hex(0x111111), 0);
+        bool sel = (i == (uint32_t)gallery_index);
+        /* 选中态: 3px 蓝色边框 + 蓝调底色, 缩略图条里一眼可辨;
+         * 旧版只有 1~2px 细边框, 在 56px 小图上几乎看不出来 */
+        lv_obj_remove_style(item, &s_thumb_sel_style, 0);
+        if (sel) {
+            lv_obj_add_style(item, &s_thumb_sel_style, 0);
         }
+    }
+
+    /* 主预览外圈同步用强调色, 让"当前选中哪张"在上下两处一致 */
+    if (gallery_preview_frame) {
+        lv_obj_set_style_border_color(gallery_preview_frame,
+                                      lv_color_hex(gallery_count ? 0x4A90E2 : 0x333333), 0);
     }
 
     if (gallery_count > 0 && gallery_index >= 0 && gallery_index < gallery_count) {
@@ -352,11 +409,38 @@ static void gallery_refresh_strip_highlight(lv_anim_enable_t scroll_anim)
     }
 }
 
+/* 缩略图条目点击: 直接选中该张(之前条目没有 CLICKED 事件, 点击只会冒泡到
+ * 只处理长按/双击/手势的外层回调, 所以怎么点都选不中) */
+static void gallery_thumb_click_cb(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    lv_event_stop_bubbling(e);
+    if (idx < 0 || idx >= gallery_count) {
+        return;
+    }
+    gallery_set_index(idx);
+}
+
+/* 缩略图双击: 选中并直接设为壁纸(保留原"双击设壁纸"的快捷操作) */
+static void gallery_thumb_double_cb(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    lv_event_stop_bubbling(e);
+    if (idx < 0 || idx >= gallery_count) {
+        return;
+    }
+    gallery_set_index(idx);
+    app_gallery_apply();
+}
+
 static void gallery_rebuild_strip(void)
 {
     if (gallery_strip == NULL) {
         return;
     }
+
+    /* 共享样式必须在条目创建前就绪 */
+    gallery_thumb_styles_init();
 
     lv_obj_clean(gallery_strip);
     /* strip 子项被销毁, 缓存里的 img_obj 指针全部失效, 重新绑定 */
@@ -387,6 +471,9 @@ static void gallery_rebuild_strip(void)
         if (gallery_empty_label) {
             lv_obj_remove_flag(gallery_empty_label, LV_OBJ_FLAG_HIDDEN);
         }
+        if (gallery_actions) {
+            lv_obj_add_flag(gallery_actions, LV_OBJ_FLAG_HIDDEN);
+        }
         if (gallery_preview_frame) {
             gallery_set_main_preview_visible(false);
         }
@@ -397,6 +484,9 @@ static void gallery_rebuild_strip(void)
     if (gallery_empty_label) {
         lv_obj_add_flag(gallery_empty_label, LV_OBJ_FLAG_HIDDEN);
     }
+    if (gallery_actions) {
+        lv_obj_remove_flag(gallery_actions, LV_OBJ_FLAG_HIDDEN);
+    }
     if (gallery_preview_frame) {
         gallery_set_main_preview_visible(true);
     }
@@ -404,13 +494,14 @@ static void gallery_rebuild_strip(void)
     for (int i = 0; i < gallery_count; i++) {
         lv_obj_t *item = lv_obj_create(gallery_strip);
         lv_obj_set_size(item, GALLERY_THUMB_SIZE, GALLERY_THUMB_SIZE);
-        lv_obj_set_style_radius(item, 10, 0);
-        lv_obj_set_style_bg_color(item, lv_color_hex(0x111111), 0);
-        lv_obj_set_style_border_color(item, lv_color_hex(0x333333), 0);
-        lv_obj_set_style_border_width(item, 1, 0);
-        lv_obj_set_style_pad_all(item, 2, 0);
-        lv_obj_set_style_clip_corner(item, true, 0);
+        lv_obj_add_style(item, &s_thumb_style, 0);
         lv_obj_remove_flag(item, LV_OBJ_FLAG_SCROLLABLE);
+        /* 关键: 条目本身必须可点, 并把自己的槽位号带进回调 */
+        lv_obj_add_flag(item, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(item, gallery_thumb_click_cb, LV_EVENT_CLICKED,
+                            (void *)(intptr_t)i);
+        lv_obj_add_event_cb(item, gallery_thumb_double_cb, LV_EVENT_DOUBLE_CLICKED,
+                            (void *)(intptr_t)i);
 
         /* 缩略图主体: lv_image 居中填充 */
         lv_obj_t *img = lv_image_create(item);
@@ -443,7 +534,7 @@ static void gallery_style_main_preview(void)
 {
     if (gallery_preview_frame) {
         lv_obj_set_size(gallery_preview_frame, GALLERY_MAIN_SZ, GALLERY_MAIN_SZ);
-        lv_obj_align(gallery_preview_frame, LV_ALIGN_CENTER, 0, -12);
+        lv_obj_align(gallery_preview_frame, LV_ALIGN_TOP_MID, 0, 32);
         lv_obj_set_style_radius(gallery_preview_frame, GALLERY_MAIN_SZ / 2, 0);
         lv_obj_set_style_clip_corner(gallery_preview_frame, true, 0);
     }
@@ -536,7 +627,8 @@ static void gallery_decode_task(void *arg)
     }
     result->seq = seq;
 
-    esp_err_t ret = DecodeImg(path, &result->data, &result->out);
+    /* 大图预览按 180x180 预览框自动选档解码, 避免 4K/1080p 全尺寸爆内存 */
+    esp_err_t ret = DecodeImgScaledAuto(path, GALLERY_MAIN_SZ, &result->data, &result->out);
     result->ok = (ret == ESP_OK);
     if (!result->ok) {
         ESP_LOGE("GALLERY", "decode failed: %s", path);
@@ -762,6 +854,39 @@ static void gallery_delete_current(void)
 
 static void gallery_bind_overlay_events(void);
 
+/* ---- 底部操作按钮: 选中任意缩略图后即可直接点按钮, 不用记隐藏手势 ---- */
+static void gallery_btn_apply_cb(lv_event_t *e)  { LV_UNUSED(e); app_gallery_apply(); }
+static void gallery_btn_delete_cb(lv_event_t *e) { LV_UNUSED(e); gallery_request_delete(); }
+static void gallery_btn_close_cb(lv_event_t *e)  { LV_UNUSED(e); app_gallery_close(); }
+
+static lv_obj_t *gallery_action_btn(lv_obj_t *parent, const char *text,
+                                    lv_event_cb_t cb, bool danger)
+{
+    lv_obj_t *btn = lv_btn_create(parent);
+    lv_obj_set_size(btn, 66, 32);
+    lv_obj_set_style_radius(btn, 16, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(danger ? 0x5A2323 : 0x1A1A1A), 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_set_style_border_width(btn, 0, 0);
+    lv_obj_set_style_pad_left(btn, 4, 0);
+    lv_obj_set_style_pad_right(btn, 4, 0);
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lb = lv_label_create(btn);
+    lv_label_set_text(lb, text);
+    lv_obj_set_style_text_color(lb, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_center(lb);
+    fonts_apply_cn(lb);
+    return btn;
+}
+
+/* 缩略图条滚动时补解码"刚滑进可视区"的条目 */
+static void gallery_strip_scroll_cb(lv_event_t *e)
+{
+    if (lv_event_get_code(e) != LV_EVENT_SCROLL) return;
+    gallery_thumb_decode_pump();
+}
+
 static void gallery_create_ui(void)
 {
     if (gallery_ready) {
@@ -770,8 +895,6 @@ static void gallery_create_ui(void)
 
     gallery_overlay = lv_obj_create(guider_ui.image);
     lv_obj_set_size(gallery_overlay, LCD_WID, LCD_HIGH);
-    lv_obj_set_style_radius(gallery_overlay, LCD_WID / 2, 0);
-    lv_obj_set_style_clip_corner(gallery_overlay, true, 0);
     lv_obj_set_pos(gallery_overlay, 0, 0);
     lv_obj_set_style_bg_color(gallery_overlay, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(gallery_overlay, LV_OPA_COVER, 0);
@@ -779,11 +902,12 @@ static void gallery_create_ui(void)
     lv_obj_set_style_pad_all(gallery_overlay, 0, 0);
     lv_obj_remove_flag(gallery_overlay, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(gallery_overlay, LV_OBJ_FLAG_HIDDEN);
+    /* 不再给全屏 overlay 加 radius+clip_corner: 圆屏本身物理遮掉四角,
+     * 全屏圆角裁切每帧都要走遮罩; 本页所有控件已统一收进圆内安全区 */
 
     gallery_preview_frame = lv_obj_create(gallery_overlay);
     lv_obj_set_size(gallery_preview_frame, GALLERY_MAIN_SZ, GALLERY_MAIN_SZ);
-    /* 预览上移, 给底部索引与缩略图条留出独立空间, 避免互相重叠 */
-    lv_obj_align(gallery_preview_frame, LV_ALIGN_CENTER, 0, -36);
+    lv_obj_align(gallery_preview_frame, LV_ALIGN_TOP_MID, 0, 32);
     lv_obj_set_style_bg_color(gallery_preview_frame, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(gallery_preview_frame, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(gallery_preview_frame, GALLERY_MAIN_SZ / 2, 0);
@@ -798,42 +922,43 @@ static void gallery_create_ui(void)
 
     gallery_index_label = lv_label_create(gallery_overlay);
     lv_obj_set_style_text_color(gallery_index_label, lv_color_hex(0xFFFFFF), 0);
-    /* 索引放在预览正下方 */
-    lv_obj_align(gallery_index_label, LV_ALIGN_TOP_MID, 0, 268);
+    /* 索引放顶部(圆屏 y=6 处可视宽约 172px, 短文本安全) */
+    lv_obj_align(gallery_index_label, LV_ALIGN_TOP_MID, 0, 6);
     fonts_apply_cn(gallery_index_label);
 
-    gallery_hint_label = lv_label_create(gallery_overlay);
-    lv_label_set_text(gallery_hint_label, "左右切换  上滑删除  长按退出  双击设壁纸");
-    lv_obj_set_style_text_color(gallery_hint_label, lv_color_hex(0xAAAAAA), 0);
-    lv_obj_set_style_text_align(gallery_hint_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_width(gallery_hint_label, 300);
-    /* 提示移到顶部, 避免与预览/缩略图条争抢底部空间 */
-    lv_obj_align(gallery_hint_label, LV_ALIGN_TOP_MID, 0, 6);
-    fonts_apply_cn(gallery_hint_label);
-
     gallery_strip = lv_obj_create(gallery_overlay);
-    /* 缩略图条贴底部安全区, 位于索引下方 */
-    lv_obj_set_size(gallery_strip, 300, GALLERY_THUMB_SIZE + 8);
-    lv_obj_align(gallery_strip, LV_ALIGN_BOTTOM_MID, 0, -12);
+    /* 缩略图条落在圆屏中下部安全区: y=216..280, 该区间可视宽度 ≥298px */
+    lv_obj_set_size(gallery_strip, GALLERY_STRIP_W, GALLERY_STRIP_H);
+    lv_obj_align(gallery_strip, LV_ALIGN_TOP_MID, 0, 216);
     lv_obj_set_style_bg_color(gallery_strip, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(gallery_strip, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(gallery_strip, 0, 0);
     lv_obj_set_style_pad_column(gallery_strip, 8, 0);
     lv_obj_set_style_pad_all(gallery_strip, 4, 0);
-    {
-        int32_t side_pad = (LCD_WID - 20 - GALLERY_THUMB_SIZE) / 2;
-        if (side_pad < 0) {
-            side_pad = 0;
-        }
-        lv_obj_set_style_pad_left(gallery_strip, side_pad, 0);
-        lv_obj_set_style_pad_right(gallery_strip, side_pad, 0);
-    }
     lv_obj_set_flex_flow(gallery_strip, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(gallery_strip, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scroll_snap_x(gallery_strip, LV_SCROLL_SNAP_CENTER);
     lv_obj_add_flag(gallery_strip, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(gallery_strip, LV_DIR_HOR);
     lv_obj_set_scrollbar_mode(gallery_strip, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_event_cb(gallery_strip, gallery_strip_scroll_cb, LV_EVENT_SCROLL, NULL);
+
+    /* 底部三个显式入口(选中即生效), 全部落在圆屏可视区内 */
+    gallery_actions = lv_obj_create(gallery_overlay);
+    lv_obj_set_size(gallery_actions, 208, 34);
+    lv_obj_align(gallery_actions, LV_ALIGN_TOP_MID, 0, 284);
+    lv_obj_set_style_bg_opa(gallery_actions, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(gallery_actions, 0, 0);
+    lv_obj_set_style_pad_all(gallery_actions, 0, 0);
+    lv_obj_remove_flag(gallery_actions, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(gallery_actions, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(gallery_actions, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(gallery_actions, 5, 0);
+    lv_obj_add_flag(gallery_actions, LV_OBJ_FLAG_HIDDEN);   /* 无图片时隐藏 */
+    gallery_action_btn(gallery_actions, "设壁纸", gallery_btn_apply_cb, false);
+    gallery_action_btn(gallery_actions, "删除", gallery_btn_delete_cb, true);
+    gallery_action_btn(gallery_actions, "退出", gallery_btn_close_cb, false);
 
     gallery_empty_label = lv_label_create(gallery_overlay);
     lv_label_set_text(gallery_empty_label, "Flash 中暂无图片");

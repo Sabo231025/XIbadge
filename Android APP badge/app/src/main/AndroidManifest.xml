@@ -25,6 +25,12 @@
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
 
+    <!-- ========== 手机 NFC（读卡执行 / 写卡内唯一 ID） ========== -->
+    <!-- NFC 是普通权限, 安装即授予; 未声明会导致 enableReaderMode 静默失败 -->
+    <uses-permission android:name="android.permission.NFC" />
+    <!-- 没有 NFC 硬件的手机仍可安装, 功能入口在运行时提示不支持 -->
+    <uses-feature android:name="android.hardware.nfc" android:required="false" />
+
     <!-- ========== 前台服务 ========== -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"
@@ -77,6 +83,17 @@
         android:supportsRtl="true"
         android:usesCleartextTraffic="false"
         android:theme="@style/Theme.Badge">
+
+        <!-- v1.7: 读回文件存 files/device_files, 分享时经 FileProvider 授权读访问 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <activity
             android:name=".MainActivity"

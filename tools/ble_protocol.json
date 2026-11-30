@@ -1,6 +1,6 @@
 {
   "_comment": "电子吧唧 BLE 协议单一真源 (Single Source of Truth)。双端常量由此文件生成: tools/gen_ble_protocol.py -> 固件 ble_protocol.h + APP BleProtocolGen.kt。修改协议时只改这里, 然后运行生成脚本, 禁止手改生成文件。",
-  "protocol_version": "1.6",
+  "protocol_version": "1.7",
   "device_name": "XI-BADGE",
   "services": {
     "image": {
@@ -90,6 +90,26 @@
     "type_delete": "0xF1",
     "type_list": "0xF2",
     "_list_comment": "0xF2 请求走图片编辑包 [filename 23B 占位][0xF2]; 响应 notify: [0xF2][seq 1B][isLast 1B][count 1B][entry...], entry=[filename 23B(edit_filename_max)][size 4B LE]; 固件每包最多 8 条、总量上限 200 条",
+    "type_read": "0xF3",
+    "type_read_ack": "0xF4",
+    "_read_comment": "v1.7 读文件: 请求走图片编辑包 [filename 23B][0xF3]; 固件逐帧 notify [0xF3][seq 1B][flags 1B][offset u32 LE][len u16 LE][payload][crc32 u32 LE], flags bit0=LAST, bit7=ERR(低 7 位为 read_err_*); APP 每帧回 4B [0xF4][seq][status][0], status=0 OK/1 CRC或序号错/2 中止; 固件 100ms 未收到 ACK 重发, 最多 3 次",
+    "read_overhead": 13,
+    "read_chunk_max": 480,
+    "read_flag_last": 1,
+    "read_err_flag": 128,
+    "read_err_not_found": 1,
+    "read_err_open": 2,
+    "read_err_too_big": 3,
+    "read_err_sd": 4,
+    "read_ack_ok": 0,
+    "read_ack_crc": 1,
+    "read_ack_abort": 2,
+    "delete_ok": 0,
+    "delete_not_found": 1,
+    "delete_busy": 2,
+    "delete_failed": 3,
+    "delete_is_dir": 4,
+    "_delete_comment": "v1.7 删除回执 notify: [0xF1][status 1B][filename 23B]; 0 成功/1 不存在/2 忙(正在播放或正在读)/3 删除失败/4 是目录拒绝删除",
     "type_crc": "0xFC",
     "filename_max": 22,
     "edit_filename_max": 23,
@@ -242,7 +262,8 @@
     "err_overflow": 11,
     "err_no_rule": 12,
     "err_bad_uid": 13,
-    "_comment": "0x1200 读写状态码: 经 file_read notify 通道回传 [0xFD][err], APP 按此表显示用户可读文案。7~11 为 v1.4 分片写入新增; 12/13 为 v1.5 按 UID 执行新增(未命中规则/UID 格式非法)"
+    "err_tag": 14,
+    "_comment": "0x1200 读写状态码: 经 file_read notify 通道回传 [0xFD][err], APP 按此表显示用户可读文案。7~11 为 v1.4 分片写入新增; 12/13 为 v1.5 按 UID 执行新增(未命中规则/UID 格式非法); 14 为写卡内唯一 ID 失败(卡不在场/不可写)"
   },
   "nfc_chunk": {
     "_comment": "0x1202 分片写入 (v1.4 新增, 仅固件侧已实现)。老 APP 继续发整帧时走 prepare write / 短写, 首字节为 namelen(Little Endian 且 namelen<=64, 第 2/3 字节恒为 0), 与 magic 'B''1' 不可能碰撞。新 APP 在整帧 > MTU-3 时改用分片帧。",

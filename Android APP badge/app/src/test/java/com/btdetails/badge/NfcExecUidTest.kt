@@ -7,7 +7,8 @@ import org.junit.Test
 /**
  * 0x1204 exec_uid 载荷构造（协议 v1.5）单元测试。
  *
- * 契约：纯 ASCII，单卡 8/14/20 位十六进制；COMBO = UID1+UID2；总长 ≤ 41 字节；
+ * 契约：纯 ASCII，单卡 4~20 位十六进制（覆盖物理 UID 8/14/20 与卡内 `ID=` 伪 UID）；
+ * COMBO = UID1+UID2；总长 ≤ 41 字节；
  * 空串/非十六进制/非法长度一律在 APP 侧拦截（固件对应错误码 13 BAD_UID）。
  */
 class NfcExecUidTest {
@@ -72,10 +73,18 @@ class NfcExecUidTest {
     }
 
     @Test
-    fun wrongLength_isRejected() {
-        assertNull(BleProtocol.buildExecUidPayload("04A2B3C"))       // 7 位
-        assertNull(BleProtocol.buildExecUidPayload("04A2B3C4D"))     // 9 位
-        assertNull(BleProtocol.buildExecUidPayload("04A2B3C4D5E"))   // 12 位
+    fun anyLength4To20_isAccepted() {
+        // 除物理 UID 的 8/14/20 外，其它长度也合法（卡内 ID= 伪 UID），与固件 exec_uid_seg_ok 一致
+        assertEquals("04A2", text(BleProtocol.buildExecUidPayload("04A2")))
+        assertEquals("04A2B3C", text(BleProtocol.buildExecUidPayload("04A2B3C")))        // 7 位
+        assertEquals("04A2B3C4D5", text(BleProtocol.buildExecUidPayload("04A2B3C4D5")))  // 10 位
+        assertEquals("0123456789ABCDEF", text(BleProtocol.buildExecUidPayload("0123456789ABCDEF")))
+    }
+
+    @Test
+    fun lengthOutOfRange_isRejected() {
+        assertNull(BleProtocol.buildExecUidPayload("04A"))                   // 3 位
+        assertNull(BleProtocol.buildExecUidPayload("0123456789ABCDEF01234")) // 21 位
     }
 
     @Test

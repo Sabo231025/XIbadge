@@ -1,8 +1,10 @@
 package com.btdetails.badge
 
+import com.btdetails.badge.settings.buildNfcRuleRows
 import com.btdetails.badge.settings.validateNfcRuleLine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -63,6 +65,23 @@ class NfcRuleValidationTest {
         assertNull(validateNfcRuleLine("# 3) 组合规则: COMBO:UID1+UID2,IMG,SOUND,SCREEN,VIDEO,VF"))
         assertNull(validateNfcRuleLine("   "))
         assertNull(validateNfcRuleLine(""))
+    }
+
+    @Test
+    fun quickAddRowsExecutableFor16HexUid() {
+        // 回归：手机写卡 "ID=" 生成 16 位伪 UID，快速添加的四种规则都必须可执行，
+        // 不能因旧的 8/14/20 长度门槛被误报"UID 无法编码"。
+        val uid = "0123456789ABCDEF"
+        val rows = buildNfcRuleRows(
+            listOf(
+                "$uid,wallpaper1.jpg,,NONE,0,0,,,",
+                "COUNT:$uid:3,promo3.jpg,,NONE,0,0,,,",
+                "CAROUSEL:$uid,01.jpg|02.jpg,,NONE,0,0,,,",
+                "WHEN:$uid,9-18,day.jpg,night.jpg,,NONE,0,0,,,",
+            ).joinToString("\n")
+        )
+        assertEquals(4, rows.size)
+        rows.forEach { assertTrue("${it.line} 应可执行: ${it.reason}", it.executable) }
     }
 
     @Test

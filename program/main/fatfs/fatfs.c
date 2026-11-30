@@ -130,6 +130,13 @@ static bool sd_try_mount(void)
     s_sd_card = card;
     s_sd_mounted = true;
     ESP_LOGI(TA, "SD 卡挂载成功: %s", IMG_BASE_PATH);
+    /* 打印卡的 CSD/接口信息(容量/速度等级/协商频率上限), 排查读卡慢时先看这里.
+     * 注意: sdmmc_card_print_info 直接写 stdout, 不受日志级别控制, 每次开机
+     * 固定输出 6 行; 量产默认关闭, 排查时把下面的开关改成 1 再烧录. */
+    #define FATFS_CARD_INFO_LOG 0
+#if FATFS_CARD_INFO_LOG
+    sdmmc_card_print_info(stdout, card);
+#endif
     /* 自检与孤儿清理必须持锁: 热插拔重挂载瞬间, 其他任务可能已开始持锁 IO */
     fatfs_lock();
     fatfs_write_selftest();
@@ -220,7 +227,9 @@ void fatfs_init(void) {
      * 无法创建。SPI 模式 SD 卡对走线质量敏感, 降至 10MHz 换取稳定性(吞吐仍远高于
      * BLE 图传速率, 不是瓶颈)。若仍偶发可再降到 5000。 */
     /* 10MHz 下仍偶发"探测失败→整卡卸载"(实测: 相册批量解码的连续读突发
-     * 必触发一次掉线, 缩略图全黑)。按预留方案降到 5MHz 换取突发读稳定。 */
+     * 必触发一次掉线, 缩略图全黑)。按预留方案降到 5MHz 换取突发读稳定。
+     * 2026-11 阶段6 曾升到 10MHz 复测; 用户反馈"播放音频要等很久才出声",
+     * 是本次唯一影响所有文件读的改动, 先回退这一行做对照组(其余阶段保留)。 */
     s_sd_host_cfg.max_freq_khz = 5000;
 
     /* v5.5.5: sdspi_device_config_t 不再包含 gpio_miso/mosi/sck,
@@ -231,11 +240,10 @@ void fatfs_init(void) {
         .sclk_io_num = PIN_SD_CLK,
         .quadwp_io_num = -1,
         .quadhd_io_num = -1,
-        /* 原值 4000: SDSPI 会按它申请同等大小的 DMA buffer(必须落在内部 RAM)。
-         * 实测图传时日志报 sdmmc_cmd: allocate_dma_buf: not enough mem(0x101),
-         * 导致读回临时文件算 CRC 时读到 0 字节 → CRC 不符 → 整张图丢弃。
-         * 降到 2048 把单次 DMA 需求减半, 换取分配成功率(10MHz 下吞吐仍远超 BLE)。 */
-        .max_transfer_sz = 2048,
+        /* 单次 SPI 传输上限: 2048 → 8192(8KB)。SDSPI 按此申请 DMA 缓冲,
+         * 8KB 能把 512B 扇区的多次小传输合并成大块, 提升顺序读吞吐;
+         * 频率仍保持 5MHz(走线稳定性优先, 不一起提高)。 */
+        .max_transfer_sz = 8192,
     };
     err = spi_bus_initialize(SD_SPI_HOST, &bus_cfg, SDSPI_DEFAULT_DMA);
     if (err != ESP_OK) {
@@ -578,16 +586,18 @@ done:
     return ret;
 }
 
-/* 缩放解码: 输出缓冲按"源图尺寸 / scale"精确申请(1/2、1/4、1/8),
- * 不再假设源图是 360x360 —— 1080p 的 1/8 缩略图也有 381KB。
- * scale 越界或非法时回落到 0(原尺寸) */
-esp_err_t DecodeImgScaled(char *imgpath, uint8_t scale, uint8_t **imgData, esp_jpeg_image_output_t *outimage)
+/* 缩放解码核心: fixed_scale 按指定档位; auto_min_dim > 0 时先探测源尺寸, 再选
+ * "缩得最小但仍不小于 auto_min_dim"的 1/2、1/4、1/8 档位。
+ * 输出缓冲按缩放后的实际尺寸精确申请(1/2、1/4、1/8),
+ * 不再假设源图是 360x360 —— 1080p 的 1/4 也有 259KB, 全尺寸 4K 更要 24MB。 */
+static esp_err_t decode_img_scaled_impl(char *imgpath, uint8_t fixed_scale, uint16_t auto_min_dim,
+                                        uint8_t **imgData, esp_jpeg_image_output_t *outimage)
 {
     if (imgpath == NULL || imgData == NULL || outimage == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (scale > (uint8_t)JPEG_IMAGE_SCALE_1_8) {
-        scale = 0;
+    if (fixed_scale > (uint8_t)JPEG_IMAGE_SCALE_1_8) {
+        fixed_scale = 0;
     }
 
     *imgData = NULL;
@@ -597,6 +607,7 @@ esp_err_t DecodeImgScaled(char *imgpath, uint8_t scale, uint8_t **imgData, esp_j
     uint8_t *imgEncoderData = NULL;
     uint8_t *out_buf = NULL;
     size_t file_size = 0;
+    uint8_t use_scale = fixed_scale;
 
     /* 与 DecodeImg 相同: 锁内只读文件/探测/分配, 解码在锁外 */
     fatfs_lock();
@@ -619,8 +630,27 @@ esp_err_t DecodeImgScaled(char *imgpath, uint8_t scale, uint8_t **imgData, esp_j
             .outbuf = NULL,
             .outbuf_size = 0,
             .out_format = JPEG_IMAGE_FORMAT_RGB565,
-            .out_scale = (esp_jpeg_image_scale_t)scale,
+            .out_scale = JPEG_IMAGE_SCALE_0,
         };
+        if (auto_min_dim > 0) {
+            /* 先按原尺寸探测, 用长边决定缩放档位 */
+            esp_jpeg_image_output_t src = {0};
+            if (esp_jpeg_get_image_info(&probe, &src) != ESP_OK ||
+                src.width == 0 || src.height == 0) {
+                ESP_LOGE(TA, "缩放解码: 无法解析 JPEG 尺寸(渐进式/损坏?): %s", imgpath);
+                ret = ESP_FAIL;
+                goto done;
+            }
+            uint16_t m = src.width > src.height ? src.width : src.height;
+            use_scale = 0;
+            while (use_scale < (uint8_t)JPEG_IMAGE_SCALE_1_8 &&
+                   (uint16_t)(m >> (use_scale + 1)) >= auto_min_dim) {
+                use_scale++;
+            }
+            ESP_LOGW(TA, "自动缩放解码: 源 %ux%u -> 1/%d (目标≥%u)",
+                     src.width, src.height, 1 << use_scale, auto_min_dim);
+            probe.out_scale = (esp_jpeg_image_scale_t)use_scale;
+        }
         if (esp_jpeg_get_image_info(&probe, outimage) != ESP_OK ||
             outimage->width == 0 || outimage->height == 0 ||
             outimage->output_len == 0) {
@@ -650,7 +680,7 @@ done:
             .outbuf = out_buf,
             .outbuf_size = (uint32_t)outimage->output_len,
             .out_format = JPEG_IMAGE_FORMAT_RGB565,
-            .out_scale = (esp_jpeg_image_scale_t)scale,
+            .out_scale = (esp_jpeg_image_scale_t)use_scale,
         };
         ret = esp_jpeg_decode(&jpeg_cfg, outimage);   /* 锁外解码 */
         if (ret == ESP_OK) {
@@ -662,6 +692,19 @@ done:
     free(imgEncoderData);
     free(out_buf);
     return ret;
+}
+
+/* 按指定档位缩放解码(相册缩略图等固定尺寸场景) */
+esp_err_t DecodeImgScaled(char *imgpath, uint8_t scale, uint8_t **imgData, esp_jpeg_image_output_t *outimage)
+{
+    return decode_img_scaled_impl(imgpath, scale, 0, imgData, outimage);
+}
+
+/* 自动档位缩放解码(壁纸/相册大图预览): 按源图长边选 1/2、1/4、1/8 中
+ * "最小但仍不小于 min_dim"的档位, 兼顾内存与显示尺寸 */
+esp_err_t DecodeImgScaledAuto(char *imgpath, uint16_t min_dim, uint8_t **imgData, esp_jpeg_image_output_t *outimage)
+{
+    return decode_img_scaled_impl(imgpath, 0, min_dim, imgData, outimage);
 }
 
 

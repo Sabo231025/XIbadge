@@ -27,6 +27,12 @@ sealed class CloudAiEvent {
     data class TtsPcmChunk(val pcm: ByteArray, val sampleRate: Int, val channels: Int) : CloudAiEvent()
     data object TtsFinished : CloudAiEvent()
     data class TtsFailed(val reason: String) : CloudAiEvent()
+    /** 复刻音色失效（被删除/不可用），已自动改用 fallbackVoice 重试 */
+    data class TtsVoiceFallback(
+        val invalidVoice: String,
+        val fallbackVoice: String,
+        val reason: String,
+    ) : CloudAiEvent()
 
     /** 整段对话结束，携带最终文本用于展示 */
     data class AllDone(val userText: String, val replyText: String, val totalMs: Long) : CloudAiEvent()

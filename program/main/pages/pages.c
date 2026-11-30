@@ -156,6 +156,9 @@ typedef struct {
 
 static volatile bool s_app_img_decode_busy;
 static volatile bool s_app_img_decode_pending;
+/* 轮播"仅 RAM"标记: 自动切图只改 img_filename, 不写 NVS; 待关键时刻
+ * (关闭轮播/熄屏/关机/手动切换)再统一落盘一次, 减少 Flash 写次数。 */
+static volatile bool s_img_persist_pending;
 /* 自旋锁: busy/pending 的 test-and-set 与清零必须原子化。BLE(BTC)/NFC/LVGL/
  * img_dec 多任务并发调用 app_img_change() 时, 无锁竞态可创建两个 img_dec
  * 任务 → 并发 nvs_read_img() 双 free img_filename */
@@ -216,6 +219,12 @@ static esp_err_t nvs_load_img_filename_fallback(void)
 
 esp_err_t nvs_read_img(void)
 {
+    /* 有"仅内存"的待落盘壁纸时, 以 RAM 为准: 若继续读 NVS 会把刚切的
+     * 名字覆盖回旧值, 轮播就白切了。 */
+    taskENTER_CRITICAL(&s_app_img_lock);
+    bool pending = s_img_persist_pending;
+    taskEXIT_CRITICAL(&s_app_img_lock);
+    if (pending && img_filename != NULL) return ESP_OK;
     nvs_handle_t nvs_handle;
     esp_err_t err = nvs_open("config", NVS_READONLY, &nvs_handle);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
@@ -286,7 +295,91 @@ esp_err_t nvs_change_img(char *imgname) {
     if (err != ESP_OK) goto close_handle;
     close_handle:
         nvs_close(nvs_handle);
+        /* 任何显式落盘都让"仅内存"的 pending 失效(已持久化最新名字) */
+        if (err == ESP_OK) {
+            taskENTER_CRITICAL(&s_app_img_lock);
+            s_img_persist_pending = false;
+            taskEXIT_CRITICAL(&s_app_img_lock);
+        }
         return err;
+}
+
+/* 轮播运行期切图: 只更新内存中的当前壁纸名, 不写 NVS。
+ * 校验规则与 nvs_change_img 一致, 避免把隐藏文件/非法扩展名写进 img_filename。 */
+esp_err_t app_img_set_current_ram(const char *name)
+{
+    if (name == NULL || name[0] == '\0' || name[0] == '.' || strchr(name, '/') != NULL) {
+        ESP_LOGW("NVS", "拒绝非法壁纸名(仅内存): %s", name ? name : "(null)");
+        return ESP_ERR_INVALID_ARG;
+    }
+    size_t name_len = strlen(name);
+    bool is_jpg = name_len > 4 &&
+                  (strcasecmp(name + name_len - 4, ".jpg") == 0 ||
+                   strcasecmp(name + name_len - 4, ".jpeg") == 0);
+    if (!is_jpg) {
+        ESP_LOGW("NVS", "拒绝非 JPEG 壁纸名(仅内存): %s", name);
+        return ESP_ERR_INVALID_ARG;
+    }
+    char *copy = strdup(name);
+    if (copy == NULL) return ESP_ERR_NO_MEM;
+
+    char *old = NULL;
+    taskENTER_CRITICAL(&s_app_img_lock);
+    old = img_filename;
+    img_filename = copy;
+    s_img_persist_pending = true;
+    taskEXIT_CRITICAL(&s_app_img_lock);
+    free(old);
+    return ESP_OK;
+}
+
+/* 把"仅内存"的当前壁纸写回 NVS; 无 pending 时直接成功。 */
+esp_err_t app_img_flush_pending(void)
+{
+    char name[FAT_IMG_NAME_LEN];
+    bool pending = false;
+
+    taskENTER_CRITICAL(&s_app_img_lock);
+    pending = s_img_persist_pending;
+    if (pending) {
+        size_t n = 0;
+        const char *src = img_filename;
+        if (src != NULL) {
+            while (n + 1 < sizeof(name) && src[n] != '\0') {
+                name[n] = src[n];
+                n++;
+            }
+        }
+        name[n] = '\0';
+        if (n == 0) pending = false;
+    }
+    taskEXIT_CRITICAL(&s_app_img_lock);
+
+    if (!pending) return ESP_OK;
+
+    esp_err_t err = nvs_change_img(name);
+    if (err != ESP_OK) {
+        /* 落盘失败: 恢复 pending, 下次落盘点再试 */
+        taskENTER_CRITICAL(&s_app_img_lock);
+        s_img_persist_pending = true;
+        taskEXIT_CRITICAL(&s_app_img_lock);
+        ESP_LOGW("NVS", "壁纸落盘失败: %s (%s)", name, esp_err_to_name(err));
+    }
+    return err;
+}
+
+static void app_img_flush_job(void *arg)
+{
+    LV_UNUSED(arg);
+    app_img_flush_pending();
+}
+
+/* 异步落盘(worker 线程): 关闭轮播等 UI 回调里调用, 不阻塞 LVGL */
+void app_img_flush_pending_async(void)
+{
+    if (!pages_worker_submit(app_img_flush_job, NULL)) {
+        app_img_flush_pending();   /* 池满/未初始化: 同步兜底 */
+    }
 }
 
 static void app_img_apply_ui_cb(void *arg)
@@ -321,9 +414,19 @@ static void app_img_apply_ui_cb(void *arg)
     image.data = app_img_data;
 
     if (lvgl_port_lock(0)) {
+        /* TEMP-LCD: 壁纸整屏刷新耗时取证。lv_refr_now 会同步等所有条带 flush
+         * 完成, 因此 t1-t0 就是"从设置图源到最后一像素上屏"的真实耗时。 */
+        int64_t t0 = esp_timer_get_time();
+        /* COVER: 非 360 比例的壁纸等比铺满 360x360 视口(超出部分裁掉),
+         * 否则 LVGL 按原始像素左上角起画, 1080p 只能看到左上角一块 */
+        lv_image_set_inner_align(guider_ui.image_img_1, LV_IMAGE_ALIGN_COVER);
         lv_image_set_src(guider_ui.image_img_1, &image);
         lv_obj_invalidate(guider_ui.image_img_1);
+        lv_refr_now(NULL);
+        int64_t t1 = esp_timer_get_time();
         lvgl_port_unlock();
+        ESP_LOGI("PAGES", "TEMP-LCD 壁纸整屏刷新: %lld ms (%ux%u)", 
+                 (long long)(t1 - t0) / 1000, (unsigned)pkt->w, (unsigned)pkt->h);
     }
 
     free(old_data);
@@ -378,7 +481,9 @@ static void app_img_decode_task(void *arg)
         return;
     }
 
-    esp_err_t ret = DecodeImg(img_path, &pkt->data, &outdata);
+    /* 壁纸按源图尺寸自动选 1/2、1/4、1/8 档位解码: 全尺寸解码 1080p 要 4MB、
+     * 4K 要 24MB(必失败); 长边保持在 ≥360 以减少缩放损失 */
+    esp_err_t ret = DecodeImgScaledAuto(img_path, 360, &pkt->data, &outdata);
     if (ret != ESP_OK) {
         ESP_LOGE("IMG", "图片解码失败: %s", img_path);
         /* 自愈: NVS 壁纸名可能指向被清理/损坏的文件(如图传中断残留的 0 字节

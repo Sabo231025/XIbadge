@@ -46,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.btdetails.badge.BadgeViewModel
@@ -129,7 +130,7 @@ fun BleStatusBar(
 
     Column(
         modifier.statusBarsPadding().fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface)
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
     ) {
         Row(
             Modifier.fillMaxWidth()
@@ -138,14 +139,21 @@ fun BleStatusBar(
         ) {
             Box(
                 Modifier
-                    .size(BadgeSpacing.xs)
-                    .background(dotColor, BadgeRadius.pillShape)
-            )
+                    .size(14.dp)
+                    .background(dotColor.copy(alpha = 0.16f), BadgeRadius.pillShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier
+                        .size(BadgeSpacing.xs)
+                        .background(dotColor, BadgeRadius.pillShape)
+                )
+            }
             Spacer(Modifier.width(BadgeSpacing.sm))
             Column(Modifier.weight(1f)) {
                 Text(
                     text = primaryStatusText(state),
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -187,9 +195,10 @@ fun BleStatusBar(
         if (xfer is TransferState.Sending) {
             LinearProgressIndicator(
                 progress = { xfer.progress },
-                modifier = Modifier.fillMaxWidth().height(2.dp),
+                modifier = Modifier.fillMaxWidth().height(4.dp),
                 color = MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                strokeCap = StrokeCap.Round,
             )
             Text(
                 text = "%s  %d%%  %d/%d KB  %.1f KB/s".format(
@@ -252,7 +261,7 @@ fun BleStatusBar(
         }
 
         HorizontalDivider(
-            thickness = 1.dp,
+            thickness = 0.5.dp,
             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
         )
     }
@@ -271,7 +280,10 @@ fun BottomNav(
     modifier: Modifier = Modifier,
 ) {
     val idx by vm.tabIndex.collectAsState()
-    NavigationBar(modifier.navigationBarsPadding()) {
+    NavigationBar(
+        modifier.navigationBarsPadding(),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
         listOf(
             Triple(Icons.Outlined.Image, "图片", 0),
             Triple(Icons.AutoMirrored.Outlined.Chat, "语音", 1),
@@ -285,7 +297,7 @@ fun BottomNav(
                 label = { Text(label) },
                 modifier = Modifier.testTag("tab_$i"),
                 colors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                    selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
                     selectedTextColor = MaterialTheme.colorScheme.primary,
                     unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -305,7 +317,10 @@ fun SideNav(
     modifier: Modifier = Modifier,
 ) {
     val idx by vm.tabIndex.collectAsState()
-    NavigationRail(modifier) {
+    NavigationRail(
+        modifier,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
         listOf(
             Triple(Icons.Outlined.Image, "图片", 0),
             Triple(Icons.AutoMirrored.Outlined.Chat, "语音", 1),
@@ -319,7 +334,7 @@ fun SideNav(
                 label = { Text(label) },
                 modifier = Modifier.testTag("rail_$i"),
                 colors = NavigationRailItemDefaults.colors(
-                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                    selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
                     selectedTextColor = MaterialTheme.colorScheme.primary,
                     unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,

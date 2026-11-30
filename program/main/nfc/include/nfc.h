@@ -152,6 +152,15 @@ esp_err_t ndef_write_text(const char *text);
  * @return ESP_OK 成功 */
 esp_err_t ndef_write_uri(const char *uri);
 
+/**
+ * @brief 深睡前让 PN532 进入 PowerDown
+ *
+ * PN532 正常/待机时仍有 mA 级电流; 发 PowerDown(0x16) 并关闭 IRQ 内部上拉,
+ * 可把它降到 µA 级。若命令失败则回退为 RST 拉低并保持。唤醒后系统重启,
+ * nfc_init() 会重新复位/初始化, 不影响功能。
+ */
+void nfc_power_down_for_sleep(void);
+
 #ifdef __cplusplus
 }
 #endif
