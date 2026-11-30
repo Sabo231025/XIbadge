@@ -39,7 +39,7 @@
 | 存储 | microSD（SPI，FatFS） |
 | 电源 | TP4056 充电管理 |
 
-引脚定义以 [pinmap_reference.md](pinmap_reference.md) 与 `program/main/gpio/include/gpio.h` 为准。
+引脚定义以 `program/main/gpio/include/gpio.h` 为准。
 
 ## 仓库结构
 
@@ -49,8 +49,8 @@
 │   ├── main/                    # 应用代码：lcd / ble / audio / nfc / pages / power ...
 │   │   ├── generated/           # SquareLine Studio 生成的 UI 与图片资源（勿手改）
 │   │   └── assets/              # 内置 Live2D 等资源
-│   ├── components/              # 自定义 ESP-IDF 组件
 │   ├── partitions.csv           # 分区表（单一真源）
+│   ├── sdkconfig                # 实际构建配置
 │   ├── sdkconfig.defaults       # 配置基线
 │   └── README.md                # 固件构建与分区说明
 ├── Android APP badge/           # Android 配套 App（Kotlin + Jetpack Compose）
@@ -60,15 +60,9 @@
 │   │   ├── notify/              # 通知监听与转发
 │   │   └── ui/                  # Compose 页面与主题
 │   └── gradle/libs.versions.toml
-├── tools/                       # BLE 协议真源与双端代码生成
-│   ├── ble_protocol.json        # 协议唯一真源
-│   └── gen_ble_protocol.py      # 生成固件头文件与 Kotlin 常量
-├── sdcard_assets/               # 示例 SD 卡素材（GIF/WAV/NFC 映射）
-├── sdcard_assets_360/           # 360×360 处理后的示例素材
-├── pinmap_reference.md          # 引脚映射参考
-├── 项目功能参考说明书.md
-├── 吧唧程序架构分析_二次开发指南.md
-└── .trae/                       # 评审记录与设计文档
+└── tools/                       # BLE 协议真源与双端代码生成
+    ├── ble_protocol.json        # 协议唯一真源
+    └── gen_ble_protocol.py      # 生成固件头文件与 Kotlin 常量
 ```
 
 ## 快速开始
@@ -139,7 +133,3 @@ python tools/gen_ble_protocol.py --check  # CI 校验：生成结果与仓库不
 ## 开发文档
 
 - [固件 README](program/README.md) — 构建、烧录、分区与配置约定
-- [功能汇总](program/FEATURE_SUMMARY.md) — 固件模块清单与拓展规划
-- [Android App 规划](Android%20APP%20badge/ANDROID_APP_PLAN.md) — BLE 协议与 App 功能蓝图
-- [二次开发指南](吧唧程序架构分析_二次开发指南.md) — 代码结构与模块职责
-- `.trae/reviews/`、`.trae/documents/` — 评审记录与专题设计文档

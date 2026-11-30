@@ -39,4 +39,4 @@ OTA 已下线（2026-11-04），目前只能 USB 烧录。
 
 - `sdkconfig.defaults` 是“防 Set Target 重置”的基线：任何手工调参必须同时写入 `sdkconfig` 和 `sdkconfig.defaults`，否则 VS Code 扩展执行 Set Target（fullclean + 重新生成）时会回落 IDF 默认值。
 - `sdkconfig.old` 是 Kconfig 自动备份，不入库。
-- 崩溃现场落在 coredump 分区（ELF 格式），取回与分析见 `.trae/reviews/firmware-review-2026-11-04.md` 的 P2-36 小节。
+- 崩溃现场落在 coredump 分区（ELF 格式），可用 `esp-coredump` 或 GDB 解析。
