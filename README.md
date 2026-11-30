@@ -31,7 +31,7 @@
 
 | 项目 | 规格 |
 |---|---|
-| 主控 | ESP32-S3R8（16MB Flash，8MB PSRAM） |
+| 主控 | ESP32-S3（16MB Flash，8MB PSRAM，Quad 40MHz） |
 | 屏幕 | ST77916 360×360 圆屏，QSPI 40MHz |
 | 触摸 | CST816S（FPC 一体屏，I2C） |
 | 音频 | ES8311 Codec + NS4150B 功放（I2S） |
